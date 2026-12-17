@@ -154,7 +154,7 @@ Scaling 1 -> 16 threads is ~6.6x (poll assembly and gzip/JSON bookkeeping are se
 ## Matches between agents
 
 The match runner (duplicate walls, `1v3` / `2v2` seatings, rank statistics) lives in the MIT package
-[`mjagents`](../mjagents) at the repository root: `python -m mjagents.match --help`.
+[`mjagents`](../mjagents) at the repository root: `python -m mjagents --help`.
 
 ## Rust API
 

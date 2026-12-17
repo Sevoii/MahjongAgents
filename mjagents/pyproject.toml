@@ -1,0 +1,20 @@
+[project]
+name = "mjagents"
+version = "0.1.0"
+description = "Agent contract, reference agents, mjai bridge and duplicate match runner for riichienv_ext.VecEnv"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["numpy", "riichienv-ext"]
+
+[project.entry-points."mjagents.agents"]
+random = "mjagents.baseline:make_random"
+first = "mjagents.baseline:make_first"
+passive = "mjagents.baseline:make_passive"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mjagents"]
