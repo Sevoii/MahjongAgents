@@ -1,0 +1,10 @@
+# Rust crates of this repository built together: one Cargo.lock, so riichienv-core and pyo3 resolve once.
+# riichienv/ (the RiichiEnv fork) keeps its own workspace and is used through path dependencies.
+# converters/ is being reworked separately and is not part of this workspace yet.
+[workspace]
+resolver = "2"
+members = ["riichienv_ext"]
+exclude = ["riichienv", "converters"]
+
+[profile.release]
+opt-level = 3

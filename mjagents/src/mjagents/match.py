@@ -178,6 +178,10 @@ def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seatin
     objs = [agents[n] for n in names]
     omni = any(getattr(a, "needs_omniscient", False) for a in objs)
     env = env_factory(min(slots or 512, n_jobs), schedule)
+    for a in {id(o): o for o in objs}.values():  # a new env: agents drop per-stream state of the last one
+        r = getattr(a, "reset", None)
+        if r is not None:
+            r()
     secs = {n: 0.0 for n in names}
     ndec = {n: 0 for n in names}
     n_decisions = n_polls = 0

@@ -241,6 +241,11 @@ class StreamAgent:
     def close(self):
         pass
 
+    def reset(self):
+        """Drop every stream (the next poll may come from a different VecEnv)."""
+        self._streams.clear()
+        self._scores.clear()
+
     # -- protocol
     def act(self, poll) -> np.ndarray:
         n_games = len(poll["new_game"])

@@ -28,5 +28,3 @@ default = []
 # Enabled by maturin (see pyproject.toml). `cargo test` runs without it.
 python = ["dep:pyo3", "dep:numpy"]
 
-[profile.release]
-opt-level = 3

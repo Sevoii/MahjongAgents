@@ -15,6 +15,7 @@ Optional:
 * ``needs_omniscient = True``: the runner polls with ``env.poll(omniscient=True)`` (live tokenizers need the full
   stream; the agent itself must still only use its own seats' view).
 * ``commit(actions)``: called with the merged answers of all agents right before ``env.step(actions)``.
+* ``reset()``: forget all per-stream state; called by ``play_match`` before each new VecEnv.
 * ``close()``: release engines / threads.
 * ``name``: a short label used in match tables.
 

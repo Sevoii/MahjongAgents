@@ -1,0 +1,21 @@
+[project]
+name = "mjagents-model-s"
+version = "0.1.0"
+description = "Model S: round-format transformer mahjong agent for riichienv_ext.VecEnv"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["numpy", "torch", "safetensors", "riichienv", "riichienv-ext", "mjagents"]
+
+[project.entry-points."mjagents.agents"]
+model_s = "mjagents_model_s:make_agent"
+
+[project.entry-points."mjagents.seat_bots"]
+model_s = "mjagents_model_s:make_seat_bot"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mjagents_model_s"]
