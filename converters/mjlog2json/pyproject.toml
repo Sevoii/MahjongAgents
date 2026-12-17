@@ -1,0 +1,14 @@
+[project]
+name = "mjlog2json"
+version = "0.1.3"
+description = "Tenhou mjlog XML -> tenhou.net/6 JSON -> mjai (Rust, adapted from tsubakisakura/mjlog2json)"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[build-system]
+requires = ["maturin>=1.9.4,<2.0"]
+build-backend = "maturin"
+
+[tool.maturin]
+module-name = "mjlog2json"

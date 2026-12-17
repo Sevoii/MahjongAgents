@@ -1,0 +1,18 @@
+[project]
+name = "mjconv"
+version = "0.1.0"
+description = "Convert mahjong logs: Tenhou mjlog XML <-> tenhou.net/6 JSON <-> mjai"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["mjlog2json"]
+
+[project.scripts]
+mjconv = "mjconv.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mjconv"]
