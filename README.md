@@ -1,0 +1,418 @@
+<div align="center">
+<img src="https://raw.githubusercontent.com/smly/RiichiEnv/main/docs/assets/logo.jpg" width="35%">
+
+<br />
+
+**Accelerating Reproducible Mahjong Research**
+
+[![CI](https://github.com/smly/RiichiEnv/actions/workflows/ci.yml/badge.svg)](https://github.com/smly/RiichiEnv/actions/workflows/ci.yml)
+[![PyPI - Version](https://img.shields.io/pypi/v/riichienv)](https://pypi.org/project/riichienv/)
+[![crates.io](https://img.shields.io/crates/v/riichienv-core)](https://crates.io/crates/riichienv-core)
+![License](https://img.shields.io/github/license/smly/riichienv)
+
+</div>
+
+-----
+
+## ✨ Features
+
+* **High Performance**: Core logic implemented in Rust for lightning-fast state transitions and rollouts.
+* **Gym-style API**: Intuitive interface designed specifically for reinforcement learning.
+* **Mortal Compatibility**: Seamlessly interface with the Mortal Bot using the MJAI protocol.
+* **Rule Flexibility**: Support for diverse rule sets, including three-player mahjong (sanma).
+* **Game Visualization**: Integrated replay viewer for Jupyter Notebooks.
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/smly/RiichiEnv/main/docs/assets/visualizer1.png" width="49%" alt="Four-player mahjong in English with opponent hands hidden"> <img src="https://raw.githubusercontent.com/smly/RiichiEnv/main/docs/assets/visualizer2.png" width="49%" alt="Three-player mahjong in Japanese with two extracted North tiles and opponent hands hidden">
+</div>
+
+## 📦 Installation
+
+```bash
+uv add riichienv
+# Or
+pip install riichienv
+```
+
+Currently, building from source requires the **Rust** toolchain.
+
+```bash
+uv sync --dev
+uv run maturin develop --release
+```
+
+## 🚀 Usage
+
+### Gym-style API
+
+```python
+from riichienv import RiichiEnv
+from riichienv.agents import RandomAgent
+
+agent = RandomAgent()
+env = RiichiEnv()
+obs_dict = env.reset()
+while not env.done():
+    actions = {player_id: agent.act(obs)
+               for player_id, obs in obs_dict.items()}
+    obs_dict = env.step(actions)
+
+scores, ranks = env.scores(), env.ranks()
+print(scores, ranks)
+```
+
+`env.reset()` initializes the game state and returns the initial observations. The returned `obs_dict` maps each active player ID to their respective `Observation` object.
+
+```python
+>>> from riichienv import RiichiEnv
+>>> env = RiichiEnv()
+>>> obs_dict = env.reset()
+>>> obs_dict
+{0: <riichienv._riichienv.Observation object at 0x7fae7e52b6e0>}
+```
+
+Use `env.done()` to check if the game has concluded.
+
+```python
+>>> env.done()
+False
+```
+
+By default, the environment runs a single round (kyoku). For game rules supporting sudden death or standard match formats like East-only or Half-round, the environment continues until the game-end conditions are met.
+
+### Observation
+
+The `Observation` object provides all relevant information to a player, including the current game state and available legal actions.
+
+`obs.new_events() -> list[str]` returns a list of MJAI JSON events that are new for that player since their previous observation. On a player's first observation in a hand, this can include `start_game`, `start_kyoku`, and earlier events from the hand. The full history for that observation window is accessible via `obs.events`.
+
+```python
+>>> obs = obs_dict[0]
+>>> obs.new_events()
+['{"id":0,"type":"start_game"}', '{"bakaze":"E","dora_marker":"S", ...}', '{"actor":0,"pai":"6p","type":"tsumo"}']
+```
+
+`obs.legal_actions() -> list[Action]` provides the list of all valid moves the player can make.
+
+```python
+>>> obs.legal_actions()
+[Action(action_type=Discard, tile=Some(1), ...), ...]
+```
+
+If your agent communicates via the MJAI protocol, you can easily map an MJAI response to a valid `Action` object using `obs.select_action_from_mjai()`.
+
+```python
+>>> obs.select_action_from_mjai({"type":"dahai","pai":"1m","tsumogiri":False,"actor":0})
+Action(action_type=Discard, tile=Some(1), consume_tiles=[])
+```
+
+### Compatibility with Mortal
+
+RiichiEnv is fully compatible with the Mortal MJAI bot processing flow. I have confirmed that MortalAgent can execute matches without errors in over 1,000,000+ hanchan games on RiichiEnv.
+
+```python
+from riichienv import RiichiEnv, Action, GameRule
+from model import load_model
+
+class MortalAgent:
+    def __init__(self, player_id: int):
+        self.player_id = player_id
+        # Initialize your libriichi.mjai.Bot or equivalent
+        self.model = load_model(player_id, "./mortal_v4.pth")
+
+    def act(self, obs) -> Action:
+        resp = None
+        for event in obs.new_events():
+            resp = self.model.react(event)
+
+        action = obs.select_action_from_mjai(resp)
+        assert action is not None, "Mortal must return a legal action"
+        return action
+
+env = RiichiEnv(game_mode="4p-red-half", rule=GameRule.default_tenhou())
+agents = {pid: MortalAgent(pid) for pid in range(4)}
+obs_dict = env.reset()
+while not env.done():
+    actions = {pid: agents[pid].act(obs) for pid, obs in obs_dict.items()}
+    obs_dict = env.step(actions)
+
+print(env.scores(), env.ranks())
+```
+
+### Game Rules and Modes
+
+RiichiEnv separates high-level game flow configuration (Mode) from detailed game mechanics (Rules).
+
+*   **Game Mode (`game_mode`)**: Configuration for game length (e.g., East-only, Hanchan), player count, and termination conditions (e.g., Tobi/bust, sudden death).
+*   **Game Rules (`rule`)**: Configuration for specific game mechanics (e.g., handling of Chankan (Robbing the Kan) for Kokushi Musou, Kuitan availability, etc.).
+
+#### 1. Game Mode Presets (`game_mode`)
+
+You can select a standard game mode using the `game_mode` argument in the constructor. This configures the basic flow of the game.
+
+| `game_mode` | Players | Mode | Mechanics |
+|---|---|---|---|
+| `4p-red-single` | 4 | Single Round | No sudden death |
+| `4p-red-east` | 4 | East-only (東風; Tonpuu) | Standard (Tenhou rule) |
+| `4p-red-half` | 4 | Hanchan (半荘) | Standard (Tenhou rule) |
+| `3p-red-single` | 3 | Single Round | No sudden death |
+| `3p-red-east` | 3 | East-only (東風; Tonpuu) | Standard (Tenhou sanma rule) |
+| `3p-red-half` | 3 | Hanchan (半荘) | Standard (Tenhou sanma rule) |
+
+```python
+# Initialize a standard 4-player Hanchan game
+env = RiichiEnv(game_mode="4p-red-half")
+```
+
+#### 2. Customizing Game Rules (`GameRule`)
+
+For detailed rule customization, you can pass a `GameRule` object to the `RiichiEnv` constructor. RiichiEnv provides presets for popular platforms (Tenhou, MJSoul) and allows granular configuration.
+
+```python
+from riichienv import RiichiEnv, GameRule
+
+# Example 1: Use MJSoul rules (allows Ron on Ankan for Kokushi Musou)
+rule_mjsoul = GameRule.default_mjsoul()
+env = RiichiEnv(game_mode="4p-red-half", rule=rule_mjsoul)
+
+# Example 2: Fully custom rules based on Tenhou preset
+rule_custom = GameRule.default_tenhou()
+rule_custom.allows_ron_on_ankan_for_kokushi_musou = True  # Enable Kokushi Chankan
+rule_custom.length_of_game_in_rounds = 8  # Force 8 rounds? (Note: Length is mainly controlled by game_mode logic usually)
+
+env = RiichiEnv(game_mode="4p-red-half", rule=rule_custom)
+```
+
+Detailed mechanic flags (like `allows_ron_on_ankan_for_kokushi_musou`) are defined in the `GameRule` struct. See [RULES.md](docs/RULES.md) for a full list of configurable options.
+
+##### Stable draw wall (`stable_wall`, for duplicate play)
+
+In a duplicate evaluation several agents play the same wall (same `seed`, seats rotated). Normally a chi, pon or kan
+skips the draws of the seats it jumps over, so after the first call every later seat draws a different tile and the
+games are no longer comparable. With `GameRule(seed_mode=SeedMode.PerRound, stable_wall=True)` (default `False`;
+four-player games only: `RiichiEnv` raises `ValueError` for a 3-player game mode with this rule) each seat draws from its own queue instead:
+
+* The 70 live tiles are split into four queues in the normal turn order: the tile that would be the `d`-th draw goes to
+  seat `(oya + d % 4) % 4`, at position `d // 4` of its queue (18 tiles for the two seats from oya, 17 for the others).
+  A seat's `k`-th draw is the `k`-th tile of its queue, whatever the other seats call. With no calls the draws are
+  exactly those of the plain engine (ankan and kakan do not skip anybody).
+* The round still ends when the total of live draws reaches 70 minus the kans, so haitei, houtei and the exhaustive
+  draw come at the same time as in the plain engine.
+* **Overflow.** Calls skip draws, so a seat can run out of queue before the wall is empty. It then takes the *last*
+  tile of the queue that has the most tiles left (ties: the first of those after it in turn order). Taking from the
+  back leaves the victim's own next draws unchanged until it runs out too.
+* **Kans.** The 1st to 4th kan make the last tile of the queue of the seat at offset 1, 0, 3, 2 from oya unreachable
+  (the owners of the last plain wall tiles); an empty queue is skipped.
+* Rinshan tiles and dora / ura indicators are unchanged.
+
+Over 1000 random and 1000 greedy (always-call) single rounds about 2% of the live draws differ from what the seat would
+have drawn if nobody called (78% on the plain wall); overflow, which only touches the last draws of a round, happens in
+about 80% of the rounds that reach the end of the wall (`scripts/stable_wall_overflow.py`).
+
+`env.oracle_snapshot().seat_queues` and `env.get_remaining_wall().seat_queues` give what each seat will draw next
+(`None` without the rule); `live_wall` / `RemainingWall.live` then list the same tiles interleaved as a game without
+calls would draw them, which is not the draw order after calls. `start_from_events` needs the `seat_queues` of the
+`RemainingWall` under the rule, and they must interleave (from oya, then the kan tiles) to exactly `RemainingWall.live`, otherwise it raises `ValueError` and leaves the env as it was. Observations never contain a queue.
+
+### Tile Conversion & Hand Parsing
+
+Standardize between various tile formats (136-tile, MPSZ, MJAI) and easily parse hand strings.
+
+```python
+>>> import riichienv.convert as cvt
+>>> cvt.mpsz_to_tid("1z")
+108
+
+>>> from riichienv import parse_hand
+>>> parse_hand("123m406m789m777z")
+([0, 4, 8, 12, 16, 20, 24, 28, 32, 132, 133, 134], [])
+
+```
+
+See [DATA_REPRESENTATION.md](docs/DATA_REPRESENTATION.md) for more details.
+
+### Hand Evaluation
+
+`HandEvaluator` evaluates a hand for tenpai status, waiting tiles, and winning results. Create an instance with `HandEvaluator(tiles, melds)` or `HandEvaluator.hand_from_text(text)`.
+
+*   `is_tenpai()` — returns whether the hand is in tenpai.
+*   `get_waits()` — returns the list of winning tile IDs (34-tile format, 0–33).
+*   `calc(win_tile, dora_indicators, ura_indicators, conditions)` — evaluates the hand with the given winning tile and returns a `WinResult`.
+
+```python
+>>> from riichienv import HandEvaluator
+>>> import riichienv.convert as cvt
+
+>>> he = HandEvaluator.hand_from_text("111m33p12s111666z")
+>>> he.is_tenpai()
+True
+>>> he.calc(cvt.mpsz_to_tid("3s"), dora_indicators=[], ura_indicators=[])
+WinResult(is_win=True, yakuman=False, ron_agari=12000, tsumo_agari_oya=0, tsumo_agari_ko=0, yaku=[8, 11, 10, 22], han=5, fu=60)
+```
+
+The `yaku` field contains raw yaku IDs. Use `yaku_list()` to get detailed `Yaku` objects with Japanese/English names and platform-specific IDs.
+
+```python
+>>> result = he.calc(cvt.mpsz_to_tid("3s"), dora_indicators=[], ura_indicators=[])
+>>> for y in result.yaku_list():
+...     print(y)
+Yaku(id=8, name='役牌 發', name_en='Yakuhai (hatsu)', tenhou_id=19, mjsoul_id=8)
+Yaku(id=11, name='場風牌', name_en='Yakuhai (round wind)', tenhou_id=14, mjsoul_id=11)
+Yaku(id=10, name='自風牌', name_en='Yakuhai (seat wind)', tenhou_id=10, mjsoul_id=10)
+Yaku(id=22, name='三暗刻', name_en='San Ankou', tenhou_id=29, mjsoul_id=22)
+```
+
+### Shanten Number Calculation
+
+Calculate the shanten number (minimum number of tiles away from tenpai) using lookup tables based on [Cryolite/nyanten](https://github.com/Cryolite/nyanten). Both 4-player and 3-player mahjong are supported.
+
+**4-player mahjong:**
+
+```python
+>>> from riichienv import parse_hand, calculate_shanten
+>>> tiles, _ = parse_hand("123m456p789s11z")
+>>> calculate_shanten(tiles)
+-1  # complete hand
+
+>>> tiles, _ = parse_hand("123m456p78s11z")
+>>> calculate_shanten(tiles)
+0  # tenpai
+```
+
+**3-player mahjong:**
+
+In 3-player mahjong (sanma), tiles 2m-8m do not exist. `calculate_shanten_3p` correctly handles this by treating manzu tiles (1m, 9m) as honor-like tiles with no sequence potential, using the nyanten lookup tables.
+
+```python
+>>> from riichienv import parse_hand, calculate_shanten, calculate_shanten_3p
+>>> tiles, _ = parse_hand("111m123456789s11z")
+>>> calculate_shanten_3p(tiles)
+-1  # complete hand (111m koutsu + souzu shuntsu)
+
+>>> tiles, _ = parse_hand("19m19p19s1234567z")
+>>> calculate_shanten_3p(tiles)
+0   # kokushi tenpai
+
+>>> # Corner case: 3P shanten can differ from 4P
+>>> tiles, _ = parse_hand("1111m111122233z")
+>>> calculate_shanten(tiles), calculate_shanten_3p(tiles)
+(1, 2)  # 4P tenpai path requires drawing 2m/3m, which don't exist in 3P
+```
+
+### Game Visualization
+
+`GameViewer` renders an interactive 3D replay viewer in Jupyter Notebooks. Use `env.get_viewer()` to create a viewer from a `RiichiEnv` instance, or `GameViewer.from_jsonl()` / `GameViewer.from_list()` to load from files or event lists.
+
+```python
+from riichienv import RiichiEnv
+from riichienv.agents import RandomAgent
+
+agent = RandomAgent()
+env = RiichiEnv(game_mode="4p-red-half")
+obs_dict = env.reset()
+while not env.done():
+    actions = {pid: agent.act(obs) for pid, obs in obs_dict.items()}
+    obs_dict = env.step(actions)
+
+env.get_viewer().show()  # displays the 3D viewer in Jupyter
+```
+
+The returned `GameViewer` object also provides methods for programmatic inspection:
+
+```python
+viewer = env.get_viewer()
+viewer.show(step=100, perspective=0)  # show() accepts optional display parameters
+viewer.summary()        # list of round info dicts (bakaze, kyoku, honba, oya, scores)
+viewer.get_results(0)   # list[WinResult] for round 0
+```
+
+See [demos/README.md](riichienv-ui/demos/README.md) for full API details and usage examples.
+
+### Event-driven API for Online Inference
+
+RiichiEnv provides two methods for applying MJAI events, designed for different use cases:
+
+| Method | Signature | Returns | Use case |
+|---|---|---|---|
+| `apply_event` | `apply_event(event)` | `None` | Replay parsing, training data generation |
+| `observe_event` | `observe_event(event, player_id)` | `Observation \| None` | Online inference (bot play) |
+
+**Why two methods?** `apply_event` is minimal — it only updates state, leaving observation timing to the caller. This is ideal for batch replay where all events are pre-determined. `observe_event` combines state update with observation retrieval in a single call, and encapsulates the logic of which events can produce legal actions. This avoids the caller having to manually skip non-action events (`start_game`, `hora`, etc.) and separately call `get_observation()`.
+
+#### `apply_event(event)` — State update only
+
+Applies an MJAI event dict to advance the game state. Observations must be retrieved separately via `get_observation(player_id)`. This is the right choice when replaying full game logs for training data generation, where all events are already known and observation timing is managed externally (e.g., by `KyokuStepIterator`).
+
+After a `hora` or `ryukyoku` event, `env.scores()` reflects the event's `scores` when supplied. If the event supplies only `deltas` (also accepted as `delta`), each seat's change is added to its current balance. Those balances already include any riichi deposits paid at `reach_accepted`. For multiple ron, each `hora` can supply its own payment or an absolute scoreboard. An event without scoring fields preserves the current balances.
+
+A nine-terminals declaration by seat 3 is recorded as `{"type":"ryukyoku","reason":"kyushu_kyuhai","actor":3}`. In both three- and four-player replays, `Kyoku.steps()` yields the declaring player's observation and action. Older MJAI logs can omit the actor if the preceding draw identifies the player.
+
+```python
+env = RiichiEnv(game_mode="4p-red-half")
+env.apply_event({"type": "start_game"})
+env.apply_event({"type": "start_kyoku", "bakaze": "E", ...})
+env.apply_event({"type": "tsumo", "actor": 0, "pai": "5m"})
+# Manually check for actions:
+obs = env.get_observation(player_id=0)
+if obs.legal_actions():
+    ...
+```
+
+#### `observe_event(event, player_id)` — State update + observation
+
+Applies the event and returns an `Observation` if `player_id` has legal actions available. When an opponent declares kakan or kita while the previous kan's indicator is pending, the Tenhou preset offers ron on the declaration. The Mahjong Soul preset offers it on the following `dora` event, so the observation includes the revealed indicator. Other `dora` events return `None`.
+
+This is the recommended API for online inference — feed events one at a time and act whenever a non-`None` observation is returned.
+
+```python
+env = RiichiEnv(game_mode="3p-red-half")
+my_seat = 0
+
+for event in mjai_events:
+    obs = env.observe_event(event, my_seat)
+    if obs is not None:
+        # This player needs to act
+        action = select_action(obs)  # your model logic
+        ...
+```
+
+The key advantage of `observe_event` is that it handles all the complexity of determining when a player needs to act — including reaction phases (pon, chi, ron) after an opponent's discard. A simple loop over events is sufficient for a fully functional bot:
+
+```python
+# 4P example: P1 can pon after P0's discard
+env = RiichiEnv(game_mode="default")
+env.observe_event({"type": "start_game"}, player_id=1)
+env.observe_event({"type": "start_kyoku", ...}, player_id=1)
+env.observe_event({"type": "tsumo", "actor": 0, "pai": "?"}, player_id=1)
+
+obs = env.observe_event(
+    {"type": "dahai", "actor": 0, "pai": "5m", "tsumogiri": True},
+    player_id=1,
+)
+# obs is not None if player 1 can pon/ron the discarded tile
+if obs is not None:
+    for a in obs.legal_actions():
+        print(a.to_mjai())  # e.g. pon, pass
+```
+
+#### Checking actions with `validate_actions`
+
+By default both methods take every action as given. Construct the env with `validate_actions=True` to check each action of a seat whose hand is known (no `?` tiles in its `start_kyoku` hand) against the legal actions that seat was offered. A violation is reported in `last_error`, and the event is still applied. The check generates the legal actions of every seat to move, so leave it off for training data generation and online inference.
+
+```python
+env = RiichiEnv(game_mode="4p-red-half", validate_actions=True)
+for event in mjai_events:
+    env.apply_event(event)
+    if env.last_error is not None:
+        print(env.last_error)  # e.g. seat 3 chose a hora it was not offered
+```
+
+## 🛠 Development
+
+For more architectural details and contribution guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md) and [DEVELOPMENT_GUIDE.md](docs/DEVELOPMENT_GUIDE.md).
+
+Check our [Milestones](https://github.com/smly/RiichiEnv/milestones) for the future roadmap and development plans.
+
+## 📄 License
+
+Apache License 2.0

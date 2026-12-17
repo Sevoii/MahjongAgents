@@ -1,0 +1,11 @@
+**/*.pyc
+**/__pycache__
+**/*.so
+target
+**/.python-version
+trunk
+**/wandb
+**/.env
+debug-riichienv-with-mortal
+mjsoul-parser
+**/.ipynb_checkpoints
