@@ -1,0 +1,45 @@
+# --- local environment / secrets ---
+.venv/
+.idea/
+.vscode/
+.env
+.env.*
+!.env.example
+
+# --- build outputs ---
+target/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*-checkpoint.ipynb
+
+# --- model weights & vendored release files: never distributed from this repo ---
+# Each agent documents what goes here in weights/README.md (filenames + sha256 + source).
+**/weights/*
+!**/weights/README.md
+**/vendor/*
+!**/vendor/README.md
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.npz
+!riichienv_ext/tests/fixtures/*.npz
+# weights.bin of upstream releases (keep Cargo/test data .bin out of this rule by path if needed)
+**/weights.bin
+
+# native binaries of third-party engines
+*.dll
+*.so
+*.dylib
+*.pyd
+*.jar
+
+# --- data ---
+data/*
+!data/README.md
+*.db
