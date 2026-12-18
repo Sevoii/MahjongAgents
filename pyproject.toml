@@ -9,6 +9,7 @@ dependencies = ["riichienv", "riichienv-ext", "mjagents", "riichilab", "mjsim"]
 [project.optional-dependencies]
 model-s = ["mjagents-model-s"]
 epsilon-prism = ["mjagents-epsilon-prism"]   # GPL-3.0; needs the Epsilon release files first (its README)
+miai = ["mjagents-miai"]                      # MIT; needs the Mikiri weights (agents/miai/weights/README.md)
 train = ["mjtrain-model-s"]                    # Model S training (Python >= 3.11)
 
 [dependency-groups]
@@ -19,6 +20,7 @@ package = false
 
 [tool.uv.workspace]
 members = ["riichienv_ext", "mjagents", "agents/model_s", "agents/epsilon_prism", "agents/epsilon_prism/epsilon_rs",
+           "agents/miai", "agents/miai/miai_rs",
            "training/model_s", "riichilab", "simulation"]
 
 [tool.uv.sources]
@@ -29,9 +31,11 @@ mjagents-model-s = { workspace = true }
 mjagents-epsilon-prism = { workspace = true }
 mjtrain-model-s = { workspace = true }
 epsilon-rs = { workspace = true }
+mjagents-miai = { workspace = true }
+miai-rs = { workspace = true }
 riichilab = { workspace = true }
 mjsim = { workspace = true }
 
 [tool.pytest.ini_options]
-testpaths = ["mjagents/tests", "agents/model_s/tests", "agents/epsilon_prism/tests", "training/model_s/tests",
+testpaths = ["mjagents/tests", "agents/model_s/tests", "agents/epsilon_prism/tests", "agents/miai/tests", "training/model_s/tests",
              "riichilab/tests"]

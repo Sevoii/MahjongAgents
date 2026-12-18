@@ -10,8 +10,10 @@ resolution-markers = [
 members = [
     "epsilon-rs",
     "mahjong-agents",
+    "miai-rs",
     "mjagents",
     "mjagents-epsilon-prism",
+    "mjagents-miai",
     "mjagents-model-s",
     "mjsim",
     "mjtrain-model-s",
@@ -349,6 +351,9 @@ dependencies = [
 epsilon-prism = [
     { name = "mjagents-epsilon-prism" },
 ]
+miai = [
+    { name = "mjagents-miai" },
+]
 model-s = [
     { name = "mjagents-model-s" },
 ]
@@ -366,6 +371,7 @@ dev = [
 requires-dist = [
     { name = "mjagents", editable = "mjagents" },
     { name = "mjagents-epsilon-prism", marker = "extra == 'epsilon-prism'", editable = "agents/epsilon_prism" },
+    { name = "mjagents-miai", marker = "extra == 'miai'", editable = "agents/miai" },
     { name = "mjagents-model-s", marker = "extra == 'model-s'", editable = "agents/model_s" },
     { name = "mjsim", editable = "simulation" },
     { name = "mjtrain-model-s", marker = "extra == 'train'", editable = "training/model_s" },
@@ -373,7 +379,7 @@ requires-dist = [
     { name = "riichienv-ext", editable = "riichienv_ext" },
     { name = "riichilab", editable = "riichilab" },
 ]
-provides-extras = ["model-s", "epsilon-prism", "train"]
+provides-extras = ["model-s", "epsilon-prism", "miai", "train"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -508,6 +514,11 @@ wheels = [
 ]
 
 [[package]]
+name = "miai-rs"
+version = "0.1.0"
+source = { editable = "agents/miai/miai_rs" }
+
+[[package]]
 name = "mjagents"
 version = "0.1.0"
 source = { editable = "mjagents" }
@@ -541,6 +552,32 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "epsilon-rs", editable = "agents/epsilon_prism/epsilon_rs" },
+    { name = "mjagents", editable = "mjagents" },
+    { name = "numpy" },
+    { name = "riichienv", directory = "riichienv" },
+    { name = "riichienv-ext", editable = "riichienv_ext" },
+    { name = "safetensors" },
+    { name = "torch" },
+]
+
+[[package]]
+name = "mjagents-miai"
+version = "0.1.0"
+source = { editable = "agents/miai" }
+dependencies = [
+    { name = "miai-rs" },
+    { name = "mjagents" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "riichienv" },
+    { name = "riichienv-ext" },
+    { name = "safetensors" },
+    { name = "torch" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "miai-rs", editable = "agents/miai/miai_rs" },
     { name = "mjagents", editable = "mjagents" },
     { name = "numpy" },
     { name = "riichienv", directory = "riichienv" },

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "miai-rs"
+version = "0.1.0"
+description = "Rust port of Mikiri 2612 (4-player): hand-distance DPs, MJAI state tracking, frame projection"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+
+[tool.maturin]
+module-name = "miai_rs"
+features = ["extension-module"]

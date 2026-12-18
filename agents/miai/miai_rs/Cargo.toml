@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "miai_rs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Rust port of Mikiri 2612 (4-player): hand-distance DPs, MJAI state tracking, frame projection, encoder session"
+publish = false
+
+[lib]
+name = "miai_rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Python bindings. `cargo test` works without Python; maturin enables `extension-module` (see pyproject.toml).
+python = ["dep:pyo3", "dep:numpy"]
+extension-module = ["python", "pyo3/extension-module"]
+
+[dependencies]
+serde_json = "1"
+rayon = "1.10"
+# Same 0.29 line as the rest of the workspace so everything resolves to one pyo3.
+pyo3 = { version = "0.29.2", optional = true }
+numpy = { version = "0.29.0", optional = true }
