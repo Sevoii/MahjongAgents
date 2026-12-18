@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Template of scripts/attn_report.py: the script replaces the DATA placeholder with the head statistics and example rounds. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Round model attention</title>
+<meta name="claude:search" content="An interactive explorer of the attention heads of a riichi mahjong transformer. Pick a pattern to see which layer and head favours it across thousands of decisions, then step through example rounds, switching layers and heads with buttons to see which tokens each decision looks at. Quiet light or dark panels with viridis heat maps; an attention visualizer.">
+<style>
+:root{color-scheme:light dark;--bg:#fbfbfa;--panel:#fff;--ink:#1d1d1f;--muted:#6b6b70;--line:#e3e3e0;--accent:#3b5bdb;--dec:#d9480f;--chip:#f1f1ef}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#141416;--panel:#1c1c1f;--ink:#ececee;--muted:#9a9aa2;--line:#2e2e33;--accent:#8ea5ff;--dec:#ff8a4c;--chip:#26262a}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#141416;--panel:#1c1c1f;--ink:#ececee;--muted:#9a9aa2;--line:#2e2e33;--accent:#8ea5ff;--dec:#ff8a4c;--chip:#26262a}
+:root[data-theme=light]{color-scheme:light}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink);overflow-x:clip}
+header{padding:18px max(20px,3vw) 8px;max-width:1400px;margin:0 auto}
+h1{font-size:22px;margin:0 0 6px;font-weight:650}
+header p{margin:0 0 6px;max-width:80ch;color:var(--muted)}
+.wrap{max-width:1400px;margin:0 auto;padding:0 max(16px,3vw)}
+.muted{color:var(--muted)}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+section h2{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 8px;font-weight:600}
+.row{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:16px;margin:12px 0}
+@media (max-width:1000px){.row{grid-template-columns:minmax(0,1fr)}}
+.col{display:flex;flex-direction:column;gap:16px}
+.group{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.lab{color:var(--muted);margin-right:4px;font-size:13px}
+button.pill{border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:6px;padding:4px 9px;font:13px system-ui,sans-serif;cursor:pointer;min-height:30px}
+button.pill.on{background:var(--accent);border-color:var(--accent);color:#fff}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.controls{display:flex;flex-wrap:wrap;gap:8px 18px;padding:10px 0;align-items:center;position:sticky;top:0;background:var(--bg);z-index:5;border-bottom:1px solid var(--line)}
+label.tog{display:flex;gap:5px;align-items:center;cursor:pointer;user-select:none;font-size:13px}
+.hm{display:grid;grid-template-columns:7.5em repeat(12,minmax(0,1fr));gap:2px;font-size:12px}
+.hm .rl{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted);align-self:center;padding-right:6px;text-align:right}
+.hm .ch{text-align:center;color:var(--muted)}
+.cell{aspect-ratio:1.3;border:0;border-radius:3px;cursor:pointer;font:11px system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:0}
+.cell.on{outline:2px solid var(--accent);outline-offset:1px}
+@media (max-width:600px){.cell{font-size:0}.hm{grid-template-columns:5.5em repeat(12,minmax(0,1fr))}}
+.note{border-left:3px solid var(--accent);padding:2px 0 2px 10px;margin-top:10px}
+.legend{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin-top:8px;flex-wrap:wrap}
+.legend i{display:inline-block;width:140px;height:9px;border-radius:2px}
+.finds{margin:0;padding-left:18px}.finds li{margin-bottom:8px}
+.finds button{margin-left:4px}
+#heat{width:100%;image-rendering:pixelated;cursor:crosshair;display:block;border:1px solid var(--line)}
+#qmark{position:absolute;left:-4px;right:-4px;border:2px solid #ff5a28;border-radius:2px;pointer-events:none}
+#thumbs{display:grid;grid-template-columns:repeat(auto-fill,minmax(74px,1fr));gap:8px}
+.thumb{cursor:pointer;text-align:center;font-size:11px;color:var(--muted);background:none;border:0;padding:0;font-family:inherit}
+.thumb canvas{width:100%;aspect-ratio:1;image-rendering:pixelated;border:2px solid transparent;border-radius:4px;display:block}
+.thumb.on canvas{border-color:var(--accent)}.thumb.on{color:var(--ink);font-weight:600}
+#lh{border-collapse:separate;border-spacing:2px;width:100%}
+#lh td{height:16px;cursor:pointer;border-radius:2px;padding:0}
+#lh td.on{outline:2px solid var(--accent)}
+#lh th{font-weight:400;color:var(--muted);font-size:11px;text-align:right;padding-right:6px;white-space:nowrap}
+#lh thead th{text-align:center;padding:0}
+#tip{position:fixed;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font-size:12px;box-shadow:0 4px 14px rgba(0,0,0,.15);display:none;z-index:20;max-width:400px}
+#chips{display:flex;flex-wrap:wrap;gap:3px;max-height:480px;overflow:auto}
+.chip{padding:1px 5px;border-radius:4px;background:var(--chip);font-size:12px;white-space:nowrap;cursor:pointer;border:1px solid transparent}
+.chip.dec{border-color:var(--dec)}.chip.q{outline:2px solid var(--accent);outline-offset:1px}.chip.fut{opacity:.3}
+.br{flex-basis:100%;height:4px}
+#decs{display:flex;flex-wrap:wrap;gap:4px}
+.dchip{font:12px system-ui,sans-serif;padding:3px 7px;border-radius:4px;border:1px solid var(--line);cursor:pointer;background:var(--panel);color:var(--ink)}
+.dchip.on{border-color:var(--accent);background:var(--accent);color:#fff}.dchip.miss{border-color:var(--dec)}
+table{border-collapse:collapse;width:100%;font-size:12px}
+td{padding:2px 6px 2px 0;vertical-align:middle}
+td.num{text-align:right;font-variant-numeric:tabular-nums;width:52px;color:var(--muted)}
+td.bar{width:38%}
+.barbg{height:9px;background:var(--chip);border-radius:3px;overflow:hidden}.barfg{height:100%;background:var(--accent)}
+#qinfo .big{font-size:15px;font-weight:600}
+footer{max-width:1400px;margin:8px auto 24px;padding:0 max(16px,3vw);color:var(--muted);font-size:12px}
+footer p{max-width:110ch;margin:0 0 6px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Round model attention explorer</h1>
+  <p>Our riichi mahjong transformer reads one round as a sequence of tokens (seat info, draws, discards, calls, riichi) and decides at each of our turns. This page shows where its attention heads look. The head map summarises every decision of 300 validation games; below it you can step through real rounds yourself.</p>
+</header>
+<div class="wrap">
+  <div class="row">
+    <section>
+      <h2>Head map: which heads favour a pattern</h2>
+      <div class="group" id="pats" style="margin-bottom:10px"></div>
+      <div class="hm" id="hm"></div>
+      <div class="legend"><span>avoided</span><i id="leg"></i><span>64× more than chance</span></div>
+      <div class="note" id="hmNote"></div>
+    </section>
+    <section>
+      <h2>Some heads with a job</h2>
+      <ul class="finds" id="finds"></ul>
+      <p class="muted" style="font-size:12px;margin:10px 0 0">Rows are layer applications in the order they run: two prelude blocks, two core blocks repeated three times with the same weights, two coda blocks. Columns are the 12 heads (heads 0-2 share key/value head 0, 3-5 share 1, and so on). Clicking a cell in the map opens that layer and head in the explorer below.</p>
+    </section>
+  </div>
+
+  <div class="controls" id="explorer">
+    <div class="group" id="exs"><span class="lab">Round</span></div>
+    <div class="group" id="layers"><span class="lab">Layer</span></div>
+    <div class="group" id="heads"><span class="lab">Head</span></div>
+    <label class="tog"><input type="checkbox" id="skip0"> drop the sink (token 0), renormalise</label>
+    <label class="tog"><input type="checkbox" id="rownorm" checked> scale each row to its max</label>
+  </div>
+  <p class="muted" id="exDesc" style="margin:10px 0 0"></p>
+  <div class="row">
+    <div class="col">
+      <section>
+        <h2 id="heatTitle">Attention map</h2>
+        <div style="position:relative"><canvas id="heat"></canvas><div id="qmark"></div></div>
+        <div class="legend"><span>0</span><i id="leg2"></i><span id="rampMax">row max</span><span style="margin-left:auto">rows: tokens as queries · columns: tokens they can see · click a row</span></div>
+      </section>
+      <section><h2>Heads of this layer (click to pick)</h2><div id="thumbs"></div></section>
+      <section><h2>Selected token: how focused each layer and head is (dark = focused)</h2><table id="lh"></table></section>
+    </div>
+    <div class="col">
+      <section id="qinfo"></section>
+      <section><h2>Decisions in this round</h2><div id="decs"></div>
+        <p class="muted" style="font-size:12px;margin:6px 0 0">Orange border: the model's top choice differs from the action the player took. Arrow keys: ←/→ token, ↑/↓ decision.</p></section>
+      <section><h2>Where the selected token looks</h2><div id="chips"></div></section>
+      <section><h2>Top tokens</h2><table id="top"></table></section>
+      <section><h2>Weight by token kind</h2><table id="kinds"></table></section>
+    </div>
+  </div>
+</div>
+<footer>
+  <p>How it was measured: attention weights are recomputed next to the model's own attention call (its outputs are unchanged). Head map: at every decision of 300 validation games (Tenhou Houou room, hanchan; one seat per game), the weight on token 0 is removed and the rest renormalised; a pattern's score is the weight on it divided by its share of the tokens the decision can see, so 1× means no preference. Pattern tokens are limited to the current round.</p>
+  <p>Token 0 (round start) works as a parking spot for heads with nothing to fetch; tick "drop the sink" to hide it. Attention shows where a head looks, not what decided the action.</p>
+</footer>
+<div id="tip"></div>
+<script>
+{
+const R = /*__DATA__*/null;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
+const STOPS = [[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]];
+function ramp(t) { t = Math.max(0, Math.min(1, t)) * (STOPS.length - 1);
+  const i = Math.min(STOPS.length - 2, Math.floor(t)), f = t - i, a = STOPS[i], b = STOPS[i + 1];
+  return [0, 1, 2].map(j => Math.round(a[j] + (b[j] - a[j]) * f)); }
+const rgb = c => `rgb(${c.join(",")})`;
+const gradient = f => `linear-gradient(90deg,${[...Array(10).keys()].map(i => rgb(ramp(f(i / 9)))).join(",")})`;
+const tip = $("tip");
+const showTip = (e, h) => { tip.innerHTML = h; tip.style.display = "block"; tip.style.left = Math.min(innerWidth - 410, e.clientX + 14) + "px"; tip.style.top = (e.clientY + 14) + "px"; };
+const hideTip = () => { tip.style.display = "none"; };
+
+// ---- head map
+const S = R.stats, NL = S.layers.length;
+const PATS = [
+  ["riichi_tokens", "Riichi declarations", "Riichi-accepted tokens of this round, at our own-turn decisions after a riichi."],
+  ["same_tile_as_offered", "Tile on offer", "At call/pass decisions: earlier tokens of the tile an opponent just discarded."],
+  ["same_tile_as_played", "Tile we discard", "At discard decisions: tokens of the tile type we then discard."],
+  ["kind:ACT_PON", "Our pons", "Our own pon calls."],
+  ["kind:ACT_CHI", "Our chis", "Our own chi calls."],
+  ["riichi_player_discards", "Riichi player's discards", "With an opponent in riichi: that player's discards this round."],
+  ["other_opp_discards_when_riichi", "Other opponents (riichi)", "With an opponent in riichi: the other opponents' discards."],
+  ["offerer_tokens", "Discarding opponent", "At call/pass decisions: earlier tokens of the opponent whose tile is on offer."],
+  ["kind:SEAT", "Seats and scores", "The four seat tokens: wind, dealer, rank, point gaps."],
+  ["kind:SELF_DRAW", "Our draws", "Our own draws."],
+  ["kind:ACT_DISCARD", "Our discards", "Our own discards."],
+  ["kind:OPP_TURN", "Opponent discards", "Opponent turns (draw and discard in one token)."],
+  ["kind:OPP_CALL", "Opponent calls", "Opponent chi, pon and kan."],
+  ["kind:DORA", "Dora indicators", "Dora indicator tokens."],
+  ["@sink", "Sink (token 0)", "Raw weight on token 0, the round start, before it is removed. Heads park weight there when they have nothing to fetch."],
+  ["@dist", "Distance back", "Average number of tokens between the decision and what the head looks at (brighter = further back)."],
+].filter(p => p[0][0] === "@" ? S.per_head[p[0].slice(1)] : S.metrics[p[0]]);
+let pat = PATS[0][0], sel = null;
+function pdata(key) {
+  if (key[0] === "@") return { v: S.per_head[key.slice(1)], kind: key.slice(1) };
+  const m = S.metrics[key]; return { v: m.enrich, w: m.weight, base: m.base, n: m.n, kind: "enrich" };
+}
+function shadeOf(x, d, max) { return d.kind === "enrich" ? (Math.log2(Math.max(x, 1e-3)) + 2) / 8 : x / max; }
+function drawHM() {
+  const d = pdata(pat), max = Math.max(...d.v.flat()), H = d.v[0].length;
+  let h = "<div></div>" + [...Array(H).keys()].map(i => `<div class="ch">h${i}</div>`).join("");
+  d.v.forEach((row, l) => {
+    h += `<div class="rl" title="${esc(S.layers[l])}">${esc(S.layers[l])}</div>`;
+    row.forEach((x, k) => { const t = shadeOf(x, d, max), c = ramp(t);
+      const txt = d.kind === "enrich" ? (x >= 10 ? Math.round(x) : x.toFixed(1)) : d.kind === "dist" ? Math.round(x) : Math.round(x * 100);
+      h += `<button class="cell${sel && sel[0] === l && sel[1] === k ? " on" : ""}" data-l="${l}" data-h="${k}" aria-label="${esc(S.layers[l])} head ${k}" style="background:${rgb(c)};color:${t > 0.6 ? "#111" : "#fff"}">${txt}</button>`; });
+  });
+  $("hm").innerHTML = h;
+  for (const b of $("hm").querySelectorAll(".cell")) {
+    b.onclick = () => { sel = [+b.dataset.l, +b.dataset.h]; drawHM(); st.l = sel[0]; st.h = sel[1]; render(); };
+    b.onmousemove = e => showTip(e, cellText(+b.dataset.l, +b.dataset.h)); b.onmouseleave = hideTip;
+  }
+  for (const b of $("pats").querySelectorAll("button")) b.classList.toggle("on", b.dataset.k === pat);
+  const p = PATS.find(x => x[0] === pat);
+  $("hmNote").innerHTML = `<b>${esc(p[1])}.</b> ${esc(p[2])}` + (d.base ? ` These are ${(d.base * 100).toFixed(1)}% of the tokens a decision can see; ${d.n.toLocaleString("en-US")} decisions qualify.` : "") +
+    (sel ? `<br>${cellText(sel[0], sel[1])}` : "");
+  $("leg").style.background = gradient(t => t);
+}
+function cellText(l, k) {
+  const d = pdata(pat), x = d.v[l][k];
+  return `<b>${esc(S.layers[l])}, head ${k}</b>: ` + (d.kind === "enrich" ? `${(d.w[l][k] * 100).toFixed(1)}% of its weight here, ${x.toFixed(1)}× chance` :
+    d.kind === "dist" ? `looks ${x.toFixed(1)} tokens back on average` : `${(x * 100).toFixed(1)}% of its weight`);
+}
+$("pats").innerHTML = PATS.map(p => `<button class="pill" data-k="${p[0]}">${esc(p[1])}</button>`).join("");
+for (const b of $("pats").querySelectorAll("button")) b.onclick = () => { pat = b.dataset.k; sel = null; drawHM(); };
+function best(key) { const d = pdata(key); let b = [0, 0]; d.v.forEach((r, l) => r.forEach((x, h) => { if (x > d.v[b[0]][b[1]]) b = [l, h]; })); return b; }
+
+// ---- example rounds
+let ex, X, L, H, Q, K, raw, qIndex, decAt, allDec, decList;
+const st = { l: 0, h: 0, q: 0 };
+const cache = new Map();
+function loadEx(i) {
+  ex = i; X = R.ex[i]; L = X.layers.length; H = X.heads; Q = X.queries.length; K = X.n_keys;
+  raw = Uint8Array.from(atob(X.attn), c => c.charCodeAt(0));
+  qIndex = new Map(X.queries.map((p, j) => [p, j]));
+  allDec = new Set(X.decisions.map(d => d.pos));
+  decAt = new Map(X.decisions.map(d => [d.pos, d])); decList = [...decAt.values()];
+  cache.clear(); thumbsKey = null;
+  const start = X.start != null ? X.start : (decList[0] ? decList[0].pos : 0);
+  st.q = qIndex.get(start) ?? 0;
+  for (const b of $("exs").querySelectorAll("button")) b.classList.toggle("on", +b.dataset.i === i);
+  $("exDesc").textContent = X.desc;
+}
+const skip0 = $("skip0"), rownorm = $("rownorm");
+function matrix(l, h) {
+  const key = `${l},${h},${skip0.checked}`; if (cache.has(key)) return cache.get(key);
+  const ls = l < 0 ? [...Array(L).keys()] : [l], hs = h < 0 ? [...Array(H).keys()] : [h], n = ls.length * hs.length;
+  const m = new Float32Array(Q * K);
+  for (const a of ls) for (const b of hs) { const o = (a * H + b) * Q * K; for (let i = 0; i < Q * K; i++) { const v = raw[o + i] / 255; m[i] += v * v / n; } }
+  if (skip0.checked) for (let q = 0; q < Q; q++) { const r = q * K; let s = 0; m[r] = 0; for (let k = 1; k < K; k++) s += m[r + k]; if (s > 0) for (let k = 1; k < K; k++) m[r + k] /= s; }
+  cache.set(key, m); return m;
+}
+const row = (m, q) => m.subarray(q * K, (q + 1) * K);
+const rowMax = r => { let x = 0; for (const v of r) if (v > x) x = v; return x || 1; };
+const shade = (p, mx) => rownorm.checked ? p / mx : Math.sqrt(p);
+function paint(cv, m) {
+  cv.width = K; cv.height = Q; const ctx = cv.getContext("2d"), img = ctx.createImageData(K, Q);
+  for (let q = 0; q < Q; q++) { const r = row(m, q), mx = rowMax(r), qp = X.queries[q];
+    for (let k = 0; k < K; k++) { const o = (q * K + k) * 4; if (k > qp) { img.data[o + 3] = 0; continue; }
+      const c = ramp(shade(r[k], mx)); img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = 255; } }
+  ctx.putImageData(img, 0, 0);
+}
+const heat = $("heat");
+function drawHeat() {
+  paint(heat, matrix(st.l, st.h));
+  const hh = Math.max(140, Math.min(620, heat.clientWidth * Q / K)); heat.style.height = hh + "px";
+  $("qmark").style.top = (st.q * hh / Q - 2) + "px"; $("qmark").style.height = (hh / Q + 4) + "px";
+  $("heatTitle").textContent = `Attention map: ${st.l < 0 ? "mean of layers" : X.layers[st.l]}, ${st.h < 0 ? "mean of heads" : "head " + st.h}`;
+}
+let thumbsKey = null;
+function drawThumbs() {
+  const box = $("thumbs"); box.innerHTML = "";
+  for (let h = -1; h < H; h++) {
+    const d = document.createElement("button"); d.className = "thumb" + (h === st.h ? " on" : "");
+    const c = document.createElement("canvas"); paint(c, matrix(st.l, h));
+    d.append(c, h < 0 ? "mean" : `h${h}`); d.onclick = () => { st.h = h; render(); }; box.append(d);
+  }
+}
+const entropy = r => { let e = 0; for (const p of r) if (p > 0) e -= p * Math.log(p); return e; };
+function drawLH() {
+  const t = $("lh"), maxE = Math.log(X.queries[st.q] + 1) || 1;
+  t.innerHTML = "<thead><tr><th></th><th>mean</th>" + [...Array(H).keys()].map(h => `<th>${h}</th>`).join("") + "</tr></thead>";
+  const body = document.createElement("tbody");
+  for (let l = -1; l < L; l++) {
+    const tr = document.createElement("tr"); tr.innerHTML = `<th>${l < 0 ? "mean" : esc(X.layers[l])}</th>`;
+    for (let h = -1; h < H; h++) {
+      const r = row(matrix(l, h), st.q), e = entropy(r), td = document.createElement("td");
+      td.style.background = rgb(ramp(e / maxE)); if (l === st.l && h === st.h) td.className = "on";
+      let b = 0; for (let k = 1; k < K; k++) if (r[k] > r[b]) b = k;
+      td.onmousemove = ev => showTip(ev, `<b>${l < 0 ? "mean of layers" : esc(X.layers[l])}</b>, ${h < 0 ? "mean of heads" : "head " + h}<br>top token #${b} ${esc(X.tokens[b].l)} (${(r[b] * 100).toFixed(1)}%)`);
+      td.onmouseleave = hideTip; td.onclick = () => { st.l = l; st.h = h; render(); }; tr.append(td);
+    }
+    body.append(tr);
+  }
+  t.append(body);
+}
+const hit = d => Object.values(d.preds).some(t => t[0] && t[0][0] === d.label);
+function drawInfo() {
+  const qp = X.queries[st.q], t = X.tokens[qp], d = decAt.get(qp);
+  $("qinfo").innerHTML = `<h2>Selected token</h2><div class="big">#${qp} ${esc(t.l)}</div><div class="muted">${esc(t.d)}</div>` + (d ?
+    `<div style="margin-top:6px"><span class="muted">decision · played:</span> <b>${esc(d.label)}</b><br>` + Object.entries(d.preds).map(([hd, tp]) =>
+      `<span class="muted">model ${esc(hd)}:</span> ` + tp.map(([n, p]) => `<b style="${n === d.label ? "color:var(--accent)" : ""}">${esc(n)}</b> ${Math.round(p * 100)}%`).join(" · ")).join("<br>") + "</div>" :
+    `<div class="muted" style="margin-top:6px">not a decision point</div>`);
+}
+function drawDecs() {
+  $("decs").innerHTML = decList.map(d => `<button class="dchip${qIndex.get(d.pos) === st.q ? " on" : ""}${hit(d) ? "" : " miss"}" data-p="${d.pos}">#${d.pos} ${esc(d.label)}</button>`).join("");
+  for (const b of $("decs").querySelectorAll("button")) b.onclick = () => { st.q = qIndex.get(+b.dataset.p); render(); };
+}
+function drawChips() {
+  const qp = X.queries[st.q], r = row(matrix(st.l, st.h), st.q), mx = rowMax(r);
+  let h = "";
+  for (let k = 0; k < K; k++) {
+    const t = X.tokens[k]; if (k > 0 && t.k === "ROUND_START") h += '<div class="br"></div>';
+    let style = "";
+    if (k <= qp) { const s = shade(r[k], mx); if (s > 0.02) { const c = ramp(s); style = `background:${rgb(c)};color:${s > 0.55 ? "#111" : "#fff"}`; } }
+    h += `<span class="chip${allDec.has(k) ? " dec" : ""}${k === qp ? " q" : ""}${k > qp ? " fut" : ""}" data-k="${k}" style="${style}">${esc(t.l)}</span>`;
+  }
+  $("chips").innerHTML = h;
+}
+function drawTop() {
+  const qp = X.queries[st.q], r = row(matrix(st.l, st.h), st.q);
+  const idx = [...Array(qp + 1).keys()].sort((a, b) => r[b] - r[a]).slice(0, 12), mx = r[idx[0]] || 1;
+  $("top").innerHTML = idx.map(k => `<tr><td class="num">#${k}</td><td>${esc(X.tokens[k].l)}</td><td class="bar"><div class="barbg"><div class="barfg" style="width:${r[k] / mx * 100}%"></div></div></td><td class="num">${(r[k] * 100).toFixed(1)}%</td></tr>`).join("");
+  const by = new Map(); for (let k = 0; k <= qp; k++) by.set(X.tokens[k].k, (by.get(X.tokens[k].k) || 0) + r[k]);
+  const ks = [...by.entries()].sort((a, b) => b[1] - a[1]), km = ks[0][1] || 1;
+  $("kinds").innerHTML = ks.filter(([, v]) => v > 0.001).map(([n, v]) => `<tr><td>${esc(n)}</td><td class="bar"><div class="barbg"><div class="barfg" style="width:${v / km * 100}%"></div></div></td><td class="num">${(v * 100).toFixed(1)}%</td></tr>`).join("");
+}
+function buildPills() {
+  const mk = (box, label, val, key) => { const b = document.createElement("button"); b.className = "pill"; b.textContent = label; b.dataset.v = val;
+    b.onclick = () => { st[key] = val; render(); }; box.append(b); };
+  mk($("layers"), "mean", -1, "l"); R.stats.layers.forEach((n, i) => mk($("layers"), n, i, "l"));
+  mk($("heads"), "mean", -1, "h"); for (let h = 0; h < R.ex[0].heads; h++) mk($("heads"), String(h), h, "h");
+  R.ex.forEach((x, i) => { const b = document.createElement("button"); b.className = "pill"; b.textContent = x.name; b.dataset.i = i;
+    b.onclick = () => { loadEx(i); render(); }; $("exs").append(b); });
+}
+function render() {
+  for (const b of $("layers").querySelectorAll("button")) b.classList.toggle("on", +b.dataset.v === st.l);
+  for (const b of $("heads").querySelectorAll("button")) b.classList.toggle("on", +b.dataset.v === st.h);
+  drawHeat();
+  const tk = `${ex},${st.l},${st.h},${skip0.checked},${rownorm.checked}`;
+  if (tk !== thumbsKey) { drawThumbs(); thumbsKey = tk; }
+  drawLH(); drawInfo(); drawDecs(); drawChips(); drawTop();
+}
+// findings with "show me" buttons: pattern + head + example round
+function finding(text, key, exI) { return { text, key, exI }; }
+const FINDS = [
+  finding("A riichi detector: riichi declarations are under 2% of the tokens, yet one head gives them most of its weight for the rest of the round.", "riichi_tokens", 0),
+  finding("A tile matcher: when an opponent discards a tile we could call, one head looks at the earlier copies of that tile.", "same_tile_as_offered", 1),
+  finding("Call memory: the hand input has no melds, so heads keep track of our own pon and chi tokens instead.", "kind:ACT_PON", 1),
+  finding("Reading the riichi player: late layers look harder at the riichi player's discards than at the other opponents'.", "riichi_player_discards", 0),
+  finding("The sink: early layers park most of their weight on the round-start token when they have nothing to fetch.", "@sink", 2),
+];
+$("finds").innerHTML = FINDS.map((f, i) => `<li>${esc(f.text)}<button class="pill" data-i="${i}">show me</button></li>`).join("");
+for (const b of $("finds").querySelectorAll("button")) b.onclick = () => {
+  const f = FINDS[+b.dataset.i]; pat = f.key; sel = best(f.key); drawHM();
+  loadEx(Math.min(f.exI, R.ex.length - 1)); st.l = sel[0]; st.h = sel[1]; render();
+  $("explorer").scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+};
+heat.onmousemove = e => { const b = heat.getBoundingClientRect(), k = Math.floor((e.clientX - b.left) / b.width * K), q = Math.floor((e.clientY - b.top) / b.height * Q);
+  if (k < 0 || q < 0 || k >= K || q >= Q) return hideTip(); const qp = X.queries[q];
+  showTip(e, `query #${qp} <b>${esc(X.tokens[qp].l)}</b><br>key #${k} <b>${esc(X.tokens[k].l)}</b><br>` + (k > qp ? "future (masked)" : `weight ${(matrix(st.l, st.h)[q * K + k] * 100).toFixed(2)}%`)); };
+heat.onmouseleave = hideTip;
+heat.onclick = e => { const b = heat.getBoundingClientRect(); st.q = Math.max(0, Math.min(Q - 1, Math.floor((e.clientY - b.top) / b.height * Q))); render(); };
+$("chips").addEventListener("mousemove", e => { const c = e.target.closest(".chip"); if (!c) return hideTip();
+  const k = +c.dataset.k, qp = X.queries[st.q], r = row(matrix(st.l, st.h), st.q);
+  showTip(e, `${esc(X.tokens[k].d)}<br>weight ${(k <= qp ? r[k] * 100 : 0).toFixed(2)}%`); });
+$("chips").addEventListener("mouseleave", hideTip);
+$("chips").addEventListener("click", e => { const c = e.target.closest(".chip"); if (c && qIndex.has(+c.dataset.k)) { st.q = qIndex.get(+c.dataset.k); render(); } });
+skip0.onchange = () => { cache.clear(); thumbsKey = null; render(); };
+rownorm.onchange = () => { thumbsKey = null; $("rampMax").textContent = rownorm.checked ? "row max" : "100% (sqrt scale)"; render(); };
+addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.key === "ArrowLeft") st.q = Math.max(0, st.q - 1);
+  else if (e.key === "ArrowRight") st.q = Math.min(Q - 1, st.q + 1);
+  else if (e.key === "ArrowDown") { const n = decList.find(d => qIndex.get(d.pos) > st.q); if (!n) return; st.q = qIndex.get(n.pos); }
+  else if (e.key === "ArrowUp") { const p = [...decList].reverse().find(d => qIndex.get(d.pos) < st.q); if (!p) return; st.q = qIndex.get(p.pos); }
+  else return;
+  e.preventDefault(); render();
+});
+$("leg2").style.background = gradient(t => t);
+buildPills();
+sel = best(pat); drawHM();
+loadEx(0); st.l = sel[0]; st.h = sel[1];
+render();
+const ro = new ResizeObserver(() => drawHeat()); ro.observe(heat);
+}
+</script>
+</body>
+</html>

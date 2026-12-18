@@ -213,6 +213,8 @@ class ModelAgent:
     """
 
     needs_omniscient = True
+    # (checkpoint, device) -> (model, ModelConfig, config dict); training tools swap in a loader for run dirs
+    loader = staticmethod(lambda checkpoint, device: load_model(checkpoint, device))
 
     def __init__(self, checkpoint, device: Optional[str] = None, greedy: bool = True, temperature: Optional[float] = None,
                  batch_size: int = 64, amp: Optional[str] = "bf16", controlled=None, seed: int = 0,
@@ -220,7 +222,7 @@ class ModelAgent:
                  kv_cache: bool = False, max_tokens: Optional[int] = None, fast: bool = True,
                  graphs: Optional[str] = "auto", cache_len: int = 192, graph_rows: int = 8):
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.model, self.mcfg, self.raw_config = load_model(checkpoint, self.device)
+        self.model, self.mcfg, self.raw_config = self.loader(checkpoint, self.device)
         self.round = self.mcfg.format == "round"
         self.checkpoint = str(checkpoint)
         self.name = name

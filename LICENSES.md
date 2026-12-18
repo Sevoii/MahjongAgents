@@ -10,6 +10,7 @@ so here and in the package's README. Model weights and third-party engine binari
 | `riichienv_ext/` | MIT (clean-room Mortal-46 interface, see `PROVENANCE.md`) | none | ours |
 | `mjagents/` | MIT | none | ours |
 | `agents/model_s/` | MIT | not distributed | ours |
+| `training/model_s/` | MIT | none (runs and data stay local) | ours |
 | `agents/epsilon_prism/` (incl. `epsilon_rs/`) | GPL-3.0-or-later (port of Epsilon's GPL-3.0 code) | MIT upstream, not distributed | [KoutaChan/Epsilon](https://github.com/KoutaChan/Epsilon), ported in EpsilonPrismPort |
 | `agents/miai/` | MIT adapter, once imported; engine MIT | Miai Model License 1.0, not distributed | [Miai Mahjong](https://riichi.miai.moe/) |
 | `riichilab/` | MIT | none | ours |

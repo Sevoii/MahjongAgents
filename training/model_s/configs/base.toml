@@ -1,0 +1,58 @@
+name = "base"
+
+[model]
+preset = "base"
+core_ffn = "dense"           # plain SwiGLU looped core; the moe_* / n_experts keys below only apply with core_ffn = "moe"
+moe_gate = "sigmoid_norm"   # gate_b (main architecture, 2026-12-07; docs/plans/tuning_results.md §6-9)
+moe_top_k = 4
+n_experts = 32
+moe_expert_div = 4          # routed experts at 1/4 width; the shared expert keeps full width
+
+[data]
+tokens_per_batch = 16384
+num_workers = 4  # NOTE: the worker count is part of the data-stream identity; resuming a checkpoint made with
+                 # another count (older presets used 6) fails the stream guard -- pass --set data.num_workers=6 for such runs
+
+[optim]
+lr_adamw = 2e-3   # tuning §4 (base transfer check)
+lr_muon = 2e-3
+warmup_steps = 200
+
+[train]
+max_steps = 100000          # run length: to be decided (user); set with --set train.max_steps=...
+tokens_per_step = 65536     # tuning §2/§4 (larger may suit long runs; not swept on base)
+compile = true              # WSL/Linux (Triton); tuning speed tables
+ema_decay = 0.999           # tuning §8: better intermediate checkpoints, ~free
+eval_every = 1000
+ckpt_every = 1000
+
+
+[moe]
+balance = "bias"            # aux-loss-free balancing (Switch loss weight forced to 0)
+bias_update = 0.02
+router_optimizer = "adamw"
+router_wd = 0.0
+
+[loss]                      # aux heads x2 (tuning §3), router z-loss 1e-4
+w_z = 1e-4
+w_next_kind = 0.1
+w_next_actor = 0.04
+w_next_tile = 0.04
+w_tenpai = 0.1
+w_waits = 0.1
+w_shanten = 0.1
+w_outcome = 0.1
+
+# [system]  (defaults shown) keep the PC usable while training
+# low_priority = true   # BELOW_NORMAL priority (Windows) / nice 10 (Linux), trainer and loader workers
+# torch_threads = 4     # trainer torch threads; loader workers use 1
+
+# [moe]  (defaults shown; defaults reproduce the previous behaviour)
+# balance = "loss"       # "loss" = Switch loss + z-loss | "bias" = aux-loss-free selection bias (Switch weight -> 0)
+# bias_update = 1e-3     # u in b_i += u * sign(mean_load - load_i), after every optimizer step
+# jitter_steps = 0       # router-input multiplicative noise for the first N steps (0 = off)
+# jitter_eps = 0.01
+# revive_below = 0.0     # >0: expert with a smaller slot share (fraction of top-k assignments) over the last log window gets the busiest expert's weights
+# revive_noise = 0.01
+# warn_below = 0.02      # warn when an expert's slot share (fraction of top-k assignments) falls below this, stated for 8
+#                        # experts (scaled by 8/n_experts); at moe_top_k=k, token coverage = k x slot share

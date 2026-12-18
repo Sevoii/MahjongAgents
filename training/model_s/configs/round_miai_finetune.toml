@@ -1,0 +1,69 @@
+# Fine-tune round_base_1ep/best_00091000 on Miai B's riichi.dev games (bot 553, docs/plans/round_format_plan.md §15).
+# Data: scripts/build_riichilab_shards.py --bot-id 553 --out data/riichilab_miai_b (1,717 train / 226 val / 227 test games).
+# Only Miai B's seat is a sample (data.seat = "index"), so the policy loss covers its decisions only; the other seats
+# are context. Model and loss settings match the pretraining run.
+name = "round-miai-finetune"
+
+[model]
+preset = "base"
+format = "round"
+core_ffn = "dense"
+moe_gate = "sigmoid_norm"
+moe_top_k = 4
+n_experts = 32
+moe_expert_div = 4
+
+[data]
+index_path = "data/riichilab_miai_b/index/games.npz"
+format = "round"
+seat = "index"               # the bot's seat in each game, from the index
+max_len = 128
+block_games = 64
+dragon_rot = "random"
+suit_perm = "random"
+tokens_per_batch = 16384
+bucket_size = 1024
+pad_to_multiple = 16
+num_workers = 2
+eval_batches = 64            # more than the val set holds (~12 batches): evaluates all of it
+
+[optim]
+lr_adamw = 2e-4              # the pretraining LR floor (peak 2e-3 x 0.1)
+lr_muon = 2e-4
+warmup_steps = 20
+min_lr_ratio = 0.1
+
+[train]
+init_from = "runs/round_base_1ep/best_00091000"
+init_scope = "all"           # every weight, heads included
+eval_at_start = true         # baseline: the pretrained model on Miai B's val games
+max_steps = 500              # ~83 steps per epoch of 1,717 games -> ~6 epochs; the best checkpoint is kept
+tokens_per_step = 16384
+compile = false              # Windows eager
+ema_decay = 0.99             # short run: 0.999 would barely move from the start
+eval_every = 25
+ckpt_every = 100
+keep_last = 2
+
+[moe]
+balance = "bias"
+bias_update = 0.02
+router_optimizer = "adamw"
+router_wd = 0.0
+
+[loss]
+head_norm = "decisions"
+w_z = 1e-4
+w_next_kind = 0.1
+w_next_actor = 0.04
+w_next_tile = 0.04
+w_tenpai = 0.1
+w_waits = 0.1
+w_shanten = 0.1
+w_outcome = 0.1
+w_turn_action = 1.0
+w_discard = 1.0
+w_response = 1.0
+w_kan_select = 0.5
+w_discard_copy = 0.2
+w_call_red = 0.2

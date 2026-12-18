@@ -1,0 +1,15 @@
+[project]
+name = "mjtrain-model-s"
+version = "0.1.0"
+description = "Training for Model S: shard data pipeline, supervised pretraining, self-play collection, attention viz"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["numpy", "torch", "safetensors", "requests", "riichienv", "riichienv-ext", "mjagents", "mjagents-model-s"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mjtrain_model_s"]

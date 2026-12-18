@@ -43,3 +43,6 @@ __pycache__/
 data/*
 !data/README.md
 *.db
+
+# training outputs
+runs/

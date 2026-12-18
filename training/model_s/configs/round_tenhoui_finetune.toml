@@ -1,0 +1,68 @@
+# Fine-tune round_base_1ep/best_00091000 on the Tenhou-i seats of the human games (dan code 20), as the
+# first stage of Tenhou-i -> Miai B (docs/plans/round_format_plan.md §15). Index: scripts/build_dan_index.py --min-dan 20
+# --out data/index_tenhoui (15,608 train / 173 val / 162 test seats). Same settings as round_miai_finetune.toml otherwise.
+name = "round-tenhoui-finetune"
+
+[model]
+preset = "base"
+format = "round"
+core_ffn = "dense"
+moe_gate = "sigmoid_norm"
+moe_top_k = 4
+n_experts = 32
+moe_expert_div = 4
+
+[data]
+index_path = "data/index_tenhoui/games.npz"
+format = "round"
+seat = "index"               # every Tenhou-i seat (index seat_mask)
+max_len = 128
+block_games = 64
+dragon_rot = "random"
+suit_perm = "random"
+tokens_per_batch = 16384
+bucket_size = 1024
+pad_to_multiple = 16
+num_workers = 4
+eval_batches = 64            # more than the val set holds (~9 batches): evaluates all of it
+
+[optim]
+lr_adamw = 2e-4              # the pretraining LR floor (peak 2e-3 x 0.1)
+lr_muon = 2e-4
+warmup_steps = 50
+min_lr_ratio = 0.1
+
+[train]
+init_from = "runs/round_base_1ep/best_00091000"
+init_scope = "all"           # every weight, heads included
+eval_at_start = true         # baseline: the pretrained model on the Tenhou-i val seats
+max_steps = 1500             # ~2 epochs: 15,608 seats x ~10.6 rounds x ~75 tokens = ~12.4M tokens per epoch
+tokens_per_step = 16384
+compile = false              # Windows eager
+ema_decay = 0.995
+eval_every = 50
+ckpt_every = 250
+keep_last = 2
+
+[moe]
+balance = "bias"
+bias_update = 0.02
+router_optimizer = "adamw"
+router_wd = 0.0
+
+[loss]
+head_norm = "decisions"
+w_z = 1e-4
+w_next_kind = 0.1
+w_next_actor = 0.04
+w_next_tile = 0.04
+w_tenpai = 0.1
+w_waits = 0.1
+w_shanten = 0.1
+w_outcome = 0.1
+w_turn_action = 1.0
+w_discard = 1.0
+w_response = 1.0
+w_kan_select = 0.5
+w_discard_copy = 0.2
+w_call_red = 0.2

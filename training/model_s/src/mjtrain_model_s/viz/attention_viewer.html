@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Template of mjtrain_model_s/viz/attention.py: the script replaces the DATA placeholder below with the captured weights. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Attention viewer</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1d1d1f; --muted: #6b6b70; --line: #e3e3e0;
+    --accent: #3b5bdb; --dec: #d9480f; --chip: #f1f1ef;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141416; --panel: #1c1c1f; --ink: #ececee; --muted: #9a9aa2; --line: #2e2e33;
+            --accent: #8ea5ff; --dec: #ff8a4c; --chip: #26262a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  header { padding: 14px 20px 10px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 16px; margin: 0 0 2px; font-weight: 600; }
+  .muted { color: var(--muted); }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 10px 20px; border-bottom: 1px solid var(--line);
+              align-items: center; position: sticky; top: 0; background: var(--bg); z-index: 5; }
+  .group { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .group > span.lab { color: var(--muted); margin-right: 4px; }
+  button.pill { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px;
+                padding: 2px 7px; font: inherit; cursor: pointer; }
+  button.pill.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  label.tog { display: flex; gap: 5px; align-items: center; cursor: pointer; user-select: none; }
+  main { display: grid; grid-template-columns: minmax(380px, 1fr) minmax(420px, 1.1fr); gap: 16px; padding: 16px 20px; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+  section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+  .col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  #heat { width: 100%; image-rendering: pixelated; cursor: crosshair; display: block; border: 1px solid var(--line); }
+  #thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(78px, 1fr)); gap: 8px; }
+  .thumb { cursor: pointer; text-align: center; font-size: 11px; color: var(--muted); }
+  .thumb canvas { width: 100%; aspect-ratio: 1; image-rendering: pixelated; border: 2px solid transparent; border-radius: 4px; display: block; }
+  .thumb.on canvas { border-color: var(--accent); }
+  .thumb.on { color: var(--ink); font-weight: 600; }
+  #qmark { position: absolute; left: -4px; right: -4px; border: 2px solid #ff5a28; border-radius: 2px; pointer-events: none; }
+  #lh { border-collapse: separate; border-spacing: 2px; width: 100%; }
+  #lh td { height: 18px; cursor: pointer; border-radius: 2px; padding: 0; }
+  #lh td.on { outline: 2px solid var(--accent); }
+  #lh th { font-weight: 400; color: var(--muted); font-size: 11px; text-align: right; padding-right: 6px; white-space: nowrap; }
+  #lh thead th { text-align: center; padding: 0; }
+  #tip { position: fixed; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+         padding: 5px 8px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.15); display: none; z-index: 20; max-width: 420px; }
+  #chips { display: flex; flex-wrap: wrap; gap: 3px; max-height: 520px; overflow: auto; }
+  .chip { padding: 1px 5px; border-radius: 4px; background: var(--chip); font-size: 12px; white-space: nowrap; cursor: pointer;
+          border: 1px solid transparent; }
+  .chip.dec { border-color: var(--dec); }
+  .chip.q { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .chip.fut { opacity: .3; }
+  .br { flex-basis: 100%; height: 4px; }
+  #decs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .dchip { font-size: 12px; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--line); cursor: pointer; background: var(--panel); }
+  .dchip.on { border-color: var(--accent); background: var(--accent); color: #fff; }
+  .dchip.miss { border-color: var(--dec); }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  td { padding: 2px 6px 2px 0; vertical-align: middle; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; width: 52px; color: var(--muted); }
+  td.bar { width: 38%; }
+  .barbg { height: 9px; background: var(--chip); border-radius: 3px; overflow: hidden; }
+  .barfg { height: 100%; background: var(--accent); }
+  #qinfo .lab { font-size: 15px; font-weight: 600; }
+  .preds { margin-top: 6px; display: flex; flex-direction: column; gap: 2px; }
+  .kbd { font-family: ui-monospace, monospace; border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; font-size: 11px; }
+  .legend { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .legend canvas { width: 120px; height: 9px; border-radius: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <div class="muted" id="sub"></div>
+</header>
+<div class="controls">
+  <div class="group" id="layers"><span class="lab">Layer</span></div>
+  <div class="group" id="heads"><span class="lab">Head</span></div>
+  <label class="tog"><input type="checkbox" id="skip0"> drop sink (token 0), renormalise</label>
+  <label class="tog"><input type="checkbox" id="rownorm" checked> scale each row to its max</label>
+  <span class="muted"><span class="kbd">←</span><span class="kbd">→</span> query · <span class="kbd">↑</span><span class="kbd">↓</span> decision · <span class="kbd">[</span><span class="kbd">]</span> layer · <span class="kbd">,</span><span class="kbd">.</span> head</span>
+</div>
+<main>
+  <div class="col">
+    <section>
+      <h2 id="heatTitle">Attention map</h2>
+      <div style="position:relative"><canvas id="heat"></canvas><div id="qmark"></div></div>
+      <div class="legend"><span>0</span><canvas id="ramp" width="120" height="1"></canvas><span id="rampMax">max</span>
+        <span style="margin-left:auto" id="axes"></span></div>
+    </section>
+    <section>
+      <h2>Heads of this layer (click to pick)</h2>
+      <div id="thumbs"></div>
+    </section>
+    <section>
+      <h2>Selected query: layer × head entropy (low = focused); click a cell to jump</h2>
+      <table id="lh"></table>
+      <div class="legend"><span>focused</span><canvas id="ramp2" width="120" height="1"></canvas><span>spread</span></div>
+    </section>
+  </div>
+  <div class="col">
+    <section id="qinfo"></section>
+    <section>
+      <h2>Decisions in view</h2>
+      <div id="decs"></div>
+    </section>
+    <section>
+      <h2>Where the query looks: every key token, shaded by weight</h2>
+      <div id="chips"></div>
+    </section>
+    <section>
+      <h2>Top keys</h2>
+      <table id="top"></table>
+    </section>
+    <section>
+      <h2>Weight by token kind</h2>
+      <table id="kinds"></table>
+    </section>
+  </div>
+</main>
+<div id="tip"></div>
+<script>
+const D = /*__DATA__*/null;
+const L = D.layers.length, H = D.heads, Q = D.queries.length, K = D.n_keys;
+const raw = Uint8Array.from(atob(D.attn), c => c.charCodeAt(0));
+const qIndex = new Map(D.queries.map((p, i) => [p, i]));
+const allDec = new Set(D.decisions.map(d => d.pos));
+const decAt = new Map(D.decisions.filter(d => qIndex.has(d.pos)).map(d => [d.pos, d]));
+const decList = [...decAt.values()];
+const state = { l: L - 1, h: -1, q: decList.length ? qIndex.get(decList[0].pos) : Q - 1 };
+const cache = new Map();
+
+// viridis-like ramp
+const STOPS = [[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]];
+function ramp(t) {
+  t = Math.max(0, Math.min(1, t)) * (STOPS.length - 1);
+  const i = Math.min(STOPS.length - 2, Math.floor(t)), f = t - i, a = STOPS[i], b = STOPS[i + 1];
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+}
+
+// p values [Q*K] of layer l (-1 = mean) and head h (-1 = mean), after the sink option
+function matrix(l, h) {
+  const key = `${l},${h},${skip0.checked}`;
+  if (cache.has(key)) return cache.get(key);
+  const ls = l < 0 ? [...Array(L).keys()] : [l], hs = h < 0 ? [...Array(H).keys()] : [h];
+  const m = new Float32Array(Q * K), n = ls.length * hs.length;
+  for (const li of ls) for (const hi of hs) {
+    const off = (li * H + hi) * Q * K;
+    for (let i = 0; i < Q * K; i++) { const v = raw[off + i] / 255; m[i] += v * v / n; }
+  }
+  if (skip0.checked) for (let q = 0; q < Q; q++) {
+    const r = q * K; let s = 0; m[r] = 0;
+    for (let k = 1; k < K; k++) s += m[r + k];
+    if (s > 0) for (let k = 1; k < K; k++) m[r + k] /= s;
+  }
+  cache.set(key, m);
+  return m;
+}
+function row(m, q) { return m.subarray(q * K, (q + 1) * K); }
+function rowMax(r) { let x = 0; for (const v of r) if (v > x) x = v; return x || 1; }
+function shade(p, mx) { return rownorm.checked ? p / mx : Math.sqrt(p); }
+
+function paint(canvas, m, mark) {
+  canvas.width = K; canvas.height = Q;
+  const ctx = canvas.getContext("2d"), img = ctx.createImageData(K, Q);
+  for (let q = 0; q < Q; q++) {
+    const r = row(m, q), mx = rowMax(r), qp = D.queries[q];
+    for (let k = 0; k < K; k++) {
+      const o = (q * K + k) * 4;
+      if (k > qp) { img.data[o + 3] = 0; continue; }
+      const c = ramp(shade(r[k], mx));
+      img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  if (mark) { ctx.fillStyle = "rgba(255,80,40,.9)"; ctx.fillRect(0, state.q, 1, 1); ctx.fillRect(K - 1, state.q, 1, 1); }
+}
+
+const heat = document.getElementById("heat"), tip = document.getElementById("tip");
+function drawHeat() {
+  const m = matrix(state.l, state.h);
+  paint(heat, m, false);
+  // CSS size: width 100%, height keeps pixels square-ish but at least readable
+  const hh = Math.max(120, Math.min(560, heat.clientWidth * Q / K));
+  heat.style.height = hh + "px";
+  const mk = document.getElementById("qmark");
+  mk.style.top = (state.q * hh / Q - 2) + "px"; mk.style.height = (hh / Q + 4) + "px";
+  document.getElementById("heatTitle").textContent =
+    `Attention map: ${state.l < 0 ? "mean of all layers" : D.layers[state.l]}, ${state.h < 0 ? "mean of heads" : "head " + state.h}`;
+  document.getElementById("axes").textContent = `rows: ${Q} queries · columns: ${K} keys`;
+}
+function drawThumbs() {
+  const box = document.getElementById("thumbs"); box.innerHTML = "";
+  for (let h = -1; h < H; h++) {
+    const d = document.createElement("div"); d.className = "thumb" + (h === state.h ? " on" : "");
+    const c = document.createElement("canvas"); paint(c, matrix(state.l, h), false);
+    d.append(c, h < 0 ? "mean" : `h${h} · kv${Math.floor(h / (H / D.kv_heads))}`);
+    d.onclick = () => { state.h = h; render(); };
+    box.append(d);
+  }
+}
+function entropy(r) { let e = 0; for (const p of r) if (p > 0) e -= p * Math.log(p); return e; }
+function drawLH() {
+  const t = document.getElementById("lh"), maxE = Math.log(D.queries[state.q] + 1) || 1;
+  t.innerHTML = "<thead><tr><th></th><th>mean</th>" + [...Array(H).keys()].map(h => `<th>${h}</th>`).join("") + "</tr></thead>";
+  const body = document.createElement("tbody");
+  for (let l = -1; l < L; l++) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<th>${l < 0 ? "mean" : D.layers[l]}</th>`;
+    for (let h = -1; h < H; h++) {
+      const r = row(matrix(l, h), state.q), e = entropy(r), td = document.createElement("td");
+      td.style.background = `rgb(${ramp(e / maxE).join(",")})`;
+      if (l === state.l && h === state.h) td.className = "on";
+      let best = 0; for (let k = 1; k < K; k++) if (r[k] > r[best]) best = k;
+      td.onmousemove = ev => showTip(ev, `<b>${l < 0 ? "mean of layers" : D.layers[l]}</b>, ${h < 0 ? "mean of heads" : "head " + h}<br>entropy ${e.toFixed(2)} nats · top key #${best} ${esc(D.tokens[best].l)} (${(r[best] * 100).toFixed(1)}%)`);
+      td.onmouseleave = hideTip;
+      td.onclick = () => { state.l = l; state.h = h; render(); };
+      tr.append(td);
+    }
+    body.append(tr);
+  }
+  t.append(body);
+}
+
+function esc(s) { return s.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]); }
+function showTip(e, html) { tip.innerHTML = html; tip.style.display = "block";
+  tip.style.left = Math.min(innerWidth - 430, e.clientX + 14) + "px"; tip.style.top = (e.clientY + 14) + "px"; }
+function hideTip() { tip.style.display = "none"; }
+
+heat.onmousemove = e => {
+  const b = heat.getBoundingClientRect();
+  const k = Math.floor((e.clientX - b.left) / b.width * K), q = Math.floor((e.clientY - b.top) / b.height * Q);
+  if (k < 0 || q < 0 || k >= K || q >= Q) return hideTip();
+  const p = matrix(state.l, state.h)[q * K + k], qp = D.queries[q];
+  showTip(e, `query #${qp} <b>${esc(D.tokens[qp].l)}</b><br>key #${k} <b>${esc(D.tokens[k].l)}</b><br>` +
+             (k > qp ? "<span class=muted>future (masked)</span>" : `weight ${(p * 100).toFixed(2)}%`));
+};
+heat.onmouseleave = hideTip;
+heat.onclick = e => { const b = heat.getBoundingClientRect();
+  state.q = Math.max(0, Math.min(Q - 1, Math.floor((e.clientY - b.top) / b.height * Q))); render(); };
+
+function predHtml(d) {
+  return Object.entries(d.preds).map(([head, top]) =>
+    `<div><span class="muted">${head}:</span> ` + top.map(([n, p]) =>
+      `<b style="${n === d.label ? "color:var(--accent)" : ""}">${esc(n)}</b> ${(p * 100).toFixed(0)}%`).join(" · ") + "</div>").join("");
+}
+function hit(d) { return Object.values(d.preds).some(t => t[0] && t[0][0] === d.label); }
+
+function drawInfo() {
+  const qp = D.queries[state.q], t = D.tokens[qp], d = decAt.get(qp);
+  document.getElementById("qinfo").innerHTML = `<h2>Query token</h2><div class="lab">#${qp} ${esc(t.l)}</div>
+    <div class="muted">${esc(t.d)}</div>` + (d ? `<div class="preds"><div><span class="muted">decision · played:</span>
+    <b>${esc(d.label)}</b></div>${predHtml(d)}</div>` : `<div class="muted" style="margin-top:6px">not a decision point</div>`);
+}
+function drawDecs() {
+  const box = document.getElementById("decs"); box.innerHTML = "";
+  if (!decList.length) box.textContent = "none";
+  for (const d of decList) {
+    const b = document.createElement("span");
+    b.className = "dchip" + (qIndex.get(d.pos) === state.q ? " on" : "") + (hit(d) ? "" : " miss");
+    b.textContent = `#${d.pos} ${d.label}`;
+    b.title = hit(d) ? "model's top choice = played" : "model's top choice differs from the played action";
+    b.onclick = () => { state.q = qIndex.get(d.pos); render(); };
+    box.append(b);
+  }
+}
+function drawChips() {
+  const box = document.getElementById("chips"), qp = D.queries[state.q];
+  const r = row(matrix(state.l, state.h), state.q), mx = rowMax(r);
+  const frag = document.createDocumentFragment();
+  for (let k = 0; k < K; k++) {
+    const t = D.tokens[k];
+    if (k > 0 && (t.k === "ROUND_START" || t.k === "GAME_START")) { const br = document.createElement("div"); br.className = "br"; frag.append(br); }
+    const c = document.createElement("span");
+    c.className = "chip" + (allDec.has(k) ? " dec" : "") + (k === qp ? " q" : "") + (k > qp ? " fut" : "");
+    c.textContent = t.l;
+    if (k <= qp) {
+      const s = shade(r[k], mx);
+      if (s > 0.02) { const col = ramp(s); c.style.background = `rgb(${col.join(",")})`; c.style.color = s > 0.55 ? "#111" : "#fff"; }
+    }
+    c.onmousemove = e => showTip(e, `${esc(t.d)}<br>weight ${(k <= qp ? r[k] * 100 : 0).toFixed(2)}%`);
+    c.onmouseleave = hideTip;
+    if (qIndex.has(k)) c.onclick = () => { state.q = qIndex.get(k); render(); };
+    frag.append(c);
+  }
+  box.innerHTML = ""; box.append(frag);
+}
+function drawTop() {
+  const qp = D.queries[state.q], r = row(matrix(state.l, state.h), state.q);
+  const idx = [...Array(qp + 1).keys()].sort((a, b) => r[b] - r[a]).slice(0, 15), mx = r[idx[0]] || 1;
+  document.getElementById("top").innerHTML = idx.map(k =>
+    `<tr><td class="num">#${k}</td><td>${esc(D.tokens[k].l)}</td><td class="bar"><div class="barbg"><div class="barfg" style="width:${r[k] / mx * 100}%"></div></div></td><td class="num">${(r[k] * 100).toFixed(1)}%</td></tr>`).join("");
+  const by = new Map();
+  for (let k = 0; k <= qp; k++) by.set(D.tokens[k].k, (by.get(D.tokens[k].k) || 0) + r[k]);
+  const kinds = [...by.entries()].sort((a, b) => b[1] - a[1]), km = kinds[0][1] || 1;
+  document.getElementById("kinds").innerHTML = kinds.filter(([, v]) => v > 0.001).map(([n, v]) =>
+    `<tr><td>${n}</td><td class="bar"><div class="barbg"><div class="barfg" style="width:${v / km * 100}%"></div></div></td><td class="num">${(v * 100).toFixed(1)}%</td></tr>`).join("");
+}
+
+function buildControls() {
+  const lb = document.getElementById("layers"), hb = document.getElementById("heads");
+  const mk = (box, label, val, key) => { const b = document.createElement("button"); b.className = "pill"; b.textContent = label;
+    b.dataset.v = val; b.onclick = () => { state[key] = val; render(); }; box.append(b); };
+  mk(lb, "mean", -1, "l"); D.layers.forEach((n, i) => mk(lb, n, i, "l"));
+  mk(hb, "mean", -1, "h"); for (let h = 0; h < H; h++) mk(hb, String(h), h, "h");
+}
+function syncControls() {
+  for (const b of document.querySelectorAll("#layers button")) b.classList.toggle("on", +b.dataset.v === state.l);
+  for (const b of document.querySelectorAll("#heads button")) b.classList.toggle("on", +b.dataset.v === state.h);
+}
+let thumbsKey = null;
+function render() {
+  syncControls(); drawHeat();
+  const tk = `${state.l},${skip0.checked},${rownorm.checked},${state.h}`;
+  if (tk !== thumbsKey) { drawThumbs(); thumbsKey = tk; }
+  drawLH(); drawInfo(); drawDecs(); drawChips(); drawTop();
+}
+
+document.getElementById("title").textContent = D.title;
+const i = D.info;
+document.getElementById("sub").textContent = `${D.format} format · ${D.ckpt} · ${i.split} game ${i.game} (${i.shard}:${i.local}) · seat ${i.seat} · round ${i.round} of ${i.n_rounds} · ${L} layer applications × ${H} heads (${D.kv_heads} kv) · weights p stored as sqrt(p) in 8 bits`;
+for (const [id, f] of [["ramp", t => t], ["ramp2", t => t]]) {
+  const c = document.getElementById(id), ctx = c.getContext("2d");
+  for (let x = 0; x < 120; x++) { ctx.fillStyle = `rgb(${ramp(f(x / 119)).join(",")})`; ctx.fillRect(x, 0, 1, 1); }
+}
+const skip0 = document.getElementById("skip0"), rownorm = document.getElementById("rownorm");
+skip0.onchange = () => { cache.clear(); thumbsKey = null; render(); };
+rownorm.onchange = () => { thumbsKey = null; render(); };
+document.getElementById("rampMax").textContent = "row max";
+rownorm.addEventListener("change", () => document.getElementById("rampMax").textContent = rownorm.checked ? "row max" : "100% (sqrt scale)");
+addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.key === "ArrowLeft") state.q = Math.max(0, state.q - 1);
+  else if (e.key === "ArrowRight") state.q = Math.min(Q - 1, state.q + 1);
+  else if (e.key === "ArrowDown" && decList.length) {
+    const nx = decList.find(d => qIndex.get(d.pos) > state.q); if (nx) state.q = qIndex.get(nx.pos);
+  } else if (e.key === "ArrowUp" && decList.length) {
+    const pv = [...decList].reverse().find(d => qIndex.get(d.pos) < state.q); if (pv) state.q = qIndex.get(pv.pos);
+  } else if (e.key === "]") state.l = Math.min(L - 1, state.l + 1);
+  else if (e.key === "[") state.l = Math.max(-1, state.l - 1);
+  else if (e.key === ".") state.h = Math.min(H - 1, state.h + 1);
+  else if (e.key === ",") state.h = Math.max(-1, state.h - 1);
+  else return;
+  e.preventDefault(); render();
+});
+addEventListener("resize", () => render());
+buildControls();
+render();
+</script>
+</body>
+</html>
