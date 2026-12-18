@@ -15,7 +15,7 @@ agents can live side by side (see [LICENSES.md](LICENSES.md)). The repository it
 | [`agents/miai/`](agents/miai) | Miai / Mikiri 2612 adapter (placeholder: port to riichienv in progress). |
 | [`riichilab/`](riichilab) | Play any seat bot on RiichiLab (riichi.dev). |
 | [`simulation/`](simulation) | Simulation on the fork (placeholder). |
-| `converters/` | Log converters (being reworked; not in the workspace yet). |
+| [`converters/`](converters) | `mjlog2json` (Rust + pyo3): Tenhou mjlog XML -> tenhou.net/6 <-> mjai through one typed model; `mjconv` CLI. Builds on its own (not in the Cargo / uv workspace yet). |
 | `data/` | Local databases and logs, ignored. |
 
 ## Setup

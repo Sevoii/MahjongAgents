@@ -1,6 +1,6 @@
 # Rust crates of this repository built together: one Cargo.lock, so riichienv-core and pyo3 resolve once.
 # riichienv/ (the RiichiEnv fork) keeps its own workspace and is used through path dependencies.
-# converters/ is being reworked separately and is not part of this workspace yet.
+# converters/ (mjlog2json) builds on its own with its own Cargo.lock and is not part of this workspace yet.
 [workspace]
 resolver = "2"
 members = ["riichienv_ext", "agents/epsilon_prism/epsilon_rs"]
