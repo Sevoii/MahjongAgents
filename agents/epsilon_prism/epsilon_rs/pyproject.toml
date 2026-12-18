@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "epsilon-rs"
+version = "0.1.0"
+description = "Rust port of the Epsilon-Prism v760 state tracker, legal moves and input encoder"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.10"
+
+[tool.maturin]
+module-name = "epsilon_rs"
+features = ["extension-module"]

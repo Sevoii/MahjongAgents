@@ -8,6 +8,7 @@ dependencies = ["riichienv", "riichienv-ext", "mjagents", "riichilab", "mjsim"]
 
 [project.optional-dependencies]
 model-s = ["mjagents-model-s"]
+epsilon-prism = ["mjagents-epsilon-prism"]   # GPL-3.0; needs the Epsilon release files first (its README)
 
 [dependency-groups]
 dev = ["pytest", "maturin>=1.9.4,<2.0"]
@@ -16,15 +17,18 @@ dev = ["pytest", "maturin>=1.9.4,<2.0"]
 package = false
 
 [tool.uv.workspace]
-members = ["riichienv_ext", "mjagents", "agents/model_s", "riichilab", "simulation"]
+members = ["riichienv_ext", "mjagents", "agents/model_s", "agents/epsilon_prism", "agents/epsilon_prism/epsilon_rs",
+           "riichilab", "simulation"]
 
 [tool.uv.sources]
 riichienv = { path = "riichienv", editable = false }
 riichienv-ext = { workspace = true }
 mjagents = { workspace = true }
 mjagents-model-s = { workspace = true }
+mjagents-epsilon-prism = { workspace = true }
+epsilon-rs = { workspace = true }
 riichilab = { workspace = true }
 mjsim = { workspace = true }
 
 [tool.pytest.ini_options]
-testpaths = ["mjagents/tests", "agents", "riichilab/tests"]
+testpaths = ["mjagents/tests", "agents/model_s/tests", "agents/epsilon_prism/tests", "riichilab/tests"]

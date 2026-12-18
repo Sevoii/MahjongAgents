@@ -3,8 +3,14 @@
 # converters/ is being reworked separately and is not part of this workspace yet.
 [workspace]
 resolver = "2"
-members = ["riichienv_ext"]
+members = ["riichienv_ext", "agents/epsilon_prism/epsilon_rs"]
+# epsilon_rs embeds a table generated from Epsilon's release source (agents/epsilon_prism/README.md), so a plain
+# `cargo build` / `cargo test` skips it: use `-p epsilon_rs` once the table is there.
+default-members = ["riichienv_ext"]
 exclude = ["riichienv", "converters"]
 
 [profile.release]
+opt-level = 3
+
+[profile.test]
 opt-level = 3

@@ -46,7 +46,7 @@ use std::path::PathBuf;
 
 use rand::prelude::*;
 use rayon::prelude::*;
-use riichienv_core::action::{Action, Phase};
+use riichienv_core::action::{Action, ActionType, Phase};
 use riichienv_core::rule::{GameRule, SeedMode};
 use riichienv_core::state::GameState;
 use riichienv_core::state::legal_actions::GameStateLegalActions;
@@ -135,6 +135,8 @@ struct Pending {
     drawn: Option<u8>,
     choice: Option<u8>,
     kan_tile: Option<u8>,
+    /// An exact answer: index into `legal` (bypasses the Mortal-46 tie-breaks of [`codec::resolve`]).
+    exact: Option<usize>,
 }
 
 /// What happened to one answered decision (reported by the poll after its window was resolved).
@@ -274,6 +276,7 @@ impl Slot {
                     drawn,
                     choice: None,
                     kan_tile: None,
+                    exact: None,
                 });
             }
             if !self.pending.is_empty() {
@@ -327,13 +330,13 @@ impl Slot {
         self.pending
             .iter()
             .enumerate()
-            .filter(move |(_, p)| stage == Stage::Main || p.choice == Some(IDX_KAN))
+            .filter(move |(_, p)| stage == Stage::Main || (p.choice == Some(IDX_KAN) && p.exact.is_none()))
             .map(|(i, _)| i)
     }
 
     /// Apply the answers stored in `pending` (called once per step on touched slots).
     fn apply(&mut self, cfg: &Config) {
-        if self.stage == Stage::Main && self.pending.iter().any(|p| p.choice == Some(IDX_KAN)) {
+        if self.stage == Stage::Main && self.pending.iter().any(|p| p.choice == Some(IDX_KAN) && p.exact.is_none()) {
             self.stage = Stage::KanSelect;
             return;
         }
@@ -349,8 +352,11 @@ impl Slot {
         let mut acts: HashMap<u8, Action> = HashMap::new();
         for p in &self.pending {
             let idx = p.choice.ok_or("decision without an answer")?;
-            let a = codec::resolve(&p.legal, idx, p.kan_tile, p.drawn)
-                .ok_or_else(|| format!("seat {}: answer {idx}/{:?} does not resolve", p.seat, p.kan_tile))?;
+            let a = match p.exact {
+                Some(e) => p.legal.get(e).ok_or_else(|| format!("seat {}: exact answer {e} out of range", p.seat))?,
+                None => codec::resolve(&p.legal, idx, p.kan_tile, p.drawn)
+                    .ok_or_else(|| format!("seat {}: answer {idx}/{:?} does not resolve", p.seat, p.kan_tile))?,
+            };
             acts.insert(p.seat, a.clone());
         }
         let (outs, triple) = outcomes(&self.pending, is_resp, self.state.rule.sanchaho_is_draw);
@@ -440,6 +446,24 @@ pub struct PollOut {
     pub dec_seat: Vec<u8>,
     pub dec_mask: Vec<u64>,
     pub dec_kan_select: Vec<bool>,
+    /// The legal engine actions of every decision row, CSR (`leg_offsets[k]..leg_offsets[k + 1]` for row `k`, so
+    /// `n_decisions + 1` offsets); empty on kan-select rows. Answering with an index into this list
+    /// ([`VecEnv::step_exact`]) plays exactly that action: which copy of a tile, tsumogiri or tedashi, which red
+    /// five a call uses. Tiles are 136-ids ([`codec::TILE_NONE`] = none / padding).
+    pub leg_offsets: Vec<i32>,
+    /// riichienv `ActionType` as u8 (0 discard, 1 chi, 2 pon, 3 daiminkan, 4 ron, 5 riichi, 6 tsumo, 7 pass,
+    /// 8 ankan, 9 kakan, 10 kyushu kyuhai).
+    pub leg_type: Vec<u8>,
+    /// The discarded / called / kanned tile (136-id).
+    pub leg_tile: Vec<u8>,
+    /// Tiles taken from the hand (136-ids, padded).
+    pub leg_consumed: Vec<[u8; 4]>,
+    /// A discard of exactly the tile just drawn.
+    pub leg_tsumogiri: Vec<bool>,
+    /// The Mortal-46 index of the action (the main-stage answer it corresponds to).
+    pub leg_idx: Vec<u8>,
+    /// For kans: the kanned tile type 0-33 (the kan-select answer), else [`codec::TILE_NONE`].
+    pub leg_kan_tile: Vec<u8>,
     /// Perspective streams, `4 * n_games` streams (`game * 4 + seat`).
     pub streams: Streams,
     /// Omniscient streams, `n_games` streams (only when requested).
@@ -649,7 +673,7 @@ impl VecEnv {
 
         // 2. Collect.
         let n = self.slots.len();
-        let mut out = PollOut { n_games: n, streams: Streams::new(), ..Default::default() };
+        let mut out = PollOut { n_games: n, streams: Streams::new(), leg_offsets: vec![0], ..Default::default() };
         let mut omni = omniscient.then(Streams::new);
         self.last_dec.clear();
         for (i, s) in self.slots.iter_mut().enumerate() {
@@ -661,6 +685,22 @@ impl VecEnv {
                 let kan = s.stage == Stage::KanSelect;
                 out.dec_mask.push(if kan { p.kan_mask } else { p.mask });
                 out.dec_kan_select.push(kan);
+                if !kan {
+                    for a in &p.legal {
+                        let key = codec::action_key(a);
+                        out.leg_type.push(a.action_type as u8);
+                        out.leg_tile.push(a.tile.unwrap_or(codec::TILE_NONE));
+                        let mut c = [codec::TILE_NONE; 4];
+                        for (d, &t) in c.iter_mut().zip(&a.consume_tiles) {
+                            *d = t;
+                        }
+                        out.leg_consumed.push(c);
+                        out.leg_tsumogiri.push(a.action_type == ActionType::Discard && p.drawn.is_some() && a.tile == p.drawn);
+                        out.leg_idx.push(key.map_or(codec::TILE_NONE, |k| k.idx));
+                        out.leg_kan_tile.push(key.and_then(|k| k.kan_tile).unwrap_or(codec::TILE_NONE));
+                    }
+                }
+                out.leg_offsets.push(out.leg_type.len() as i32);
                 self.last_dec.push((i as u32, pi as u8));
             }
             let evs = &s.enc.table.events[s.drained[0]..];
@@ -719,11 +759,41 @@ impl VecEnv {
     /// (0-45, within the row's mask); a kan-select answer is a tile type 0-33 within the row's mask. Nothing is
     /// applied if any answer is invalid. All games advance in parallel.
     pub fn step(&mut self, actions: &[i16]) -> Result<(), VecEnvError> {
+        self.step_exact(actions, None)
+    }
+
+    /// [`Self::step`] where `exact[k] >= 0` answers main-stage row `k` with entry `exact[k]` of its legal list
+    /// ([`PollOut::leg_offsets`]): exactly that engine action is played (no Mortal-46 tie-break, no kan-select
+    /// stage for it). `actions[k]` must then be that entry's Mortal-46 index (`leg_idx`), so the answer arrays stay
+    /// consistent for other consumers. `exact[k] = -1` keeps the Mortal-46 answer.
+    pub fn step_exact(&mut self, actions: &[i16], exact: Option<&[i32]>) -> Result<(), VecEnvError> {
         if !self.polled {
             return verr("step() needs a poll() first (the decisions changed since the last poll)");
         }
         if actions.len() != self.last_dec.len() {
             return verr(format!("expected {} actions (one per decision of the last poll), got {}", self.last_dec.len(), actions.len()));
+        }
+        if let Some(ex) = exact {
+            if ex.len() != actions.len() {
+                return verr(format!("expected {} exact answers, got {}", actions.len(), ex.len()));
+            }
+            for (k, (&e, &(si, pi))) in ex.iter().zip(&self.last_dec).enumerate() {
+                if e < 0 {
+                    continue;
+                }
+                let s = &self.slots[si as usize];
+                let p = &s.pending[pi as usize];
+                if s.stage == Stage::KanSelect {
+                    return verr(format!("decision {k}: exact answers are for main-stage rows, not kan-select rows"));
+                }
+                let Some(a) = p.legal.get(e as usize) else {
+                    return verr(format!("decision {k} (game {si}, seat {}): exact answer {e} of {} legal actions", p.seat, p.legal.len()));
+                };
+                let key = codec::action_key(a).map(|k| k.idx as i16);
+                if key != Some(actions[k]) {
+                    return verr(format!("decision {k}: action {} is not the Mortal-46 index {key:?} of exact answer {e}", actions[k]));
+                }
+            }
         }
         for (k, (&a, &(si, pi))) in actions.iter().zip(&self.last_dec).enumerate() {
             let s = &self.slots[si as usize];
@@ -737,11 +807,17 @@ impl VecEnv {
             }
         }
         let mut touched = vec![false; self.slots.len()];
-        for (&a, &(si, pi)) in actions.iter().zip(&self.last_dec) {
+        for (k, (&a, &(si, pi))) in actions.iter().zip(&self.last_dec).enumerate() {
             let s = &mut self.slots[si as usize];
             let kan = s.stage == Stage::KanSelect;
             let p = &mut s.pending[pi as usize];
-            if kan {
+            let e = exact.map_or(-1, |ex| ex[k]);
+            if e >= 0 {
+                let key = codec::action_key(&p.legal[e as usize]);
+                p.exact = Some(e as usize);
+                p.choice = Some(a as u8);
+                p.kan_tile = key.and_then(|k| k.kan_tile);
+            } else if kan {
                 p.kan_tile = Some(a as u8);
             } else {
                 p.choice = Some(a as u8);
@@ -830,7 +906,7 @@ mod tests {
     }
 
     fn pend(seat: u8, choice: u8) -> Pending {
-        Pending { seat, legal: vec![], mask: 0, kan_mask: 0, drawn: None, choice: Some(choice), kan_tile: None }
+        Pending { seat, legal: vec![], mask: 0, kan_mask: 0, drawn: None, choice: Some(choice), kan_tile: None, exact: None }
     }
 
     #[test]

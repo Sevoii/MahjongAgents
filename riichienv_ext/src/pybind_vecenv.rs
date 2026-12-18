@@ -155,6 +155,14 @@ fn poll_to_dict<'py>(py: Python<'py>, o: PollOut) -> PyResult<Bound<'py, PyDict>
     d.set_item("seat", arr(py, o.dec_seat))?;
     d.set_item("mask", arr(py, o.dec_mask))?;
     d.set_item("kan_select", arr(py, o.dec_kan_select))?;
+    let nl = o.leg_type.len();
+    d.set_item("leg_offsets", arr(py, o.leg_offsets))?;
+    d.set_item("leg_type", arr(py, o.leg_type))?;
+    d.set_item("leg_tile", arr(py, o.leg_tile))?;
+    d.set_item("leg_consumed", PyArray1::from_iter(py, o.leg_consumed.into_iter().flatten()).reshape([nl, 4])?)?;
+    d.set_item("leg_tsumogiri", arr(py, o.leg_tsumogiri))?;
+    d.set_item("leg_idx", arr(py, o.leg_idx))?;
+    d.set_item("leg_kan_tile", arr(py, o.leg_kan_tile))?;
     rows_into(py, &d, "", &o.streams)?;
     if let Some(om) = &o.omni {
         rows_into(py, &d, "om_", om)?;
@@ -235,10 +243,17 @@ impl PyVecEnv {
         poll_to_dict(py, out)
     }
 
-    /// Answer the decisions of the last poll (int16, one per row, same order).
-    fn step(&mut self, py: Python<'_>, actions: PyReadonlyArray1<'_, i16>) -> PyResult<()> {
+    /// Answer the decisions of the last poll (int16, one per row, same order). `exact` (int32, one per row,
+    /// -1 = none): an index into the row's legal list (`leg_offsets`), played exactly; `actions` must hold its
+    /// Mortal-46 index (`leg_idx`) on those rows.
+    #[pyo3(signature = (actions, exact=None))]
+    fn step(&mut self, py: Python<'_>, actions: PyReadonlyArray1<'_, i16>, exact: Option<PyReadonlyArray1<'_, i32>>) -> PyResult<()> {
         let a: Vec<i16> = actions.as_slice()?.to_vec();
-        py.detach(|| self.inner.step(&a)).map_err(to_py_err)
+        let e: Option<Vec<i32>> = match exact {
+            Some(x) => Some(x.as_slice()?.to_vec()),
+            None => None,
+        };
+        py.detach(|| self.inner.step_exact(&a, e.as_deref())).map_err(to_py_err)
     }
 
     /// Uniformly random legal answers for the last poll's decisions (int16 array).

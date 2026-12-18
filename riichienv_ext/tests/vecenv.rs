@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::io::Read;
 
+use rand::prelude::*;
+
 use riichienv_core::action::Action;
 use riichienv_core::rule::GameRule;
 use riichienv_core::state::GameState;
@@ -446,4 +448,95 @@ fn encoder_roundtrip_sanity() {
         enc.push(e).unwrap();
     }
     assert_eq!(enc.table, encode_events(&evs, None).unwrap());
+}
+
+/// Exact answers (`step_exact`): random legal entries of the poll's legal lists over whole games. Every exact
+/// discard must reach the event stream as exactly that tile (red five distinct) with that tsumogiri flag, every
+/// exact chi / pon that is executed must consume exactly the chosen tiles, and tedashi of a copy of the drawn
+/// tile and non-red call variants must occur (the cases the Mortal-46 tie-break cannot express).
+#[test]
+fn exact_answers_are_played_exactly() {
+    use riichienv_ext::events::{EV_CHI, EV_DAHAI, EV_PON};
+    let n = 16;
+    let seeds: Vec<u64> = (0..n as u64).map(|i| 0x5000 + i).collect();
+    let mut env = VecEnv::new(n, seeds, cfg(GameRule::default(), 4)).unwrap();
+    let mut rng = StdRng::seed_from_u64(7);
+    // per (game, seat): the exact move waiting to show up as that seat's next event of its kind
+    let mut expect: HashMap<(usize, u8), (u8, u8, u8, [u8; 4])> = HashMap::new();
+    let (mut discards, mut tedashi_of_drawn_copy, mut calls, mut plain_with_red_available, mut checked) = (0, 0, 0, 0, 0);
+    loop {
+        let p = env.poll(true).unwrap();
+        let om = p.omni.as_ref().unwrap();
+        for g in 0..n {
+            if p.new_game[g] {
+                expect.retain(|k, _| k.0 != g);
+            }
+            for r in &om.ev[om.ev_offsets[g] as usize..om.ev_offsets[g + 1] as usize] {
+                let Some(&(ty, pai, flags, cons)) = expect.get(&(g, r.actor)) else { continue };
+                if r.ty == EV_DAHAI && ty == EV_DAHAI {
+                    assert_eq!((r.pai, r.flags & 1), (pai, flags), "game {g} seat {}: exact discard", r.actor);
+                    expect.remove(&(g, r.actor));
+                    checked += 1;
+                } else if (r.ty == EV_CHI || r.ty == EV_PON) && r.ty == ty {
+                    let mut got = r.consumed;
+                    got.sort_unstable();
+                    assert_eq!((r.pai, got), (pai, cons), "game {g} seat {}: exact call", r.actor);
+                    expect.remove(&(g, r.actor));
+                    checked += 1;
+                } else if r.ty == EV_DAHAI {
+                    expect.remove(&(g, r.actor)); // a call that was preempted: the seat moved on
+                }
+            }
+        }
+        if p.all_done {
+            break;
+        }
+        let nd = p.dec_game.len();
+        let mut actions = vec![0i16; nd];
+        let mut exact = vec![-1i32; nd];
+        for k in 0..nd {
+            let (a, b) = (p.leg_offsets[k] as usize, p.leg_offsets[k + 1] as usize);
+            if p.dec_kan_select[k] {
+                actions[k] = p.dec_mask[k].trailing_zeros() as i16;
+                continue;
+            }
+            assert!(b > a, "main-stage row without a legal list");
+            let e = rng.random_range(a..b);
+            exact[k] = (e - a) as i32;
+            actions[k] = p.leg_idx[e] as i16;
+            let (g, seat) = (p.dec_game[k] as usize, p.dec_seat[k]);
+            let t37 = |t: u8| codec::tile136_to_37(t);
+            match p.leg_type[e] {
+                0 => {
+                    discards += 1;
+                    let tsumogiri = p.leg_tsumogiri[e];
+                    // tedashi of a tile of the same kind and red-ness as the drawn tile
+                    if !tsumogiri && (a..b).any(|j| p.leg_tsumogiri[j] && t37(p.leg_tile[j]) == t37(p.leg_tile[e])) {
+                        tedashi_of_drawn_copy += 1;
+                    }
+                    expect.insert((g, seat), (EV_DAHAI, t37(p.leg_tile[e]), u8::from(tsumogiri), [0; 4]));
+                }
+                1 | 2 => {
+                    calls += 1;
+                    let red = |j: usize| p.leg_consumed[j].iter().any(|&t| codec::is_red136(t));
+                    let same = |j: usize| p.leg_type[j] == p.leg_type[e] && p.leg_idx[j] == p.leg_idx[e];
+                    if !red(e) && (a..b).any(|j| same(j) && red(j)) {
+                        plain_with_red_available += 1;
+                    }
+                    let mut c = [codec::TILE_NONE; 4];
+                    for (d, &t) in c.iter_mut().zip(p.leg_consumed[e].iter().filter(|&&t| t != codec::TILE_NONE)) {
+                        *d = t37(t);
+                    }
+                    c.sort_unstable();
+                    let ty = if p.leg_type[e] == 1 { EV_CHI } else { EV_PON };
+                    expect.insert((g, seat), (ty, t37(p.leg_tile[e]), 0, c));
+                }
+                _ => {}
+            }
+        }
+        env.step_exact(&actions, Some(&exact)).unwrap();
+    }
+    assert!(checked > 1000 && discards > 1000 && calls > 50, "checked {checked} discards {discards} calls {calls}");
+    assert!(tedashi_of_drawn_copy > 0 && plain_with_red_available > 0,
+            "tedashi of a drawn copy {tedashi_of_drawn_copy}, plain call with a red variant {plain_with_red_available}");
 }

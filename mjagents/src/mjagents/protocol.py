@@ -15,6 +15,9 @@ Optional:
 * ``needs_omniscient = True``: the runner polls with ``env.poll(omniscient=True)`` (live tokenizers need the full
   stream; the agent itself must still only use its own seats' view).
 * ``commit(actions)``: called with the merged answers of all agents right before ``env.step(actions)``.
+* ``exact``: after ``act``, an ``int32[n_decisions]`` attribute (-1 = none) picking one entry of each row's legal
+  engine-action list (``leg_offsets``); runners then call ``env.step(actions, exact=exact)`` so the engine plays that
+  exact action (e.g. tedashi vs tsumogiri, a call with or without the red five) instead of its Mortal-46 tie-break.
 * ``reset()``: forget all per-stream state; called by ``play_match`` before each new VecEnv.
 * ``close()``: release engines / threads.
 * ``name``: a short label used in match tables.

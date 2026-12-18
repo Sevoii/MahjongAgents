@@ -98,7 +98,7 @@ class MatchResult:
 
 
 def answer_poll(p, names, objs, own, check_legal: bool = True, seconds: Optional[Dict[str, float]] = None,
-                decisions: Optional[Dict[str, int]] = None):
+                decisions: Optional[Dict[str, int]] = None, exact: Optional[np.ndarray] = None):
     """Collect the answers of one poll: every decision row is answered by exactly one agent, the owner of that (slot,
     seat) stream (``own[slot, seat]`` = index into `objs`, -1 for none).
 
@@ -106,6 +106,9 @@ def answer_poll(p, names, objs, own, check_legal: bool = True, seconds: Optional
     dtype, ids -1 or 0..63, exactly the owned rows answered, inside the engine mask when `check_legal`), merges them and
     calls ``commit(actions)`` of every agent that has it. Returns ``(actions int16[n], row_owner int[n])``; the caller
     does ``env.step(actions)``. `seconds` / `decisions` (dicts by agent name) accumulate time and row counts.
+    `exact` (int32[n], filled with -1 by the caller): an agent that sets ``agent.exact`` after ``act`` (an index into
+    each row's legal list, ``leg_offsets``) has those entries merged in for its own rows; the caller then does
+    ``env.step(actions, exact=exact)`` so the engine plays exactly that action instead of its Mortal-46 tie-break.
     """
     n = int(p["n_decisions"])
     row_owner = own[p["game_idx"], p["seat"]]
@@ -132,6 +135,12 @@ def answer_poll(p, names, objs, own, check_legal: bool = True, seconds: Optional
             raise RuntimeError(f"agent {name!r}: {int((answered & ~mine).sum())} foreign rows answered, "
                                f"{int((~answered & mine).sum())} own rows unanswered (first rows {bad[:5].tolist()})")
         actions[mine] = ans[mine]
+        ex = getattr(a, "exact", None)
+        if exact is not None and ex is not None:
+            ex = np.asarray(ex)
+            if ex.shape != (n,):
+                raise RuntimeError(f"agent {name!r}: exact has shape {ex.shape}, expected ({n},)")
+            exact[mine] = ex[mine]
         if decisions is not None:
             decisions[name] += int(mine.sum())
     if n:
@@ -199,12 +208,17 @@ def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seatin
         n = int(p["n_decisions"])
         live = gid >= 0
         own = np.where(live[:, None], owner[np.where(live, gid, 0)], -1)  # [slots, 4] agent index of every stream
-        actions, _ = answer_poll(p, names, objs, own, check_legal=check_legal, seconds=secs, decisions=ndec)
+        exact = np.full(n, -1, np.int32)
+        actions, _ = answer_poll(p, names, objs, own, check_legal=check_legal, seconds=secs, decisions=ndec,
+                                 exact=exact)
         if on_poll is not None:  # observational: a read-only copy, the engine gets `actions`
             view = actions.copy()
             view.flags.writeable = False
             on_poll(p, view)
-        env.step(actions)
+        if (exact >= 0).any():
+            env.step(actions, exact=exact)
+        else:
+            env.step(actions)
         n_decisions += n
         n_polls += 1
         if progress and time.perf_counter() - last > 10:

@@ -11,7 +11,7 @@ agents can live side by side (see [LICENSES.md](LICENSES.md)). The repository it
 | [`riichienv_ext/`](riichienv_ext) | Rust + pyo3: Mortal-46 action codec, event rows, tokenizer, batched `VecEnv`. |
 | [`mjagents/`](mjagents) | The agent contract, reference agents (`random`, `first`, `passive`), the mjai bridge (`StreamAgent`), the duplicate match runner and its statistics. |
 | [`agents/model_s/`](agents/model_s) | Model S, our round-format transformer. |
-| [`agents/epsilon_prism/`](agents/epsilon_prism) | Epsilon-Prism v760 port (placeholder: being fixed). |
+| [`agents/epsilon_prism/`](agents/epsilon_prism) | Epsilon-Prism v760 port (Rust state/encoder + PyTorch network), playing exact moves. GPL-3.0. |
 | [`agents/miai/`](agents/miai) | Miai / Mikiri 2612 adapter (placeholder: port to riichienv in progress). |
 | [`riichilab/`](riichilab) | Play any seat bot on RiichiLab (riichi.dev). |
 | [`simulation/`](simulation) | Simulation on the fork (placeholder). |
@@ -23,7 +23,8 @@ agents can live side by side (see [LICENSES.md](LICENSES.md)). The repository it
 Needs Python 3.10–3.14, Rust (the version is pinned in `rust-toolchain.toml`) and [uv](https://docs.astral.sh/uv/).
 
 ```
-uv sync --all-extras          # builds riichienv + riichienv_ext, installs every package editable
+uv sync --extra model-s       # builds riichienv + riichienv_ext, installs the packages editable
+uv sync --all-extras          # also Epsilon Prism: generate its data first (agents/epsilon_prism/README.md)
 ```
 
 Agent weights are not in git: each agent's `weights/README.md` lists the files, their hashes and where they come from.
@@ -33,6 +34,7 @@ Agent weights are not in git: each agent's `weights/README.md` lists the files, 
 ```
 python -m mjagents --list                               # installed agents
 python -m mjagents model_s random --walls 200           # duplicate match, 1v3 on 200 walls, rank stats with CIs
+python -m mjagents epsilon_prism model_s --walls 200
 python -m riichilab model_s --mode validate             # play on RiichiLab (token: MODEL_S_TOKEN in .env)
 ```
 
@@ -47,8 +49,9 @@ print(res.stats()["agents"]["model_s"]["avg_rank"])
 ## The agent contract
 
 An agent answers the decision rows of a `riichienv_ext.VecEnv` poll: `act(poll) -> int16[n_decisions]`, with Mortal-46
-action ids for the seats it controls and `-1` for the others. The optional `needs_omniscient`, `commit(actions)`,
-`reset()` and `close()` hooks are described in [`mjagents/src/mjagents/protocol.py`](mjagents/src/mjagents/protocol.py).
+action ids for the seats it controls and `-1` for the others. An agent that needs a specific engine action (tedashi vs
+tsumogiri, which red five) also sets `exact`, indices into each row's legal list, which runners pass to
+`env.step(actions, exact=...)`. The optional `exact`, `needs_omniscient`, `commit(actions)`, `reset()` and `close()` hooks are described in [`mjagents/src/mjagents/protocol.py`](mjagents/src/mjagents/protocol.py).
 Agents that play one seat at a time on servers implement `act(seat, riichienv.Observation) -> riichienv.Action`.
 
 A new agent goes in `agents/<name>/` and provides:
@@ -65,6 +68,7 @@ Then add it to `[tool.uv.workspace]` and `[project.optional-dependencies]` in th
 ```
 uv run pytest                 # mjagents, agents (skipped without weights), riichilab
 cargo test --release          # riichienv_ext
+cargo test --release -p epsilon_rs   # needs the generated table (agents/epsilon_prism/README.md)
 ```
 
 ## Updating the RiichiEnv fork

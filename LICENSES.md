@@ -7,12 +7,12 @@ so here and in the package's README. Model weights and third-party engine binari
 | Directory | Code license | Weights | Upstream |
 |---|---|---|---|
 | `riichienv/` | Apache-2.0 (+ `THIRD_PARTY_NOTICES.md`) | none | fork of [smly/RiichiEnv](https://github.com/smly/RiichiEnv), via [Sevoii/RiichiEnv](https://github.com/Sevoii/RiichiEnv) |
-| `riichienv_ext/` | MIT (clean-room Mortal-46 interface, see `PROVENANCE.md`) | none | ours (from RoboIchi) |
-| `mjagents/` | MIT | none | ours (from RoboIchi's arena) |
-| `agents/model_s/` | MIT | not distributed | ours (RoboIchi) |
-| `agents/epsilon_prism/` | GPL-3.0-or-later, once imported | MIT upstream, not distributed | [KoutaChan/Epsilon](https://github.com/KoutaChan/Epsilon) |
+| `riichienv_ext/` | MIT (clean-room Mortal-46 interface, see `PROVENANCE.md`) | none | ours |
+| `mjagents/` | MIT | none | ours |
+| `agents/model_s/` | MIT | not distributed | ours |
+| `agents/epsilon_prism/` (incl. `epsilon_rs/`) | GPL-3.0-or-later (port of Epsilon's GPL-3.0 code) | MIT upstream, not distributed | [KoutaChan/Epsilon](https://github.com/KoutaChan/Epsilon), ported in EpsilonPrismPort |
 | `agents/miai/` | MIT adapter, once imported; engine MIT | Miai Model License 1.0, not distributed | [Miai Mahjong](https://riichi.miai.moe/) |
-| `riichilab/` | MIT | none | ours (RiichiLab) |
+| `riichilab/` | MIT | none | ours |
 | `simulation/` | MIT | none | ours |
 
 ## Rules that keep this working
