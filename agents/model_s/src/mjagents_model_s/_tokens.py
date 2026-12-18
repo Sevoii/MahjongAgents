@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Token fields and batch collation of the Model S token stream (inference subset of RoboIchi's data/pretrain.py)."""
+"""Token fields and batch collation of the Model S token stream (the inference subset of the training collation)."""
 import numpy as np
 import torch
 

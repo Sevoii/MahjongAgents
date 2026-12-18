@@ -23,6 +23,9 @@ import pytest
 import riichienv_ext as X
 from helpers import BIG_SHARD, FIXTURE_SHARD, bits
 
+from helpers import REASON  # noqa: E402
+
+pytest.importorskip("bot.preprocess", reason=REASON)
 from bot.preprocess import decode_game  # noqa: E402
 from bot.shard_dataset import Shard  # noqa: E402
 from riichienv import RiichiEnv  # noqa: E402

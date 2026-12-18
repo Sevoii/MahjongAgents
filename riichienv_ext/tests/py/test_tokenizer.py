@@ -20,14 +20,16 @@ import pytest
 
 import riichienv_ext as X
 import golden
-from helpers import BIG_SHARD, FIXTURE_SHARD, REPO
+from helpers import BIG_SHARD, FIXTURE_SHARD, SHARD_DIR
 from ref_tokenizer import ref_tokenize
 from tokview import KIND, KIND_NAMES, OUTCOME, dump, fmt, kinds_of, seq
 
+from helpers import REASON  # noqa: E402
+
+pytest.importorskip("bot.preprocess", reason=REASON)
 from bot.preprocess import decode_game  # noqa: E402
 from bot.shard_dataset import Shard  # noqa: E402
 
-SHARD_DIR = os.environ.get("RIICHIENV_EXT_SHARD_DIR", os.path.join(os.environ.get("ROBOICHI_DIR", "../RoboIchi"), "data", "shards"))
 FULL_SHARDS = ["shard_00100001.npz", "shard_00500001.npz", "shard_02000001.npz"]
 have_full = all(os.path.exists(os.path.join(SHARD_DIR, s)) for s in FULL_SHARDS)
 needs_full = pytest.mark.skipif(not have_full, reason="full shards not available")
@@ -1107,7 +1109,7 @@ from ref_tokenizer import ladder_ref  # noqa: E402
 
 RF = dict(format="round")
 GAME_ONLY_KINDS = {K["GAME_START"], K["GAME_END"], K["ROUND_END"], K["REVEAL"], K["URA"]}
-SAMPLE_DIR = os.environ.get("ROBOICHI_SHARDS_SAMPLE")
+SAMPLE_DIR = os.environ.get("RIICHIENV_EXT_SHARDS_SAMPLE")
 
 
 def rtok(game, seat, **kw):
@@ -1161,7 +1163,7 @@ def test_round_format_golden_games_equal_reference():
             assert_same(rtok(game, s), ref_tokenize(game, seat=s, format="round"), (name, s))
 
 
-@pytest.mark.skipif(not SAMPLE_DIR or not os.path.isdir(SAMPLE_DIR or ""), reason="no shard sample (ROBOICHI_SHARDS_SAMPLE)")
+@pytest.mark.skipif(not SAMPLE_DIR or not os.path.isdir(SAMPLE_DIR or ""), reason="no shard sample (RIICHIENV_EXT_SHARDS_SAMPLE)")
 def test_round_format_equals_python_reference_shard_sample():
     n = 0
     for f in sorted(os.listdir(SAMPLE_DIR)):
@@ -1481,7 +1483,7 @@ def test_omni_round_golden_games_equal_reference():
         assert_same(otok(game), ref_tokenize(game, omniscient=True, format="round"), name)
 
 
-@pytest.mark.skipif(not SAMPLE_DIR or not os.path.isdir(SAMPLE_DIR or ""), reason="no shard sample (ROBOICHI_SHARDS_SAMPLE)")
+@pytest.mark.skipif(not SAMPLE_DIR or not os.path.isdir(SAMPLE_DIR or ""), reason="no shard sample (RIICHIENV_EXT_SHARDS_SAMPLE)")
 def test_omni_round_equals_python_reference_shard_sample():
     n = 0
     for f in sorted(os.listdir(SAMPLE_DIR)):

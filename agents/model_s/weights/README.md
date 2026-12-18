@@ -8,7 +8,7 @@ weights/round-tenhoui-top5-finetune/
   model.safetensors    sha256 6c169e58a70e776195fd174266f53465bfa77612dfffeb4621ddcc7e75afca4e   (~191 MB)
 ```
 
-Source: RoboIchi's export of the `round-tenhoui-top5-finetune` run (`config.json` + `model.safetensors`). The weights
+Source: the export of the `round-tenhoui-top5-finetune` training run (`config.json` + `model.safetensors`). The weights
 are not published; ask the maintainer. To use another checkpoint, pass `checkpoint=` or set `MODEL_S_CHECKPOINT`.
 
 Check the files (PowerShell):

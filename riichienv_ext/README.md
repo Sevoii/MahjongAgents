@@ -5,8 +5,8 @@ MIT Rust crate + pyo3 module extending [RiichiEnv](https://github.com/smly/Riich
 
 * `codec` -- Tile136 <-> Tile37 and RiichiEnv `Action` <-> Mortal-46 action index / u64 legal mask
   (including the two-stage kan-select and red-five rules).
-* `events` -- mjai events -> event / kyoku / outcome rows identical to the shard format of
-  RoboIchi's `bot/preprocess.py`, plus per-seat perspective masking.
+* `events` -- mjai events -> event / kyoku / outcome rows identical to the Model S training
+  shard format, plus per-seat perspective masking.
 * `tokenizer` / `tokseq` / `shanten` -- the game **tokenizer** (spec `docs/plans/tokenizer_plan.md` v4): turns the
   omniscient event-row stream into player-view / omniscient token sequences + decision targets. See
   [Tokenizer](#tokenizer) below.
@@ -171,9 +171,9 @@ cargo test --release             # Rust unit + random-game tests (no Python need
 pytest tests/py                  # codec round trip, encoder == bot/preprocess.py, mask oracle vs shards, VecEnv
 ```
 
-Some Python tests are parity tests against RoboIchi's reference encoder and training shards (`bot/preprocess.py`,
-`bot/shard_dataset.py`, `data/shards/`). They need a RoboIchi checkout at `$ROBOICHI_DIR` (default `../RoboIchi`)
-and are skipped or fail at import without it; `test_codec.py`, `test_vecenv.py` and the Rust tests do not need it.
+Some Python tests are parity tests against the reference encoder and the training shards (`bot/preprocess.py`,
+`bot/shard_dataset.py`, `data/shards/`, `tests/fixtures/shards/`). They need a directory holding those at
+`$RIICHIENV_EXT_REFERENCE_DIR` and are skipped without it; `test_codec.py`, `test_vecenv.py` and the Rust tests do not need it.
 
 The path dependency on `riichienv-core` is in `Cargo.toml`; the core is used *without* its `python` feature.
 

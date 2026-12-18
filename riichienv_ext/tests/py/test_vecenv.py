@@ -10,7 +10,6 @@ import pytest
 
 import riichienv
 import riichienv_ext as X
-from helpers import REPO  # noqa: F401  (puts the repo root on sys.path)
 
 EV_KEYS = ["ev_type", "ev_actor", "ev_target", "ev_pai", "ev_flags", "ev_consumed"]
 KY_KEYS = ["ky_event_row", "ky_bakaze", "ky_kyoku", "ky_honba", "ky_kyotaku", "ky_oya", "ky_dora_marker",

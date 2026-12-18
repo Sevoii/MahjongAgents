@@ -8,6 +8,9 @@ import pytest
 import riichienv_ext as X
 from helpers import FIXTURE_SHARD, play_game  # noqa: F401  (also puts the repo root on sys.path)
 
+from helpers import REASON  # noqa: E402
+
+pytest.importorskip("bot.preprocess", reason=REASON)
 from bot.preprocess import ShardBuilder, decode_game  # noqa: E402
 from bot.shard_dataset import Shard  # noqa: E402
 

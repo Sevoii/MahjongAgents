@@ -7,10 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, os.environ.get("ROBOICHI_DIR", str(Path(__file__).resolve().parents[3].parent / "RoboIchi")))
+from helpers import SHARD_DIR  # noqa: E402  (puts $RIICHIENV_EXT_REFERENCE_DIR on sys.path)
 from bot.shard_dataset import Shard  # noqa: E402
-
-SHARD_DIR = Path(os.path.join(os.environ.get("ROBOICHI_DIR", "../RoboIchi"), "data", "shards"))
 GAMES = {
     # name: (shard, game index in shard)
     "g_basic": ("shard_00100001.npz", 0),        # riichi, chi, pon, ankan, riichi pass, riichi ron

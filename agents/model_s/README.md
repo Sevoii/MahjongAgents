@@ -1,7 +1,7 @@
 # Model S
 
-Our own agent: a decoder-only transformer over `riichienv_ext` token streams, trained in RoboIchi (pretraining on
-Tenhou logs, fine-tuned on Tenhou-i and the top 5 riichi.dev bots). The current checkpoint is
+Our own agent: a decoder-only transformer over `riichienv_ext` token streams, trained with
+[`training/model_s`](../../training/model_s) (pretraining on Tenhou logs, fine-tuned on Tenhou-i and the top 5 riichi.dev bots). The current checkpoint is
 `round-tenhoui-top5-finetune` (round format: one round per sequence).
 
 **License:** MIT (code). Weights are not distributed (see [`weights/README.md`](weights/README.md)).
@@ -58,10 +58,10 @@ game. Both are skipped without the weights.
 
 ## Layout
 
-| Path | From RoboIchi |
+| Path | What |
 |---|---|
-| `model/` | `roboichi/model` (minus the training loss) |
-| `agent.py` | `roboichi/arena/model_agent.py` (loads exported checkpoints only) |
-| `pick.py`, `graph_runner.py`, `heads.py` | `roboichi/arena/pick.py`, `arena/graph_runner.py`, `selfplay/heads.py` |
-| `_tokens.py` | token fields and collation from `roboichi/data/pretrain.py` |
-| `seat_bot.py` | RiichiLab's `model_s_bot.py` |
+| `model/` | The network (the training loss lives in `training/model_s`) |
+| `agent.py` | VecEnv agent: live tokenizer, KV cache, batched inference (loads exported checkpoints only) |
+| `pick.py`, `graph_runner.py`, `heads.py` | Action sampling on the device, CUDA-graph forward, factored policy heads |
+| `_tokens.py` | Token fields and batch collation |
+| `seat_bot.py` | Seat bot for RiichiLab (from RiichiLab's `model_s_bot.py`) |

@@ -73,8 +73,8 @@ DEFAULT_MAX_LEN = 2048
 
 def resolve_checkpoint(path):
     """(weights file, config dict) of an exported Model S checkpoint: a directory with ``config.json`` and
-    ``model.safetensors``, or the ``model.safetensors`` file inside one. (Training checkpoints and run directories of
-    RoboIchi are not read here: export them first.)"""
+    ``model.safetensors``, or the ``model.safetensors`` file inside one. (Training checkpoints and run directories are not
+    read here: export them first.)"""
     p = Path(path)
     d = p if p.is_dir() else p.parent
     w = d / "model.safetensors" if p.is_dir() else p

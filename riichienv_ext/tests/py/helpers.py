@@ -7,17 +7,21 @@ import random
 import sys
 from pathlib import Path
 
-# RoboIchi checkout: home of the reference encoder (bot/) and the shard fixtures used by the parity tests.
-REPO = Path(os.environ.get("ROBOICHI_DIR", Path(__file__).resolve().parents[3].parent / "RoboIchi"))
-if str(REPO) not in sys.path:
-    sys.path.insert(0, str(REPO))
+# Optional reference directory for the parity tests: the reference encoder (bot/preprocess.py, bot/shard_dataset.py),
+# tests/fixtures/shards/ and data/shards/. Unset: those tests skip.
+_REF = os.environ.get("RIICHIENV_EXT_REFERENCE_DIR")
+REFERENCE_DIR = Path(_REF) if _REF else None
+if REFERENCE_DIR is not None and str(REFERENCE_DIR) not in sys.path:
+    sys.path.insert(0, str(REFERENCE_DIR))
+REASON = "parity test: set RIICHIENV_EXT_REFERENCE_DIR (reference encoder and shards)"
 
 import riichienv_ext as X  # noqa: E402
 from riichienv import RiichiEnv, calculate_shanten  # noqa: E402
 
-FIXTURE_SHARD = REPO / "tests" / "fixtures" / "shards" / "shard_01150001.npz"
-BIG_SHARD = Path(os.environ.get(
-    "RIICHIENV_EXT_BIG_SHARD", os.path.join(os.environ.get("ROBOICHI_DIR", "../RoboIchi"), "data", "shards", "shard_01150001.npz")))
+_ref = REFERENCE_DIR or Path("<unset>")
+FIXTURE_SHARD = _ref / "tests" / "fixtures" / "shards" / "shard_01150001.npz"
+BIG_SHARD = Path(os.environ.get("RIICHIENV_EXT_BIG_SHARD", _ref / "data" / "shards" / "shard_01150001.npz"))
+SHARD_DIR = Path(os.environ.get("RIICHIENV_EXT_SHARD_DIR", _ref / "data" / "shards"))
 
 AT_DISCARD, AT_CHI, AT_PON, AT_DAIMINKAN, AT_RON, AT_RIICHI, AT_TSUMO, AT_PASS, AT_ANKAN, AT_KAKAN, AT_KYUSHU, AT_KITA = range(12)
 

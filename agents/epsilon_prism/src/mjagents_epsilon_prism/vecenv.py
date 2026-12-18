@@ -7,8 +7,7 @@
     env.step(actions, exact=agent.exact)                 # ... and the exact engine action of Epsilon's move
     stats = play(n_games=64, seed=0)                     # Epsilon in every seat, games run to the end
 
-Moved from RoboIchi (``roboichi/agents/external.py`` and ``epsilon_torch_agent.py``) via EpsilonPrismPort so this package can drive a
-``VecEnv`` on its own; unlike those it plays Epsilon's exact move instead of a Mortal-46 id (needs a riichienv_ext
+Ported via EpsilonPrismPort so this package can drive a ``VecEnv`` on its own. It plays Epsilon's exact move instead of a Mortal-46 id (needs a riichienv_ext
 whose poll has the ``leg_*`` legal lists).
 
 How a poll becomes Epsilon decisions:
