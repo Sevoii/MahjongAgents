@@ -95,7 +95,7 @@ decision gating, claim priority, pending riichi, cells, legal mask, and every po
 **VecEnv exact selection** (`riichienv_ext`, done; it stayed there): `step(actions, exact=...)` takes the exact choice
 per decision (index into the row's legal engine-action list), alongside the Mortal-46 id.
 
-**P4. Native agent** (next slice, entry point `miai`). Each poll: the Rust encoder updates every controlled stream, one
+**P4. Native agent** (done, 2026-12-18, slice M2; entry point `miai`, `src/mjagents_miai/vecenv.py`). Each poll: the Rust encoder updates every controlled stream, one
 batched torch forward runs, a greedy pick over the legal policy ids (as the oracle), the exact riichienv action goes to
 the step. No MJAI JSON and no Mortal-46 mapping at play time. *Done when:* lock-step self-play over >= 50 hanchan gives
 the same MJAI actions as the oracle sessions (physical copy and tsumogiri included), 0 illegal answers, throughput
@@ -145,3 +145,26 @@ measured on CPU and GPU.
   the Python function names lost the `mikiri_` prefix), the Python part the package `mjagents_miai`, the engine adapter
   (`engine.py`) and oracle scripts/tests are kept only locally under the ignored `vendor/oracle/`, so nothing committed
   loads or depends on the C++ engine.
+- **P4 done (slice M2, 2026-12-18).** `MiaiVecEnvAgent` (`make_agent`, entry point `miai`): per poll the poll's event
+  rows become MJAI events (`mjagents.stream.poll_events` + `ScoreTracker`), the Rust encoder turns them into frames, every
+  frame (NOOP-only ones too) goes through `MikiriNet.step` batched across streams (one KV slot per (game, seat)), the
+  greedy argmax over the legal mask is looked up in the acted frame's own move table (`fr.actions`), and the move is
+  mapped to the exact entry of the row's legal list (`exact`). A riichi pick stores its discard in Python; our own `reach`
+  event releases it for the next row, answered without a forward. No C++ at play time.
+  **Lock-step parity vs the C++ engine** (`vendor/oracle/lockstep_parity.py`, local only): Mikiri in all 4 seats of 20
+  hanchan (seeds 0-19, default rules, CPU), a C++ session per stream fed the same events (top_k=2): 12,034 decisions,
+  12,033 identical moves (type, actor, target, pai, tsumogiri, consumed), 1 near-tie (C++ logit gap 1.6e-4: the native
+  agent discarded 2m, the engine 1p), 0 disagreements, 0 decisions seen by only one side; native stats: 0 fallback,
+  0 inexact, 0 no_window, 0 kan_select, 0 forced_disagree (608 forced rows), 9,087 moves checked / 0 mismatches. 2
+  hanchan earlier: 959/959. After the review rewrite (licence-clean, no `enc.choose`): 1 hanchan 434/434, 2 hanchan
+  959/959.
+  **50 hanchan on CUDA (acceptance, 2026-12-18):** seeds 100-149, 25 games at a time, RTX 3060, torch 2.14.1+cu130,
+  C++ sessions on 6 threads: 33,150 decisions, 33,148 identical moves, 2 near-ties (C++ logit gap < 1e-3), 0
+  disagreements, 0 decisions seen by only one side; 0 fallback / inexact / no_window / kan_select / forced_disagree
+  (1,682 forced rows), 26,804 moves checked / 0 mismatches; 208,584 frames in 43 min (the C++ side took 2,240 s of
+  2,574 s).
+  **Throughput (CPU, 4 torch threads):** the network is compute bound at about 45-49 frames/s whatever the batch (4: 43,
+  16: 48, 64: 43); a hanchan with four Mikiri seats is about 3,800 frames, so native-only play is about 46-52 games/hour;
+  the Rust event side costs 12 s of 2,765 s. **CUDA (RTX 3060, 25 games x 4 seats):** about 700 frames/s for the
+  native side (events + network), about 540 games/hour with Mikiri in every seat; unoptimized (the KV gather, cat and
+  einsums; SDPA / CUDA graphs are the candidates).

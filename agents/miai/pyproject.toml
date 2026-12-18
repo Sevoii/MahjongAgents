@@ -8,7 +8,8 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = ["numpy", "torch", "safetensors", "miai-rs", "riichienv", "riichienv-ext", "mjagents"]
 
-# The native agent (Rust encoder + PyTorch network) comes next and registers here as `miai` under [project.entry-points."mjagents.agents"].
+[project.entry-points."mjagents.agents"]
+miai = "mjagents_miai:make_agent"
 
 [build-system]
 requires = ["hatchling"]

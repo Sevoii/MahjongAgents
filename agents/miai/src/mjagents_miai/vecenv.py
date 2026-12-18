@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: MIT
+"""Mikiri 2612 (Miai Mahjong by nanomena) as a player on a batched ``riichienv_ext.VecEnv``.
+
+    from mjagents import load_agent
+    agent = load_agent("miai")                       # Rust encoder (miai_rs) + PyTorch network, no external engine
+    actions = agent.act(env.poll())                  # Mortal-46 id per decision row (-1 on seats it does not control)
+    env.step(actions, exact=agent.exact)             # the engine then plays exactly the move Mikiri chose
+
+Per poll:
+
+1. The event rows of every controlled (game, seat) stream become the MJAI events that seat sees
+   (``mjagents.stream.poll_events`` with a score tracker). Each is applied to the stream's ``miai_rs.MikiriEncoder``,
+   which yields a frame (cells, legal mask, and the MJAI move behind every legal policy id) for events that change the
+   seat's view. The agent keeps the move table of every frame that offers a decision.
+2. All frames, decision-free ones included, run through ``MikiriNet.step`` in order, batched across streams: step ``t``
+   advances the ``t``-th pending frame of every stream that has one. Each stream owns one KV slot.
+3. A decision row is answered from the last decision frame of its stream in that poll: argmax of the logits over the
+   legal mask (as the engine's own session does), the MJAI move from the frame's table, then the entry of the row's
+   engine legal list that is exactly that move (which tile copy, tsumogiri or not, which red five a call uses).
+   ``exact`` holds that entry's index. A riichi is declared by the ``reach`` row; the discard that goes with it is
+   stored and answered on the next row without another forward pass.
+4. Our dahai / chi / pon must come back as that same event in the seat's next own event.
+
+Moves are taken from the frame's own table, so frameless events later in a poll cannot disturb a decision.
+"""
+from __future__ import annotations
+
+import time
+from typing import Dict, List, Optional
+
+import numpy as np
+import torch
+from riichienv import ActionType
+
+from mjagents.protocol import controlled_mask
+from mjagents.stream import TILES, ScoreTracker, fallback, kind, poll_events, poll_lists
+
+from .model import DEFAULT_WEIGHTS, MikiriNet
+
+AT = {name: int(getattr(ActionType, name)) for name in
+      ("DISCARD", "CHI", "PON", "DAIMINKAN", "RON", "RIICHI", "TSUMO", "PASS", "ANKAN", "KAKAN", "KYUSHU_KYUHAI")}
+# riichienv ActionType -> the label an engine legal entry shares with an MJAI move (see ``entry_key`` / ``move_key``)
+_LABEL_OF_TYPE = {AT["DISCARD"]: "dahai", AT["CHI"]: "chi", AT["PON"]: "pon", AT["DAIMINKAN"]: "daiminkan",
+                  AT["ANKAN"]: "ankan", AT["KAKAN"]: "kakan", AT["RIICHI"]: "reach", AT["RON"]: "hora",
+                  AT["TSUMO"]: "hora", AT["KYUSHU_KYUHAI"]: "ryukyoku", AT["PASS"]: "none"}
+NO_TILE = 255
+# 136-tile id -> MJAI tile name (the red fives are 16 / 52 / 88); padding ids -> None
+_RED = {16: "5mr", 52: "5pr", 88: "5sr"}
+NAME136 = [_RED.get(t, TILES[t // 4]) for t in range(136)] + [None] * 120
+KIND_OF_NAME = {name: kind(i) for i, name in enumerate(TILES)}
+WEIGHT_FILES = {"4p": ("riichi-4p-2612.safetensors", "B"), "4p-H": ("riichi-4p-H-2612.safetensors", "H")}
+
+
+def resolve_weights(weights) -> tuple:
+    """(path, default bot) for ``weights`` = None | "4p" | "4p-H" | a path."""
+    if weights is None or weights == "4p":
+        return DEFAULT_WEIGHTS, "B"
+    if weights in WEIGHT_FILES:
+        return DEFAULT_WEIGHTS.with_name(WEIGHT_FILES[weights][0]), WEIGHT_FILES[weights][1]
+    return weights, "B"
+
+
+def move_key(mv: dict) -> Optional[tuple]:
+    """What identifies an MJAI move among a row's legal entries (None for a move type the engine has no entry for):
+    a discard is its tile name and tsumogiri flag, a chi / pon the called tile plus the sorted consumed names (red fives
+    distinct everywhere), a kan its tile kind, anything else its type alone."""
+    t = mv.get("type")
+    if t == "dahai":
+        return (t, mv["pai"], bool(mv.get("tsumogiri")))
+    if t in ("chi", "pon"):
+        return (t, mv["pai"], tuple(sorted(mv["consumed"])))
+    if t in ("daiminkan", "kakan"):
+        return (t, KIND_OF_NAME[mv["pai"]])
+    if t == "ankan":
+        return (t, KIND_OF_NAME[mv["consumed"][0]])
+    if t in ("reach", "hora", "ryukyoku", "none"):
+        return (t,)
+    return None
+
+
+def entry_key(typ: int, tile: int, cons: list, tsumogiri) -> Optional[tuple]:
+    """``move_key`` of the move that an engine legal entry stands for."""
+    label = _LABEL_OF_TYPE.get(typ)
+    if label is None:
+        return None
+    if label == "dahai":
+        return (label, NAME136[tile], bool(tsumogiri))
+    names = [NAME136[c] for c in cons if c != NO_TILE]
+    if label in ("chi", "pon"):
+        return (label, NAME136[tile], tuple(sorted(names)))
+    if label in ("daiminkan", "kakan"):
+        return (label, KIND_OF_NAME[NAME136[tile]])
+    if label == "ankan":
+        return (label, KIND_OF_NAME[names[0]]) if names else None
+    return (label,)
+
+
+def find_entry(mv: dict, lo: int, hi: int, lt, ltile, lcons, lts) -> Optional[int]:
+    """Offset within ``[lo, hi)`` of the first legal entry that is exactly the MJAI move ``mv``, or None. Interchangeable
+    copies (same tile, both plain, same tsumogiri flag) are not told apart."""
+    want = move_key(mv)
+    if want is None:
+        return None
+    for i in range(lo, hi):
+        if entry_key(lt[i], ltile[i], lcons[i], lts[i]) == want:
+            return i - lo
+    return None
+
+
+class _Stream:
+    __slots__ = ("seat", "slot", "enc", "tracker", "frames", "logits", "table", "pending", "riichi", "sent", "detail",
+                 "pid")
+
+    def __init__(self, seat, slot, enc):
+        self.seat, self.slot, self.enc = seat, slot, enc
+        self.tracker = ScoreTracker()
+        self.frames: list = []     # pending (cells, mask, reset, acted, move table or None)
+        self.logits = None         # masked logits of the last decision frame since the poll began
+        self.table = None          # {policy id: move} of that frame
+        self.pending: Optional[dict] = None  # the discard of the riichi we chose, until our own ``reach`` event arrives
+        self.riichi: Optional[dict] = None   # that discard once released: answered on the next row
+        self.sent: Optional[dict] = None     # our last dahai / chi / pon, to compare with the seat's next own event
+        self.detail = None         # the move chosen on the stream's last decision row
+        self.pid = None            # its policy id (None for a released riichi discard)
+
+
+class MiaiVecEnvAgent:
+    """Mikiri for the (game, seat) streams it controls. ``controlled``: bool[n_games, 4], a callable of the poll, or
+    None for every seat. After ``act`` the attribute ``exact`` (int32[n_decisions]) holds, per answered row, the index
+    in the row's legal list of Mikiri's exact move: pass it on as ``env.step(actions, exact=agent.exact)``."""
+
+    name = "miai"
+
+    def __init__(self, device=None, bot=None, weights=None, controlled=None, strict: bool = False, name: str = "miai"):
+        path, default_bot = resolve_weights(weights)
+        self.name = name
+        self.bot = bot or default_bot
+        self.device = torch.device(device) if device is not None else torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu")
+        self.net = MikiriNet.from_safetensors(path, self.device)
+        self.controlled = controlled
+        self.strict = strict
+        self.exact = np.zeros(0, np.int32)
+        self._streams: Dict[tuple, _Stream] = {}
+        self._cache = None
+        self.stats = {"decisions": 0, "asked": 0, "forced": 0, "fallback": 0, "fallback_examples": [], "inexact": 0,
+                      "no_window": 0, "kan_select": 0, "forced_disagree": 0, "forced_no_frame": 0,
+                      "moves_checked": 0, "move_mismatch": 0, "mismatch_examples": [], "frames": 0, "forwards": 0,
+                      "new_games": 0, "t_events": 0.0, "t_net": 0.0, "t_decide": 0.0}
+
+    # -- streams --------------------------------------------------------------------------------------------------
+    def _ensure_cache(self, n_slots: int):
+        old = self._cache
+        if old is not None and old.n_streams >= n_slots:
+            return
+        new = self.net.new_cache(n_slots)
+        if old is not None:    # grown: carry the running streams over
+            for dst, src in zip(new.kv, old.kv):
+                dst[:, :old.n_streams] = src
+            new.pos[:old.n_streams] = old.pos
+        self._cache = new
+
+    def _verify_sent(self, st: _Stream, evs: List[dict]):
+        """Our last dahai / chi / pon must reappear unchanged as the seat's next own event (riichi bookkeeping events
+        aside). A call that a higher-priority call preempted shows up as another event type and is not counted."""
+        sent = st.sent
+        if sent is None:
+            return
+        own = next((e for e in evs if e.get("actor") == st.seat and e["type"] not in ("reach", "reach_accepted")), None)
+        if own is None:
+            return    # nothing from this seat yet
+        st.sent = None
+        if own["type"] != sent["type"]:
+            return
+        self.stats["moves_checked"] += 1
+        if move_key(own) != move_key(sent):
+            self.stats["move_mismatch"] += 1
+            if len(self.stats["mismatch_examples"]) < 10:
+                self.stats["mismatch_examples"].append({"sent": sent, "event": own})
+            if self.strict:
+                raise RuntimeError(f"miai: the engine played {own} after we sent {sent}")
+
+    @staticmethod
+    def _feed(st: _Stream, evs: List[dict]):
+        """Apply MJAI events to the stream's encoder and queue the frames they produce. Our own ``reach`` after a riichi
+        choice releases the stored discard."""
+        enc = st.enc
+        for ev in evs:
+            if st.pending is not None and ev["type"] == "reach" and ev["actor"] == st.seat:
+                st.riichi, st.pending = st.pending, None
+            fr = enc.apply(ev)
+            if enc.last_event_reset:
+                st.pending = None
+            if fr is not None:
+                st.pending = None    # the seat moved on without our riichi (it would have shown up as its own reach)
+                st.frames.append((fr.cells, fr.mask, fr.reset, fr.acted, dict(fr.actions) if fr.acted else None))
+
+    @staticmethod
+    def _pick(st: _Stream) -> Optional[dict]:
+        """Mikiri's MJAI move for the stream's current decision, or None when its poll held no decision frame."""
+        mv, st.pid = None, None
+        if st.riichi is not None:    # the discard that goes with our riichi: nothing to compute
+            mv, st.riichi = st.riichi, None
+        elif st.logits is not None:
+            st.pid = int(np.argmax(st.logits))
+            mv = st.table[st.pid]
+            if mv["type"] == "reach_dahai":
+                st.pending = {"type": "dahai", "actor": st.seat, "pai": mv["pai"], "tsumogiri": mv["tsumogiri"]}
+                mv = {"type": "reach", "actor": st.seat}
+        st.logits = None
+        st.detail = mv
+        return mv
+
+    # -- protocol -------------------------------------------------------------------------------------------------
+    def act(self, poll) -> np.ndarray:
+        """int16[n_decisions]: the Mortal-46 id of Mikiri's move per controlled row, -1 elsewhere; ``self.exact`` gets
+        the legal-list index of the exact move on every answered row (-1 elsewhere)."""
+        import miai_rs
+        if "leg_offsets" not in poll:
+            raise RuntimeError("the poll has no legal lists (leg_offsets): this riichienv_ext is too old")
+        stats = self.stats
+        n_games = len(poll["new_game"])
+        ctrl = controlled_mask(self, poll)
+        if ctrl is None:
+            ctrl = np.ones((n_games, 4), bool)
+        self._ensure_cache(4 * n_games)
+        for st in self._streams.values():    # a decision never carries over from an earlier poll
+            st.logits = st.table = None
+        fresh = poll["new_game"].tolist()
+        t0 = time.perf_counter()
+        lists = poll_lists(poll)
+        touched: List[_Stream] = []
+        for g, s in zip(*np.nonzero(ctrl)):
+            g, s = int(g), int(s)
+            st = self._streams.get((g, s))
+            if st is None or fresh[g]:
+                if fresh[g]:
+                    stats["new_games"] += 1
+                st = self._streams[(g, s)] = _Stream(s, 4 * g + s, miai_rs.MikiriEncoder(s, self.bot))
+            evs = poll_events(poll, 4 * g + s, lists, st.tracker)
+            if evs:
+                self._verify_sent(st, evs)
+                self._feed(st, evs)
+                if st.frames:
+                    touched.append(st)
+        stats["t_events"] += time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        self._forward(touched)
+        stats["t_net"] += time.perf_counter() - t0
+
+        n = int(poll["n_decisions"])
+        out = np.full(n, -1, np.int16)
+        self.exact = np.full(n, -1, np.int32)
+        if n:
+            t0 = time.perf_counter()
+            self._decide(poll, ctrl, out)
+            stats["t_decide"] += time.perf_counter() - t0
+        return out
+
+    __call__ = act
+
+    def _forward(self, touched: List[_Stream]):
+        """Run every pending frame of ``touched`` through the network in order. The logits and move table of a stream's
+        last decision frame are kept."""
+        depth = max((len(st.frames) for st in touched), default=0)
+        for t in range(depth):
+            grp = [st for st in touched if len(st.frames) > t]
+            frames = [st.frames[t] for st in grp]
+            cells = torch.from_numpy(np.stack([f[0] for f in frames]).astype(np.int64))
+            mask = torch.from_numpy(np.stack([f[1] for f in frames]))
+            reset = torch.tensor([f[2] for f in frames])
+            lg = self.net.step(cells, self._cache, torch.tensor([st.slot for st in grp]), reset, mask)
+            self.stats["forwards"] += 1
+            self.stats["frames"] += len(grp)
+            acted = [j for j, f in enumerate(frames) if f[3]]
+            if acted:
+                rows = lg[acted].cpu().numpy()
+                for j, row in zip(acted, rows):
+                    grp[j].logits, grp[j].table = row, frames[j][4]
+        for st in touched:
+            st.frames = []
+
+    def _decide(self, poll, ctrl, out):
+        stats = self.stats
+        gi, se = poll["game_idx"].tolist(), poll["seat"].tolist()
+        masks, ksel = poll["mask"].tolist(), poll["kan_select"].tolist()
+        bounds = poll["leg_offsets"].tolist()
+        lt, ltile = poll["leg_type"].tolist(), poll["leg_tile"].tolist()
+        lcons, lts = poll["leg_consumed"].tolist(), poll["leg_tsumogiri"].tolist()
+        lidx = poll["leg_idx"].tolist()
+        for i in range(int(poll["n_decisions"])):
+            g, s = gi[i], se[i]
+            if not ctrl[g, s]:
+                continue
+            stats["decisions"] += 1
+            if ksel[i]:    # exact answers are expected to make the engine skip the kan-select stage
+                stats["kan_select"] += 1
+                if self.strict:
+                    raise RuntimeError(f"miai: kan-select row for game {g} seat {s}")
+                out[i] = fallback(masks[i], True)
+                continue
+            st = self._streams[(g, s)]
+            lo, hi = bounds[i], bounds[i + 1]
+            mv = self._pick(st)
+            e = None if mv is None else find_entry(mv, lo, hi, lt, ltile, lcons, lts)
+            if hi - lo == 1:    # a single legal action: nothing to choose, but the pick keeps the stream in step
+                stats["forced"] += 1
+                if mv is None:
+                    stats["forced_no_frame"] += 1
+                elif e != 0:
+                    stats["forced_disagree"] += 1
+                elif mv["type"] in ("dahai", "chi", "pon"):
+                    st.sent = mv
+                out[i], self.exact[i] = lidx[lo], 0
+                continue
+            stats["asked"] += 1
+            if mv is None:
+                stats["no_window"] += 1
+            elif e is None:
+                stats["inexact"] += 1
+            if e is None:
+                stats["fallback"] += 1
+                if len(stats["fallback_examples"]) < 20:
+                    stats["fallback_examples"].append({"row": i, "game": g, "seat": s, "move": mv,
+                                                       "legal": [(lt[j], ltile[j], lts[j]) for j in range(lo, hi)]})
+                if self.strict:
+                    raise RuntimeError(f"miai: no engine action for {mv} at game {g} seat {s}")
+                want = fallback(masks[i])
+                e = next((j - lo for j in range(lo, hi) if lidx[j] == want), None)
+                if e is None:
+                    raise RuntimeError(f"miai: fallback id {want} is not among the legal entries of row {i}")
+            elif mv["type"] in ("dahai", "chi", "pon"):
+                st.sent = mv
+            out[i], self.exact[i] = lidx[lo + e], e
+
+    def reset(self):
+        """Forget every stream (the next poll may come from a different VecEnv)."""
+        self._streams.clear()
+        self._cache = None
+
+    def close(self):
+        self.reset()

@@ -11,8 +11,9 @@ https://github.com/nanomena/mikiri, MIT). This package is a port of its 4-player
 
 **Status:** the port of the encoder and the network was verified against the upstream engine's outputs (frames, masks and action tables
 byte-identical on 94 streams / 75k frames, hand DPs on 1M random hands, greedy action identical on all 11,722 decision frames on CPU, 11,721 on CUDA with one oracle near-tie); see
-[PORT.md](PORT.md). The native agent that plays on `riichienv_ext.VecEnv` with Rust encoder + PyTorch network (entry
-point `miai`) is the next slice. 4-player only.
+[PORT.md](PORT.md). The native agent `miai` (Rust encoder + PyTorch network, no C++ at play time) plays on
+`riichienv_ext.VecEnv` and picks the same MJAI moves as the C++ engine's greedy session (lock-step numbers in
+[PORT.md](PORT.md), P4). 4-player only.
 
 ## Licenses
 
@@ -40,7 +41,25 @@ enc = miai_rs.MikiriEncoder(seat=0, bot="B")            # feed MJAI events, get 
 net = MikiriNet.from_safetensors()                      # weights/riichi-4p-2612.safetensors
 ```
 
-The native agent (entry point `miai`) comes next.
+The agent (entry point `miai`, `src/mjagents_miai/vecenv.py`):
+
+```python
+from mjagents import load_agent
+agent = load_agent("miai")            # device=None (cuda if available, else cpu), weights="4p" | "4p-H" | path, bot=None
+actions = agent.act(env.poll())       # Mortal-46 id per decision row; agent.exact = index into the row's legal list
+env.step(actions, exact=agent.exact)  # the engine plays exactly Mikiri's move (copy of a tile, tsumogiri, red five)
+```
+
+`weights="4p"` uses bot `B` (placement reward), `"4p-H"` bot `H`; `bot=` overrides. Options: `controlled` (bool
+`[n_games, 4]`, callable or None), `strict` (raise instead of falling back), `name`. `agent.stats` counts decisions,
+asked / forced rows, `fallback`, `inexact`, `no_window`, `forced_disagree`, `moves_checked` / `move_mismatch`, frames and
+batched forwards, and the seconds in events / network / decision. One KV-cache slot per (game, seat); a poll's frames run through `MikiriNet.step` in
+batches across streams.
+
+**Speed (CPU, 4 torch threads, unoptimized):** about 45 frames/s whatever the batch (compute bound: 4 -> 43, 16 -> 48,
+64 -> 43), i.e. about 3,800 frames per hanchan with Mikiri in all four seats, about 75 s per hanchan, 46-52 hanchan per
+hour. The Rust event side is negligible (about 1 s per 6000 frames). On CUDA (RTX 3060, 100 streams) the native side runs about 700
+frames/s, about 540 games/hour with Mikiri in every seat. The KV cache is always on (one slot per (game, seat)).
 
 ## Reference fixtures
 
@@ -56,6 +75,7 @@ uv run pytest agents/miai/tests -q      # skipped parts: no weights / fixtures p
 cargo test --release -p miai_rs
 ```
 
-`test_dp.py` (hand DPs vs `dp_cases.npz`: 200k random hands + edge hands), `test_projection.py` (Rust encoder vs
+`test_vecenv_agent.py` (conformance with exact moves, replay of the fixture streams picking the oracle's action on every
+decision, the move -> legal entry mapping, no C++ imports), `test_dp.py` (hand DPs vs `dp_cases.npz`: 200k random hands + edge hands), `test_projection.py` (Rust encoder vs
 fixtures on all streams), `test_oracle_fixtures.py`, `test_model_parity.py` (CPU subset by default,
 `MIKIRI_PARITY_FULL=1` for every stream; the CUDA leg runs only with CUDA).

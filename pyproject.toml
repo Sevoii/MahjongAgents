@@ -35,6 +35,14 @@ mjagents-miai = { workspace = true }
 miai-rs = { workspace = true }
 riichilab = { workspace = true }
 mjsim = { workspace = true }
+# Windows: PyPI only has CPU torch, so take the CUDA 13.0 build from PyTorch's index (Linux PyPI wheels already
+# carry CUDA). Machines without an NVIDIA GPU still run it on CPU.
+torch = [{ index = "pytorch-cu130", marker = "sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["mjagents/tests", "agents/model_s/tests", "agents/epsilon_prism/tests", "agents/miai/tests", "training/model_s/tests",
