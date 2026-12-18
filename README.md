@@ -8,7 +8,7 @@ agents can live side by side (see [LICENSES.md](LICENSES.md)). The repository it
 | Path | What |
 |---|---|
 | [`riichienv/`](riichienv) | Our RiichiEnv fork (git subtree of `Sevoii/RiichiEnv` `main`): per-round seeding, wall layouts, resuming from events, round results, stable wall. Apache-2.0. |
-| [`riichienv_ext/`](riichienv_ext) | Rust + pyo3: Mortal-46 action codec, event rows, tokenizer, batched `VecEnv`. |
+| [`riichienv_ext/`](riichienv_ext) | Rust + pyo3: Mortal-46 action codec, event rows, tokenizer, batched `VecEnv` (exact engine actions or Mortal-46 ids). |
 | [`mjagents/`](mjagents) | The agent contract, reference agents (`random`, `first`, `passive`), the mjai bridge (`StreamAgent`), the duplicate match runner and its statistics. |
 | [`agents/model_s/`](agents/model_s) | Model S, our round-format transformer. |
 | [`agents/epsilon_prism/`](agents/epsilon_prism) | Epsilon-Prism v760 port (Rust state/encoder + PyTorch network), playing exact moves. GPL-3.0. |
@@ -51,10 +51,11 @@ print(res.stats()["agents"]["model_s"]["avg_rank"])
 
 ## The agent contract
 
-An agent answers the decision rows of a `riichienv_ext.VecEnv` poll: `act(poll) -> int16[n_decisions]`, with Mortal-46
-action ids for the seats it controls and `-1` for the others. An agent that needs a specific engine action (tedashi vs
-tsumogiri, which red five) also sets `exact`, indices into each row's legal list, which runners pass to
-`env.step(actions, exact=...)`. The optional `exact`, `needs_omniscient`, `commit(actions)`, `reset()` and `close()` hooks are described in [`mjagents/src/mjagents/protocol.py`](mjagents/src/mjagents/protocol.py).
+An agent answers the decision rows of a `riichienv_ext.VecEnv` poll: `act(poll) -> int16[n_decisions]`, `-1` for the
+seats it does not control. It can answer a row in either of two ways. It can pick the exact engine action: it sets
+`exact`, an index into the row's legal list (the poll's `leg_*` arrays, covering tedashi vs tsumogiri, which red five,
+which kan), and puts that entry's Mortal-46 id (`leg_idx`) in `actions`; runners call `env.step(actions, exact=...)`.
+Or it leaves `exact` at `-1` and answers with a Mortal-46 id, which the engine resolves with its own tie-breaks. The optional `exact`, `needs_omniscient`, `commit(actions)`, `reset()` and `close()` hooks are described in [`mjagents/src/mjagents/protocol.py`](mjagents/src/mjagents/protocol.py).
 Agents that play one seat at a time on servers implement `act(seat, riichienv.Observation) -> riichienv.Action`.
 
 A new agent goes in `agents/<name>/` and provides:

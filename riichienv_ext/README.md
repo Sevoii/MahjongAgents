@@ -10,7 +10,8 @@ MIT Rust crate + pyo3 module extending [RiichiEnv](https://github.com/smly/Riich
 * `tokenizer` / `tokseq` / `shanten` -- the game **tokenizer** (spec `docs/plans/tokenizer_plan.md` v4): turns the
   omniscient event-row stream into player-view / omniscient token sequences + decision targets. See
   [Tokenizer](#tokenizer) below.
-* `vecenv` -- `VecEnv`: many games stepped in parallel (rayon, GIL released), per-seat event streams,
+* `vecenv` -- `VecEnv`: many games stepped in parallel (rayon, GIL released), answered with exact engine actions
+  or Mortal-46 indices, per-seat event streams,
   preempted/executed bookkeeping, per-round deterministic seeding (see "VecEnv" below).
 
 Clean-room: written from the behavioural specs in `docs/plans/riichienv_ext_plan.md` (section 3); no libriichi /
@@ -80,16 +81,33 @@ construction leave the extra slots idle.
 
 **Decisions.** A decision is a (game, seat) the engine waits for. In a response window (a discard, or a kan that
 can be robbed) *every* seat that may call or ron is asked at once; priority (ron > pon/kan > chi; double ron
-allowed) is resolved by the engine after all answers are in. `step` answers the rows of the last poll, in order:
-`int16` Mortal-46 indices (0-45, within `mask`). Answer 42 (kan) is not applied immediately: the next poll lists
-that seat again with `kan_select=True`, `mask` = kannable tile types (bits 0-33), and the answer is the tile
-type 0-33 (the other seats' answers of that window are held meanwhile). Invalid answers (not in the mask, wrong
-length, or no poll since the last step) raise `RuntimeError` and apply nothing.
+allowed) is resolved by the engine after all answers are in. `step(actions, exact=None)` answers the rows of the
+last poll, in order, in one of two ways per row:
+
+* **Exact engine action** (`exact[k] >= 0`, `exact` int32, one per row): an index into the row's legal list
+  (`leg_*` arrays below). Exactly that engine action is played: which copy of a tile, tsumogiri or tedashi, which
+  red five a call uses, which kan. No tie-break and no kan-select stage. `actions[k]` must still hold that entry's
+  Mortal-46 index (`leg_idx`), so the resolution and answer arrays stay the same for every consumer.
+* **Mortal-46 index** (`exact` omitted or `exact[k] = -1`): `actions[k]` is an `int16` index 0-45 within `mask`,
+  mapped to an engine action by the codec's tie-breaks. Answer 42 (kan) is not applied immediately: the next poll
+  lists that seat again with `kan_select=True`, `mask` = kannable tile types (bits 0-33), and the answer is the
+  tile type 0-33 (the other seats' answers of that window are held meanwhile). `exact` cannot be used on
+  kan-select rows.
+
+Invalid answers (not in the mask, an exact index out of range or not matching `actions[k]`, wrong length, or no
+poll since the last step) raise `RuntimeError` and apply nothing.
 
 ### `poll()` arrays
 
 Decisions (length `n_decisions`, ordered by game then seat): `game_idx` int32, `seat` uint8, `mask` uint64 (bit i =
 Mortal-46 index i legal; kan-select rows: bits 0-33), `kan_select` bool.
+
+Legal engine actions of every decision row, **CSR**: row `k` owns entries `[leg_offsets[k], leg_offsets[k+1])`
+(`leg_offsets` int32, length `n_decisions+1`; kan-select rows have none). Per entry: `leg_type` uint8 (riichienv
+`ActionType`: 0 discard, 1 chi, 2 pon, 3 daiminkan, 4 ron, 5 riichi, 6 tsumo, 7 pass, 8 ankan, 9 kakan, 10 kyushu
+kyuhai), `leg_tile` uint8 (discarded / called / kanned tile, 136-id), `leg_consumed` uint8 `[L,4]` (hand tiles used,
+136-ids, 255-padded), `leg_tsumogiri` bool, `leg_idx` uint8 (its Mortal-46 index), `leg_kan_tile` uint8 (kans: the
+tile type 0-33, else 255). The `exact` answer of `step` is an index into a row's entries.
 
 Event streams, **flat CSR**. A stream is the new rows since the previous poll; perspective stream
 `k = game*4 + seat` (`k` in `0..4*n_games`), omniscient stream `k = game` (only with `omniscient=True`, keys
