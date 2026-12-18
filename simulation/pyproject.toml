@@ -1,11 +1,14 @@
 [project]
 name = "mjsim"
 version = "0.0.0"
-description = "Simulation on riichienv / riichienv_ext (placeholder)"
+description = "Simulation on riichienv / riichienv_ext: discard what-if rollouts with any mjagents agent"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["riichienv", "riichienv-ext", "mjagents"]
+dependencies = ["numpy", "riichienv", "riichienv-ext", "mjagents"]
+
+[project.optional-dependencies]
+miai = ["mjagents-miai"]   # the default model
 
 [build-system]
 requires = ["hatchling"]

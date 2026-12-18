@@ -38,4 +38,4 @@ mjsim = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["mjagents/tests", "agents/model_s/tests", "agents/epsilon_prism/tests", "agents/miai/tests", "training/model_s/tests",
-             "riichilab/tests"]
+             "riichilab/tests", "simulation/tests"]
