@@ -11,7 +11,7 @@ pub struct InvalidExtraRyuukyokuReasonError;
 
 /// Represents a tile.
 ///
-/// ```
+/// ```text
 /// 11...19 萬子
 /// 21...29 筒子
 /// 31...39 索子

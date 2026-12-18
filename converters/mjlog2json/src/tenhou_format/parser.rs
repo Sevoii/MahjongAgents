@@ -111,12 +111,15 @@ fn conv_string(v: &Value) -> TenhouJsonResult<String> {
     Ok(conv_str(v)?.to_string())
 }
 
+/// `aka51/52/53` are the tenhou.net/6 flags; some producers write a single `aka` instead,
+/// which switches on all three.
 fn conv_rule(v: &Value) -> TenhouJsonResult<Rule> {
+    let aka_all = get_field_u32_or(v, "aka", 0)? != 0;
     Ok(Rule {
-        disp: get_field_string(v, "disp")?,
-        aka51: get_field_u32(v, "aka51")? != 0,
-        aka52: get_field_u32(v, "aka52")? != 0,
-        aka53: get_field_u32(v, "aka53")? != 0,
+        disp: get_field_string_or(v, "disp", "")?,
+        aka51: aka_all || get_field_u32_or(v, "aka51", 0)? != 0,
+        aka52: aka_all || get_field_u32_or(v, "aka52", 0)? != 0,
+        aka53: aka_all || get_field_u32_or(v, "aka53", 0)? != 0,
     })
 }
 
@@ -151,7 +154,11 @@ fn parse_decorated_tile(s: &str) -> TenhouJsonResult<(Vec<Tile>, u8, usize)> {
         return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidMeld));
     }
 
-    let tiles = numbers.chunks(2).map(|c| conv_tile_from_ascii(c[0], c[1])).collect::<TenhouJsonResult<Vec<_>>>()?;
+    if numbers.len() % 2 != 0 {
+        return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidMeld));
+    }
+
+    let tiles = numbers.chunks_exact(2).map(|c| conv_tile_from_ascii(c[0], c[1])).collect::<TenhouJsonResult<Vec<_>>>()?;
 
     Ok((tiles, *letter, letter_pos))
 }
@@ -166,12 +173,18 @@ fn conv_incoming_tile(v: &Value) -> TenhouJsonResult<IncomingTile> {
         let (tiles, letter, letter_pos) = parse_decorated_tile(s)?;
         match letter {
             b'c' => {
+                if tiles.len() != 3 {
+                    return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidMeld));
+                }
                 if letter_pos != 0 {
                     return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidLetterPosition));
                 }
                 Ok(IncomingTile::Chii { combination: (tiles[0], tiles[1], tiles[2]) })
             }
             b'p' => {
+                if tiles.len() != 3 {
+                    return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidMeld));
+                }
                 let dir = match letter_pos {
                     0 => Direction::Kamicha,
                     2 => Direction::Toimen,
@@ -184,6 +197,9 @@ fn conv_incoming_tile(v: &Value) -> TenhouJsonResult<IncomingTile> {
                 })
             }
             b'm' => {
+                if tiles.len() != 4 {
+                    return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidMeld));
+                }
                 let dir = match letter_pos {
                     0 => Direction::Kamicha,
                     2 => Direction::Toimen,
@@ -228,7 +244,12 @@ fn conv_outgoing_tile(v: &Value) -> TenhouJsonResult<OutgoingTile> {
             if tiles.len() != 4 {
                 return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidAnkan));
             }
-            Ok(OutgoingTile::Ankan(tiles[3]))
+            // The red five (if any) is the odd one out; all four must be the same kind.
+            if tiles.iter().any(|t| t.to_black() != tiles[0].to_black()) {
+                return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidAnkan));
+            }
+            let tile = tiles.iter().copied().find(|t| t.is_red()).unwrap_or(tiles[3]);
+            Ok(OutgoingTile::Ankan(tile))
         } else if letter == b'k' {
             if tiles.len() != 4 {
                 return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidKakan));
@@ -302,7 +323,8 @@ fn conv_round_players(vs: &[Value]) -> TenhouJsonResult<Vec<RoundPlayer>> {
 }
 
 fn conv_extra_ryuukyoku_reason(s: &str) -> TenhouJsonResult<ExtraRyuukyokuReason> {
-    ExtraRyuukyokuReason::from_str(s).map_err(|_| TenhouJsonError::new(TenhouJsonErrorKind::InvalidExtraRyuukyokuReason))
+    // Other tools write reasons that are not in the table; treat them as a plain draw.
+    Ok(ExtraRyuukyokuReason::from_str(s).unwrap_or(ExtraRyuukyokuReason::Ryuukyoku))
 }
 
 fn conv_ranked_score(v: &Value) -> TenhouJsonResult<RankedScore> {
@@ -315,13 +337,15 @@ fn conv_yaku_pair(v: &Value) -> TenhouJsonResult<YakuPair> {
     YakuPair::from_str(s).map_err(|_| TenhouJsonError::new(TenhouJsonErrorKind::InvalidYakuFormat))
 }
 
+/// Yaku names that are not in the table are dropped: only `who` / `from_who` / the points matter downstream.
 fn conv_yaku_pair_array(vs: &[Value]) -> TenhouJsonResult<Vec<YakuPair>> {
-    vs.iter().map(conv_yaku_pair).collect()
+    Ok(vs.iter().filter_map(|v| conv_yaku_pair(v).ok()).collect())
 }
 
 fn conv_agari(chunk0: &Value, chunk1: &Value) -> TenhouJsonResult<Agari> {
     let xs = conv_array(chunk1)?;
-    if xs.len() <= 4 {
+    // [who, from_who, pao_who, point string, yaku...]; the yaku list may be empty.
+    if xs.len() < 4 {
         return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidAgariFormat));
     }
 
@@ -336,7 +360,10 @@ fn conv_agari(chunk0: &Value, chunk1: &Value) -> TenhouJsonResult<Agari> {
 }
 
 fn conv_agari_array(vs: &[Value]) -> TenhouJsonResult<Vec<Agari>> {
-    vs.chunks(2).map(|chunk| conv_agari(&chunk[0], &chunk[1])).collect()
+    if vs.len() % 2 != 0 {
+        return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidAgariFormat));
+    }
+    vs.chunks_exact(2).map(|chunk| conv_agari(&chunk[0], &chunk[1])).collect()
 }
 
 fn conv_round_result(v: &Value) -> TenhouJsonResult<RoundResult> {
@@ -383,23 +410,27 @@ fn conv_connection(v: &Value) -> TenhouJsonResult<Connection> {
 }
 
 fn conv_tenhou_json(v: &Value) -> TenhouJsonResult<TenhouJson> {
-    let sc = get_field(v, "sc")?;
-    let sc_array = conv_array(sc)?;
+    let sc_array = match v.get("sc") {
+        Some(sc) => conv_array(sc).context("sc")?.as_slice(),
+        None => &[],
+    };
     let (even_sc, odd_sc) = get_partition_even_odd(sc_array);
     let final_points = even_sc.iter().map(conv_i32).collect::<TenhouJsonResult<Vec<i32>>>()?;
     let final_results = odd_sc.iter().map(conv_f64).collect::<TenhouJsonResult<Vec<f64>>>()?;
 
+    // ver / ref / ratingc / lobby / dan / rate / sx / sc / connection are metadata that
+    // logs made by other tools often omit; they default to empty.
     Ok(TenhouJson {
-        ver: get_field_f64(v, "ver")?,
-        reference: get_field_string(v, "ref")?,
+        ver: get_field_f64_or(v, "ver", 0.0)?,
+        reference: get_field_string_or(v, "ref", "")?,
         rounds: get_field_round_array(v, "log")?,
         connections: get_field_connection_array(v, "connection")?,
-        ratingc: get_field_string(v, "ratingc")?,
+        ratingc: get_field_string_or(v, "ratingc", "")?,
         rule: get_field_rule(v, "rule")?,
-        lobby: get_field_u32(v, "lobby")?,
-        dan: get_field_string_array(v, "dan")?,
-        rate: get_field_f64_array(v, "rate")?,
-        sx: get_field_string_array(v, "sx")?,
+        lobby: get_field_u32_or(v, "lobby", 0)?,
+        dan: get_field_string_array_or_empty(v, "dan")?,
+        rate: get_field_f64_array_or_empty(v, "rate")?,
+        sx: get_field_string_array_or_empty(v, "sx")?,
         final_points,
         final_results,
         names: get_field_string_array(v, "name")?,
@@ -430,6 +461,41 @@ fn get_field<I: Index + ToString>(json: &Value, index: I) -> TenhouJsonResult<&V
     json.get(&index).ok_or_else(|| TenhouJsonError::new(TenhouJsonErrorKind::MissingField))
 }
 
+fn get_field_u32_or(json: &Value, key: &str, default: u32) -> TenhouJsonResult<u32> {
+    match json.get(key) {
+        Some(v) => conv_u32(v).context(key),
+        None => Ok(default),
+    }
+}
+
+fn get_field_f64_or(json: &Value, key: &str, default: f64) -> TenhouJsonResult<f64> {
+    match json.get(key) {
+        Some(v) => conv_f64(v).context(key),
+        None => Ok(default),
+    }
+}
+
+fn get_field_string_or(json: &Value, key: &str, default: &str) -> TenhouJsonResult<String> {
+    match json.get(key) {
+        Some(v) => conv_string(v).context(key),
+        None => Ok(default.to_string()),
+    }
+}
+
+fn get_field_string_array_or_empty(json: &Value, key: &str) -> TenhouJsonResult<Vec<String>> {
+    match json.get(key) {
+        Some(v) => conv_string_array(v).context(key),
+        None => Ok(vec![]),
+    }
+}
+
+fn get_field_f64_array_or_empty(json: &Value, key: &str) -> TenhouJsonResult<Vec<f64>> {
+    match json.get(key) {
+        Some(v) => conv_f64_array(v).context(key),
+        None => Ok(vec![]),
+    }
+}
+
 fn get_field_u8(json: &Value, key: &str) -> TenhouJsonResult<u8> {
     let v = get_field(json, key)?;
     conv_u8(v).context(key)
@@ -445,24 +511,9 @@ fn get_field_u32(json: &Value, key: &str) -> TenhouJsonResult<u32> {
     conv_u32(v).context(key)
 }
 
-fn get_field_f64(json: &Value, key: &str) -> TenhouJsonResult<f64> {
-    let v = get_field(json, key)?;
-    conv_f64(v).context(key)
-}
-
-fn get_field_string(json: &Value, key: &str) -> TenhouJsonResult<String> {
-    let v = get_field(json, key)?;
-    conv_string(v).context(key)
-}
-
 fn get_field_string_array(json: &Value, key: &str) -> TenhouJsonResult<Vec<String>> {
     let v = get_field(json, key)?;
     conv_string_array(v).context(key)
-}
-
-fn get_field_f64_array(json: &Value, key: &str) -> TenhouJsonResult<Vec<f64>> {
-    let v = get_field(json, key)?;
-    conv_f64_array(v).context(key)
 }
 
 fn get_field_rule(json: &Value, key: &str) -> TenhouJsonResult<Rule> {
@@ -490,4 +541,44 @@ fn get_partition_even_odd<T: Clone>(v: &[T]) -> (Vec<T>, Vec<T>) {
 pub fn parse_tenhou_json(text: &str) -> TenhouJsonResult<TenhouJson> {
     let json: Value = serde_json::from_str(text).map_err(|_| TenhouJsonError::new(TenhouJsonErrorKind::JsonParseError))?;
     conv_tenhou_json(&json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn is_err_kind(r: TenhouJsonResult<impl std::fmt::Debug>, f: impl Fn(&TenhouJsonErrorKind) -> bool) -> bool {
+        matches!(r, Err(e) if f(&e.kind))
+    }
+
+    #[test]
+    fn malformed_melds_are_errors_not_panics() {
+        assert!(conv_incoming_tile(&json!("p2525")).is_err());
+        assert!(conv_incoming_tile(&json!("p25252")).is_err());
+        assert!(conv_incoming_tile(&json!("c2525")).is_err());
+        assert!(conv_incoming_tile(&json!("m252525")).is_err());
+        assert!(conv_outgoing_tile(&json!("k2525")).is_err());
+        assert!(conv_incoming_tile(&json!("p252525")).is_ok());
+    }
+
+    #[test]
+    fn odd_agari_list_is_an_error() {
+        let r = conv_round_result(&json!(["和了", [0, 0, 0, 0], [0, 0, 0, "1000点"], [0, 0, 0, 0]]));
+        assert!(is_err_kind(r, |k| matches!(k, TenhouJsonErrorKind::InvalidAgariFormat)));
+    }
+
+    #[test]
+    fn ankan_keeps_the_red_five() {
+        assert_eq!(conv_outgoing_tile(&json!("511515a15")).unwrap(), OutgoingTile::Ankan(Tile::from_u8(51).ok().unwrap()));
+        assert_eq!(conv_outgoing_tile(&json!("151515a51")).unwrap(), OutgoingTile::Ankan(Tile::from_u8(51).ok().unwrap()));
+        assert_eq!(conv_outgoing_tile(&json!("424242a42")).unwrap(), OutgoingTile::Ankan(Tile::from_u8(42).ok().unwrap()));
+        assert!(is_err_kind(conv_outgoing_tile(&json!("151515a16")), |k| matches!(k, TenhouJsonErrorKind::InvalidAnkan)));
+    }
+
+    #[test]
+    fn unknown_ryuukyoku_reason_is_a_plain_draw() {
+        let r = conv_round_result(&json!(["something new", [0, 1000, -1000, 0]])).unwrap();
+        assert_eq!(r, RoundResult::Ryuukyoku { reason: ExtraRyuukyokuReason::Ryuukyoku, delta_points: vec![0, 1000, -1000, 0] });
+    }
 }

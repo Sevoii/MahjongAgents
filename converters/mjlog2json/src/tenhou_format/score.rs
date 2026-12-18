@@ -33,9 +33,12 @@ impl Default for Score {
     }
 }
 
+/// A score string such as `30符3飜1000-2000点`.
+///
+/// `rank` is `None` for logs that only carry the point string (e.g. `1000点`).
 #[derive(Debug, PartialEq, Default)]
 pub struct RankedScore {
-    pub rank: ScoreRank,
+    pub rank: Option<ScoreRank>,
     pub score: Score,
 }
 
@@ -64,7 +67,10 @@ impl fmt::Display for Score {
 
 impl fmt::Display for RankedScore {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}{}", self.rank, self.score)
+        if let Some(rank) = &self.rank {
+            write!(f, "{}", rank)?;
+        }
+        write!(f, "{}", self.score)
     }
 }
 
@@ -175,7 +181,7 @@ fn parse_score(it: &mut std::str::Chars) -> Option<Score> {
 
 fn parse_ranked_score(it: &mut std::str::Chars) -> Option<RankedScore> {
     Some(RankedScore {
-        rank: parse_rank(it)?,
+        rank: parse_rank(it),
         score: parse_score(it)?,
     })
 }
@@ -195,18 +201,28 @@ mod tests {
     use crate::tenhou_format::score::*;
 
     #[test]
+    fn test_parse_without_rank() {
+        assert_eq!(parse_exact_ranked_score("1000点"), Some(RankedScore { rank: None, score: Score::Ron(1000) }));
+        assert_eq!(parse_exact_ranked_score("500-1000点"), Some(RankedScore { rank: None, score: Score::KoTsumo(500, 1000) }));
+        assert_eq!(parse_exact_ranked_score("2000点∀"), Some(RankedScore { rank: None, score: Score::OyaTsumo(2000) }));
+        for s in ["1000点", "500-1000点", "2000点∀", "30符3飜1000-2000点", "満貫8000点"] {
+            assert_eq!(parse_exact_ranked_score(s).unwrap().to_string(), s);
+        }
+    }
+
+    #[test]
     fn test_parse_ron() {
         assert_eq!(
             parse_exact_ranked_score("40符3飜7700点"),
             Some(RankedScore {
-                rank: ScoreRank::Normal { fu: 40, han: 3 },
+                rank: Some(ScoreRank::Normal { fu: 40, han: 3 }),
                 score: Score::Ron(7700)
             })
         );
         assert_eq!(
             parse_exact_ranked_score("満貫8000点"),
             Some(RankedScore {
-                rank: ScoreRank::Mangan,
+                rank: Some(ScoreRank::Mangan),
                 score: Score::Ron(8000)
             })
         );
@@ -218,14 +234,14 @@ mod tests {
         assert_eq!(
             parse_exact_ranked_score("30符3飜1000-2000点"),
             Some(RankedScore {
-                rank: ScoreRank::Normal { fu: 30, han: 3 },
+                rank: Some(ScoreRank::Normal { fu: 30, han: 3 }),
                 score: Score::KoTsumo(1000, 2000)
             })
         );
         assert_eq!(
             parse_exact_ranked_score("跳満3000-6000点"),
             Some(RankedScore {
-                rank: ScoreRank::Haneman,
+                rank: Some(ScoreRank::Haneman),
                 score: Score::KoTsumo(3000, 6000)
             })
         );
@@ -237,14 +253,14 @@ mod tests {
         assert_eq!(
             parse_exact_ranked_score("30符3飜2000点∀"),
             Some(RankedScore {
-                rank: ScoreRank::Normal { fu: 30, han: 3 },
+                rank: Some(ScoreRank::Normal { fu: 30, han: 3 }),
                 score: Score::OyaTsumo(2000)
             })
         );
         assert_eq!(
             parse_exact_ranked_score("満貫4000点∀"),
             Some(RankedScore {
-                rank: ScoreRank::Mangan,
+                rank: Some(ScoreRank::Mangan),
                 score: Score::OyaTsumo(4000)
             })
         );

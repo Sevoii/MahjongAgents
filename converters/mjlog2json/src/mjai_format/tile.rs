@@ -1,5 +1,6 @@
 // This file is a derived version of Mortal:/libriichi/src/tile.rs
 
+use crate::tenhou_format::model as th;
 use crate::{matches_tu8, t, tu8};
 use std::error::Error;
 use std::fmt;
@@ -157,6 +158,38 @@ impl Tile {
             _ => tile,
         };
         if self.is_aka() { ret.akaize() } else { ret }
+    }
+}
+
+/// Tenhou tile number -> mjai tile (`5mr`/`5pr`/`5sr` for 51/52/53).
+impl From<th::Tile> for Tile {
+    fn from(tile: th::Tile) -> Self {
+        let id = tile.to_u8();
+        let n = match id {
+            51 => 34,
+            52 => 35,
+            53 => 36,
+            11..=47 => (id / 10 - 1) * 9 + id % 10 - 1,
+            _ => 37, // unknown
+        };
+        Self::try_from(n).expect("tile index is in range")
+    }
+}
+
+impl Tile {
+    /// The tenhou tile number, or `None` for the hidden tile `?`.
+    #[must_use]
+    pub fn to_tenhou(self) -> Option<th::Tile> {
+        let n = self.0;
+        let id = match n {
+            0..=26 => (n / 9 + 1) * 10 + n % 9 + 1,
+            27..=33 => 41 + (n - 27),
+            34 => 51,
+            35 => 52,
+            36 => 53,
+            _ => return None,
+        };
+        th::Tile::from_u8(id).ok()
     }
 }
 
@@ -323,6 +356,19 @@ mod test {
         "!".parse::<Tile>().unwrap_err();
         Tile::try_from(38_u8).unwrap_err();
         Tile::try_from(u8::MAX).unwrap_err();
+    }
+
+    #[test]
+    fn tenhou_tile_mapping() {
+        for n in 0..37_u8 {
+            let tile = Tile::try_from(n).unwrap();
+            let t = tile.to_tenhou().unwrap();
+            assert_eq!(Tile::from(t), tile);
+        }
+        assert_eq!(Tile::from(th::Tile::from_u8(52).ok().unwrap()), t!(5pr));
+        assert_eq!(Tile::from(th::Tile::from_u8(47).ok().unwrap()), t!(C));
+        assert_eq!(Tile::from(th::Tile::default()), t!(?));
+        assert!(t!(?).to_tenhou().is_none());
     }
 
     #[test]

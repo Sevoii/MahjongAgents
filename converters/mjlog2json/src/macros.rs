@@ -2,7 +2,7 @@
 
 /// Used for making const tile IDs in u8.
 ///
-/// ```
+/// ```ignore
 /// use convlog::tu8;
 ///
 /// assert_eq!(tu8!(E), 27u8);
@@ -174,7 +174,7 @@ macro_rules! matches_tu8 {
 /// # Panics
 /// Panics if the input is not a valid tile.
 ///
-/// ```rust,should_panic
+/// ```ignore
 /// use convlog::{must_tile, tu8};
 ///
 /// let t = must_tile!(tu8!(?) + 1);

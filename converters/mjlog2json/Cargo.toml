@@ -15,14 +15,11 @@ num-derive = "0.4.2"
 num-traits = "0.2.19"
 percent-encoding = "2.3.1"
 quick-xml = "0.37"
-serde = "1.0.219"
+serde = { version = "1.0.219", features = ["derive"] }
 serde_derive = "1.0.219"
 thiserror = "2.0.11"
 pyo3 = { version = "0.29.2", features = ["multiple-pymethods", "anyhow"] }
 serde_json = { version = "1.0.139", features = ["preserve_order"] }
-serde_tuple = "1"
-serde_repr = "0.1"
-num_enum = "0.7"
 ahash = "0.8"
 serde_with = "3"
 anyhow = "1.0"

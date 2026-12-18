@@ -28,7 +28,7 @@ pub enum ParseError {
 ///
 /// When red 5 is enabled, it is assigned to the tile where mod 4 == 0. (16,52,88)
 ///
-/// ```
+/// ```text
 /// order:
 /// 1111..0555..9999m 1111..0555..9999p 1111..0555..9999s 1111..7777z
 /// (0m == red 5m)

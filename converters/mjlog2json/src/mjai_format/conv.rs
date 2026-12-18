@@ -1,8 +1,7 @@
-use crate::mjai_format::Tile;
 use crate::mjai_format::mjai::Event;
+use crate::mjai_format::Tile;
 use crate::t;
-use crate::mjai_format::tenhou::{ActionItem, EndStatus, Kyoku, Log, TenhouTile};
-use std::array;
+use crate::tenhou_format::model::{self as th, Direction, IncomingTile, OutgoingTile, Round, RoundResult, TenhouJson};
 use std::collections::hash_map::Entry;
 
 use ahash::AHashMap;
@@ -10,11 +9,23 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ConvertError {
-    #[error("invalid naki string: {0:?}")]
-    InvalidNaki(String),
+    #[error("not a four-player game")]
+    NotFourPlayer,
 
-    #[error("invalid tile string: {0:?}")]
-    InvalidTile(String),
+    #[error("expected 4 player names, found {0}")]
+    InvalidNames(usize),
+
+    #[error("expected 4 players in kyoku {kyoku} honba {honba}, found {found}")]
+    InvalidPlayerCount { kyoku: u8, honba: u8, found: usize },
+
+    #[error("expected 13 haipai tiles for actor {actor} at kyoku {kyoku} honba {honba}, found {found}")]
+    InvalidHand { kyoku: u8, honba: u8, actor: u8, found: usize },
+
+    #[error("expected 4 scores at kyoku {kyoku} honba {honba}, found {found}")]
+    InvalidScores { kyoku: u8, honba: u8, found: usize },
+
+    #[error("invalid meld direction for actor {actor} at kyoku {kyoku} honba {honba}")]
+    InvalidDirection { kyoku: u8, honba: u8, actor: u8 },
 
     #[error("insufficient dora indicators: at kyoku {kyoku} honba {honba}")]
     InsufficientDoraIndicators { kyoku: u8, honba: u8 },
@@ -30,9 +41,6 @@ pub enum ConvertError {
         at kyoku {kyoku} honba {honba} for actor {actor}"
     )]
     InsufficientDiscards { kyoku: u8, honba: u8, actor: u8 },
-
-    #[error("tsumogiri should not exist in discard table")]
-    UnexpectedTsumogiri,
 
     #[error(
         "unexpected naki: \
@@ -57,43 +65,82 @@ struct BackTrack {
     use_the_first_branch: bool,
 }
 
-/// Transform a tenhou.net/6 format log into mjai format.
-pub fn tenhou_to_mjai(log: &Log) -> Result<Vec<Event>> {
+/// Transform a tenhou.net/6 log into mjai format.
+pub fn tenhou_to_mjai(log: &TenhouJson) -> Result<Vec<Event>> {
+    let disp = &log.rule.disp;
+    if disp.contains('三') || disp.contains("3-Player") {
+        return Err(ConvertError::NotFourPlayer);
+    }
+    let kyoku_first = if disp.contains('東') || disp.contains("East") { 4 } else { 0 };
+    let names: [String; 4] = log
+        .names
+        .clone()
+        .try_into()
+        .map_err(|v: Vec<String>| ConvertError::InvalidNames(v.len()))?;
+
     let mut events = vec![Event::StartGame {
-        kyoku_first: log.game_length as u8,
-        aka_flag: log.has_aka,
-        names: log.names.clone(),
+        kyoku_first,
+        aka_flag: log.rule.aka51 || log.rule.aka52 || log.rule.aka53,
+        names,
     }];
 
-    for kyoku in &log.kyokus {
-        let kyoku_events = tenhou_kyoku_to_mjai_events(kyoku)?;
-        events.extend(kyoku_events);
+    for round in &log.rounds {
+        events.extend(tenhou_kyoku_to_mjai_events(round)?);
     }
 
     events.push(Event::EndGame);
     Ok(events)
 }
 
-fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
+fn to_four<T: Copy>(v: &[T]) -> Option<[T; 4]> {
+    <[T; 4]>::try_from(v).ok()
+}
+
+fn tenhou_kyoku_to_mjai_events(round: &Round) -> Result<Vec<Event>> {
+    let kyoku_num = round.settings.kyoku;
+    let honba = round.settings.honba;
+    let kyotaku = round.settings.kyoutaku;
+
+    if round.players.len() != 4 {
+        return Err(ConvertError::InvalidPlayerCount { kyoku: kyoku_num, honba, found: round.players.len() });
+    }
+    let scoreboard = to_four(&round.settings.points).ok_or(ConvertError::InvalidScores {
+        kyoku: kyoku_num,
+        honba,
+        found: round.settings.points.len(),
+    })?;
+    let dora_indicators: Vec<Tile> = round.settings.dora.iter().map(|&t| Tile::from(t)).collect();
+    let ura_indicators: Vec<Tile> = round.settings.ura_dora.iter().map(|&t| Tile::from(t)).collect();
+
+    let mut haipai = [[t!(?); 13]; 4];
+    for (a, player) in round.players.iter().enumerate() {
+        let hand: Vec<Tile> = player.hand.iter().map(|&t| Tile::from(t)).collect();
+        haipai[a] = <[Tile; 13]>::try_from(hand.as_slice()).map_err(|_| ConvertError::InvalidHand {
+            kyoku: kyoku_num,
+            honba,
+            actor: a as u8,
+            found: hand.len(),
+        })?;
+    }
+
     // First of all, transform all takes and discards to events.
-    let (take_events, discard_events): (Vec<_>, Vec<_>) = (0..4)
-        .map(|a| {
-            parse_takes_and_discards_to_mjai(
-                a,
-                &kyoku.action_tables[a as usize].takes,
-                &kyoku.action_tables[a as usize].discards,
-            )
-        })
+    let (take_events, discard_events): (Vec<_>, Vec<_>) = round
+        .players
+        .iter()
+        .enumerate()
+        .map(|(a, p)| parse_takes_and_discards_to_mjai(a as u8, kyoku_num, honba, &p.incoming, &p.outgoing))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .unzip();
+
+    let end_events = end_kyoku_events(round, &ura_indicators)?;
 
     // Prepare for backtracks.
     let mut backtracks = AHashMap::new();
 
     // Then emit the events in order.
-    let oya = kyoku.meta.kyoku_num % 4;
-    let bakaze = match kyoku.meta.kyoku_num / 4 {
+    let oya = kyoku_num % 4;
+    let bakaze = match kyoku_num / 4 {
         0 => t!(E),
         1 => t!(S),
         2 => t!(W),
@@ -103,21 +150,21 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
     let attempt = |backtracks: &mut AHashMap<Tile, BackTrack>| -> Result<Vec<Event>> {
         let mut events = vec![];
 
-        let mut dora_feed = kyoku.dora_indicators.clone().into_iter();
+        let mut dora_feed = dora_indicators.clone().into_iter();
         events.push(Event::StartKyoku {
             bakaze,
-            kyoku: kyoku.meta.kyoku_num % 4 + 1,
-            honba: kyoku.meta.honba,
-            kyotaku: kyoku.meta.kyotaku,
+            kyoku: kyoku_num % 4 + 1,
+            honba: honba,
+            kyotaku,
             dora_marker: dora_feed
                 .next()
                 .ok_or(ConvertError::InsufficientDoraIndicators {
-                    kyoku: kyoku.meta.kyoku_num,
-                    honba: kyoku.meta.honba,
+                    kyoku: kyoku_num,
+                    honba: honba,
                 })?,
             oya,
-            scores: kyoku.scoreboard,
-            tehais: array::from_fn(|i| kyoku.action_tables[i].haipai),
+            scores: scoreboard,
+            tehais: haipai,
         });
 
         let mut discard_sets: Vec<_> = (0..4)
@@ -148,8 +195,8 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
             // Start to process a take event.
             let take = take_events[actor].get(take_idxs[actor]).ok_or(
                 ConvertError::InsufficientTakes {
-                    kyoku: kyoku.meta.kyoku_num,
-                    honba: kyoku.meta.honba,
+                    kyoku: kyoku_num,
+                    honba: honba,
                     actor: actor as u8,
                 },
             )?;
@@ -163,8 +210,8 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
                         action: take.clone(),
                         last_discard,
                         last_actor,
-                        kyoku: kyoku.meta.kyoku_num,
-                        honba: kyoku.meta.honba,
+                        kyoku: kyoku_num,
+                        honba: honba,
                         actor: actor as u8,
                     });
                 }
@@ -184,8 +231,8 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
                         events.push(Event::Dora {
                             dora_marker: dora_feed.next().ok_or(
                                 ConvertError::InsufficientDoraIndicators {
-                                    kyoku: kyoku.meta.kyoku_num,
-                                    honba: kyoku.meta.honba,
+                                    kyoku: kyoku_num,
+                                    honba: honba,
                                 },
                             )?,
                         });
@@ -202,8 +249,8 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
                     events.push(Event::Dora {
                         dora_marker: dora_feed.next().ok_or(
                             ConvertError::InsufficientDoraIndicators {
-                                kyoku: kyoku.meta.kyoku_num,
-                                honba: kyoku.meta.honba,
+                                kyoku: kyoku_num,
+                                honba: honba,
                             },
                         )?,
                     });
@@ -219,7 +266,7 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
             // Check if the kyoku ends here, can be ryukyoku (九種九牌) or tsumo.
             // Here it simply checks if there is no more discard for current actor.
             if discard_idxs[actor] >= discard_events[actor].len() {
-                end_kyoku(&mut events, kyoku);
+                events.extend(end_events.iter().cloned());
                 break;
             }
 
@@ -227,8 +274,8 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
             let discard = discard_events[actor]
                 .get(discard_idxs[actor])
                 .ok_or(ConvertError::InsufficientDiscards {
-                    kyoku: kyoku.meta.kyoku_num,
-                    honba: kyoku.meta.honba,
+                    kyoku: kyoku_num,
+                    honba: honba,
                     actor: actor as u8,
                 })?
                 .clone();
@@ -247,8 +294,8 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
                         events.push(Event::Dora {
                             dora_marker: dora_feed.next().ok_or(
                                 ConvertError::InsufficientDoraIndicators {
-                                    kyoku: kyoku.meta.kyoku_num,
-                                    honba: kyoku.meta.honba,
+                                    kyoku: kyoku_num,
+                                    honba: honba,
                                 },
                             )?,
                         });
@@ -275,8 +322,8 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
                 let dahai = discard_events[actor]
                     .get(discard_idxs[actor])
                     .ok_or(ConvertError::InsufficientDiscards {
-                        kyoku: kyoku.meta.kyoku_num,
-                        honba: kyoku.meta.honba,
+                        kyoku: kyoku_num,
+                        honba: honba,
                         actor: actor as u8,
                     })?
                     .clone();
@@ -293,7 +340,7 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
             // Here it simply checks if there is no more take for every single
             // actor.
             if (0..4).all(|a| take_idxs[a] >= take_events[a].len()) {
-                end_kyoku(&mut events, kyoku);
+                events.extend(end_events.iter().cloned());
                 break;
             }
 
@@ -307,8 +354,8 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
                     events.push(Event::Dora {
                         dora_marker: dora_feed.next().ok_or(
                             ConvertError::InsufficientDoraIndicators {
-                                kyoku: kyoku.meta.kyoku_num,
-                                honba: kyoku.meta.honba,
+                                kyoku: kyoku_num,
+                                honba: honba,
                             },
                         )?,
                     });
@@ -437,11 +484,13 @@ fn tenhou_kyoku_to_mjai_events(kyoku: &Kyoku) -> Result<Vec<Event>> {
 
 fn parse_takes_and_discards_to_mjai(
     actor: u8,
-    takes: &[ActionItem],
-    discards: &[ActionItem],
+    kyoku: u8,
+    honba: u8,
+    incoming: &[IncomingTile],
+    outgoing: &[OutgoingTile],
 ) -> Result<(Vec<Event>, Vec<Event>)> {
-    let mjai_takes = take_action_to_events(actor, takes)?;
-    let mut mjai_discards = discard_action_to_events(actor, discards)?;
+    let mjai_takes = take_action_to_events(actor, kyoku, honba, incoming)?;
+    let mut mjai_discards = discard_action_to_events(actor, outgoing);
     finalize_discards(&mjai_takes, &mut mjai_discards);
 
     Ok((mjai_takes, mjai_discards))
@@ -486,296 +535,138 @@ fn finalize_discards(takes: &[Event], discards: &mut Vec<Event>) {
     }
 }
 
-fn take_action_to_events(actor: u8, takes: &[ActionItem]) -> Result<Vec<Event>> {
+fn take_action_to_events(actor: u8, kyoku: u8, honba: u8, takes: &[IncomingTile]) -> Result<Vec<Event>> {
+    let bad_dir = || ConvertError::InvalidDirection { kyoku, honba, actor };
+    // Seat of the player `rel` seats to the left of `actor` (1 = shimocha, 2 = toimen, 3 = kamicha).
+    let seat = |rel: u8| (actor + rel) % 4;
+    let m = |t: th::Tile| Tile::from(t);
+
     takes
         .iter()
-        .map(|take| match take {
-            ActionItem::Tsumogiri(_) => Err(ConvertError::UnexpectedTsumogiri),
-            &ActionItem::Tile(pai) => Ok(Event::Tsumo { actor, pai }),
-            ActionItem::Naki(naki_string) => {
-                let naki = naki_string.as_bytes();
+        .map(|take| match *take {
+            IncomingTile::Tsumo(t) => Ok(Event::Tsumo { actor, pai: m(t) }),
 
-                if naki.contains(&b'c') {
-                    // chi
-                    // you can only chi from kamicha right...?
+            // you can only chi from kamicha right...?
+            IncomingTile::Chii { combination: (t1, t2, t3) } => Ok(Event::Chi {
+                actor,
+                target: seat(3),
+                pai: m(t1),
+                consumed: [m(t2), m(t3)],
+            }),
 
-                    if naki_string.len() != 7 {
-                        return Err(ConvertError::InvalidNaki(naki_string.clone()));
-                    }
+            // the called tile sits where the direction marker was in the tenhou string:
+            // "p252525" kamicha, "12p1212" toimen, "3737p37" shimocha.
+            IncomingTile::Pon { combination: (t1, t2, t3), dir } => {
+                let (target, pai, consumed) = match dir {
+                    Direction::Kamicha => (seat(3), t1, [t2, t3]),
+                    Direction::Toimen => (seat(2), t2, [t1, t3]),
+                    Direction::Shimocha => (seat(1), t3, [t1, t2]),
+                    Direction::SelfSeat => return Err(bad_dir()),
+                };
+                Ok(Event::Pon { actor, target, pai: m(pai), consumed: [m(consumed[0]), m(consumed[1])] })
+            }
 
-                    // e.g. "c275226" => chi 7p with 06p from kamicha
-                    Ok(Event::Chi {
-                        actor,
-                        target: (actor + 3) % 4,
-                        pai: tiles_from_tenhou_bytes(&naki[1..3])?,
-                        consumed: [
-                            tiles_from_tenhou_bytes(&naki[3..5])?,
-                            tiles_from_tenhou_bytes(&naki[5..7])?,
-                        ],
-                    })
-                } else if let Some(idx) = naki_string.find('p') {
-                    // pon
-
-                    if naki_string.len() != 7 {
-                        return Err(ConvertError::InvalidNaki(naki_string.clone()));
-                    }
-
-                    match idx {
-                        // from kamicha
-                        // e.g. "p252525" => pon 5p from kamicha
-                        0 => Ok(Event::Pon {
-                            actor,
-                            target: (actor + 3) % 4,
-                            pai: tiles_from_tenhou_bytes(&naki[1..3])?,
-                            consumed: [
-                                tiles_from_tenhou_bytes(&naki[3..5])?,
-                                tiles_from_tenhou_bytes(&naki[5..7])?,
-                            ],
-                        }),
-
-                        // from toimen
-                        // e.g. "12p1212" => pon 2m from toimen
-                        2 => Ok(Event::Pon {
-                            actor,
-                            target: (actor + 2) % 4,
-                            pai: tiles_from_tenhou_bytes(&naki[3..5])?,
-                            consumed: [
-                                tiles_from_tenhou_bytes(&naki[0..2])?,
-                                tiles_from_tenhou_bytes(&naki[5..7])?,
-                            ],
-                        }),
-
-                        // from shimocha
-                        // e.g. "3737p37" => pon 7s from shimocha
-                        4 => Ok(Event::Pon {
-                            actor,
-                            target: (actor + 1) % 4,
-                            pai: tiles_from_tenhou_bytes(&naki[5..7])?,
-                            consumed: [
-                                tiles_from_tenhou_bytes(&naki[0..2])?,
-                                tiles_from_tenhou_bytes(&naki[2..4])?,
-                            ],
-                        }),
-
-                        // ???
-                        _ => Err(ConvertError::InvalidNaki(naki_string.clone())),
-                    }
-                } else if let Some(idx) = naki_string.find('m') {
-                    // daiminkan
-
-                    if naki_string.len() != 9 {
-                        return Err(ConvertError::InvalidNaki(naki_string.clone()));
-                    }
-
-                    match idx {
-                        // from kamicha
-                        // e.g. "m39393939" => kan 9s from kamicha
-                        0 => Ok(Event::Daiminkan {
-                            actor,
-                            target: (actor + 3) % 4,
-                            pai: tiles_from_tenhou_bytes(&naki[1..3])?,
-                            consumed: [
-                                tiles_from_tenhou_bytes(&naki[3..5])?,
-                                tiles_from_tenhou_bytes(&naki[5..7])?,
-                                tiles_from_tenhou_bytes(&naki[7..9])?,
-                            ],
-                        }),
-
-                        // from toimen
-                        // e.g. "26m262626" => kan 6p from toimen
-                        2 => Ok(Event::Daiminkan {
-                            actor,
-                            target: (actor + 2) % 4,
-                            pai: tiles_from_tenhou_bytes(&naki[3..5])?,
-                            consumed: [
-                                tiles_from_tenhou_bytes(&naki[0..2])?,
-                                tiles_from_tenhou_bytes(&naki[5..7])?,
-                                tiles_from_tenhou_bytes(&naki[7..9])?,
-                            ],
-                        }),
-
-                        // from shimocha
-                        // e.g. "131313m13" => kan 3m from shimocha
-                        6 => Ok(Event::Daiminkan {
-                            actor,
-                            target: (actor + 1) % 4,
-                            pai: tiles_from_tenhou_bytes(&naki[7..9])?,
-                            consumed: [
-                                tiles_from_tenhou_bytes(&naki[0..2])?,
-                                tiles_from_tenhou_bytes(&naki[2..4])?,
-                                tiles_from_tenhou_bytes(&naki[4..6])?,
-                            ],
-                        }),
-
-                        // ???
-                        _ => Err(ConvertError::InvalidNaki(naki_string.clone())),
-                    }
-                } else {
-                    Err(ConvertError::InvalidNaki(naki_string.clone()))
-                }
+            // "m39393939" kamicha, "26m262626" toimen, "131313m13" shimocha.
+            IncomingTile::Daiminkan { combination: (t1, t2, t3, t4), dir } => {
+                let (target, pai, consumed) = match dir {
+                    Direction::Kamicha => (seat(3), t1, [t2, t3, t4]),
+                    Direction::Toimen => (seat(2), t2, [t1, t3, t4]),
+                    Direction::Shimocha => (seat(1), t4, [t1, t2, t3]),
+                    Direction::SelfSeat => return Err(bad_dir()),
+                };
+                Ok(Event::Daiminkan {
+                    actor,
+                    target,
+                    pai: m(pai),
+                    consumed: [m(consumed[0]), m(consumed[1]), m(consumed[2])],
+                })
             }
         })
         .collect()
 }
 
-fn discard_action_to_events(actor: u8, discards: &[ActionItem]) -> Result<Vec<Event>> {
+fn discard_action_to_events(actor: u8, discards: &[OutgoingTile]) -> Vec<Event> {
     let mut ret = vec![];
 
     for discard in discards {
-        match discard {
-            &ActionItem::Tile(pai) => {
-                let ev = Event::Dahai {
-                    actor,
-                    pai,
-                    tsumogiri: false,
-                };
+        match *discard {
+            OutgoingTile::Discard(t) => ret.push(Event::Dahai { actor, pai: Tile::from(t), tsumogiri: false }),
 
-                ret.push(ev);
+            // must be filled later
+            OutgoingTile::Tsumogiri => ret.push(Event::Dahai { actor, pai: t!(?), tsumogiri: true }),
+
+            // A reach declare consists of two events (reach + dahai).
+            OutgoingTile::Riichi(t) => {
+                ret.push(Event::Reach { actor });
+                ret.push(Event::Dahai { actor, pai: Tile::from(t), tsumogiri: false });
+            }
+            OutgoingTile::TsumogiriRiichi => {
+                ret.push(Event::Reach { actor });
+                ret.push(Event::Dahai { actor, pai: t!(?), tsumogiri: true });
             }
 
-            ActionItem::Tsumogiri(_) => {
-                let ev = Event::Dahai {
-                    actor,
-                    pai: t!(?), // must be filled later
-                    tsumogiri: true,
-                };
-
-                ret.push(ev);
+            // The exporter writes the three black tiles and then the (possibly red) fourth.
+            OutgoingTile::Ankan(t) => {
+                let b = Tile::from(t.to_black());
+                ret.push(Event::Ankan { actor, consumed: [b, b, b, Tile::from(t)] });
             }
 
-            ActionItem::Naki(naki_string) => {
-                let naki = naki_string.as_bytes();
+            OutgoingTile::Kakan { combination: (t1, t2, t3), added, .. } => ret.push(Event::Kakan {
+                actor,
+                pai: Tile::from(added),
+                consumed: [Tile::from(t1), Tile::from(t2), Tile::from(t3)],
+            }),
 
-                // only ankan, kakan and reach are possible
-                if let Some(idx) = naki_string.find('k') {
-                    // kakan
-
-                    if naki_string.len() != 9 {
-                        return Err(ConvertError::InvalidNaki(naki_string.clone()));
-                    }
-
-                    let ev = match idx {
-                        // previously pon from toimen
-                        // e.g. "k16161616" => pon 6m from kamicha then kan
-                        0 => Event::Kakan {
-                            actor,
-                            pai: tiles_from_tenhou_bytes(&naki[1..3])?,
-                            consumed: [
-                                tiles_from_tenhou_bytes(&naki[3..5])?,
-                                tiles_from_tenhou_bytes(&naki[5..7])?,
-                                tiles_from_tenhou_bytes(&naki[7..9])?,
-                            ],
-                        },
-
-                        // previously pon from toimen
-                        // e.g. "41k414141" => pon 1z from toimen then kan
-                        2 => Event::Kakan {
-                            actor,
-                            pai: tiles_from_tenhou_bytes(&naki[3..5])?,
-                            consumed: [
-                                tiles_from_tenhou_bytes(&naki[0..2])?,
-                                tiles_from_tenhou_bytes(&naki[5..7])?,
-                                tiles_from_tenhou_bytes(&naki[7..9])?,
-                            ],
-                        },
-
-                        // previously pon from shimocha
-                        // e.g. "4646k4646" => pon 6z from shimocha then kan
-                        4 => Event::Kakan {
-                            actor,
-                            pai: tiles_from_tenhou_bytes(&naki[5..7])?,
-                            consumed: [
-                                tiles_from_tenhou_bytes(&naki[0..2])?,
-                                tiles_from_tenhou_bytes(&naki[2..4])?,
-                                tiles_from_tenhou_bytes(&naki[7..9])?,
-                            ],
-                        },
-
-                        // ???
-                        _ => {
-                            return Err(ConvertError::InvalidNaki(naki_string.clone()));
-                        }
-                    };
-
-                    ret.push(ev);
-                } else if naki.contains(&b'a') {
-                    // ankan
-                    // for ankan, 'a' can only appear at [6]
-                    // e.g. "424242a42" => ankan 2z
-
-                    if naki_string.len() != 9 {
-                        return Err(ConvertError::InvalidNaki(naki_string.clone()));
-                    }
-
-                    let pai = tiles_from_tenhou_bytes(&naki[7..9])?;
-                    let ev = Event::Ankan {
-                        actor,
-                        consumed: [
-                            tiles_from_tenhou_bytes(&naki[0..2])?,
-                            tiles_from_tenhou_bytes(&naki[2..4])?,
-                            tiles_from_tenhou_bytes(&naki[4..6])?,
-                            pai,
-                        ],
-                    };
-
-                    ret.push(ev);
-                } else {
-                    // reach
-                    // e.g. "r35" => discard 5s to reach
-
-                    if naki_string.len() != 3 {
-                        return Err(ConvertError::InvalidNaki(naki_string.clone()));
-                    }
-
-                    let pai = if &naki[1..3] == b"60" {
-                        t!(?)
-                    } else {
-                        tiles_from_tenhou_bytes(&naki[1..3])?
-                    };
-
-                    ret.push(Event::Reach { actor });
-                    ret.push(Event::Dahai {
-                        actor,
-                        pai, // must be filled later if it is tsumogiri
-                        tsumogiri: pai == t!(?),
-                    });
-                }
-            }
-        };
+            // daiminkan placeholder, removed by `finalize_discards`
+            OutgoingTile::Dummy => ret.push(Event::Dahai { actor, pai: t!(?), tsumogiri: false }),
+        }
     }
 
-    Ok(ret)
+    ret
 }
 
-fn end_kyoku(events: &mut Vec<Event>, kyoku: &Kyoku) {
-    match &kyoku.end_status {
-        EndStatus::Hora { details } => {
-            events.extend(details.iter().map(|detail| Event::Hora {
-                actor: detail.who,
-                target: detail.target,
-                deltas: Some(detail.score_deltas),
-                ura_markers: Some(kyoku.ura_indicators.clone()),
-            }));
-        }
-
-        EndStatus::Ryukyoku { score_deltas } => {
-            events.push(Event::Ryukyoku {
-                deltas: Some(*score_deltas),
-            });
-        }
+fn end_kyoku_events(round: &Round, ura_indicators: &[Tile]) -> Result<Vec<Event>> {
+    let bad_deltas = |found: usize| ConvertError::InvalidScores {
+        kyoku: round.settings.kyoku,
+        honba: round.settings.honba,
+        found,
     };
 
+    let mut events = vec![];
+    match &round.result {
+        RoundResult::Agari { agari_vec } => {
+            for agari in agari_vec {
+                events.push(Event::Hora {
+                    actor: agari.who,
+                    target: agari.from_who,
+                    deltas: Some(to_four(&agari.delta_points).ok_or_else(|| bad_deltas(agari.delta_points.len()))?),
+                    ura_markers: Some(ura_indicators.to_vec()),
+                });
+            }
+        }
+        RoundResult::Ryuukyoku { delta_points, .. } => {
+            let deltas = if delta_points.is_empty() {
+                [0; 4]
+            } else {
+                to_four(delta_points).ok_or_else(|| bad_deltas(delta_points.len()))?
+            };
+            events.push(Event::Ryukyoku { deltas: Some(deltas), reason: None });
+        }
+    }
     events.push(Event::EndKyoku);
+    Ok(events)
 }
 
-pub fn tiles_from_tenhou_bytes(b: &[u8]) -> Result<Tile> {
-    let s = String::from_utf8_lossy(b);
-    let id: u8 = s
-        .parse()
-        .map_err(|_| ConvertError::InvalidTile(s.clone().into_owned()))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let tenhou_tile =
-        TenhouTile::try_from(id).map_err(|_| ConvertError::InvalidTile(s.clone().into_owned()))?;
-    let tile = Tile::from(tenhou_tile);
-    Ok(tile)
+    #[test]
+    fn ankan_with_red_five_keeps_the_red() {
+        let red = th::Tile::from_u8(51).ok().unwrap();
+        let events = discard_action_to_events(0, &[OutgoingTile::Ankan(red)]);
+        let Event::Ankan { consumed, .. } = &events[0] else { panic!() };
+        assert!(consumed.contains(&t!(5mr)));
+        assert_eq!(consumed.iter().filter(|t| **t == t!(5m)).count(), 3);
+    }
 }

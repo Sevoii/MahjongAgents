@@ -8,8 +8,8 @@
     mjconv xml2mjai    logs/*.mjlog -o out/  (several inputs: -o is a directory)
 
 Inputs may be plain, gzip or bz2 compressed (detected from the content); ``-`` reads stdin.
-Directions: XML -> tenhou -> mjai (Rust, ``mjlog2json``) and mjai -> tenhou (Python; mjai has no yaku / han / fu, so
-those fields are left empty in the tenhou output).
+All directions run in Rust (``mjlog2json``) through one typed Tenhou model, with no JSON hop between steps. mjai has
+no yaku / han / fu, so those fields are left empty in the mjai -> tenhou output.
 """
 from __future__ import annotations
 
@@ -19,8 +19,6 @@ import gzip
 import json
 import sys
 from pathlib import Path
-
-from .mjai_to_tenhou import convert_mjai_log
 
 SUFFIX = {"tenhou": ".json", "mjai": ".mjai.json"}
 
@@ -35,6 +33,7 @@ def read_text(path: str) -> str:
 
 
 def parse_mjai(text: str) -> list:
+    """Parse mjai events (JSON array or one per line) in Python; the Rust converters do this themselves."""
     text = text.strip()
     if text.startswith("["):
         return json.loads(text)
@@ -42,10 +41,10 @@ def parse_mjai(text: str) -> list:
 
 
 def convert(kind: str, text: str, east_only: bool = False) -> str:
-    if kind == "mjai2tenhou":
-        return json.dumps(convert_mjai_log(parse_mjai(text), east_only=east_only), ensure_ascii=False)
     import mjlog2json
 
+    if kind == "mjai2tenhou":
+        return mjlog2json.convert_mjai_to_tenhou(text, east_only=True if east_only else None)
     return {"xml2tenhou": mjlog2json.convert_xml_to_tenhou, "xml2mjai": mjlog2json.convert_xml_to_mjai,
             "tenhou2mjai": mjlog2json.convert_tenhou_to_mjai}[kind](text)
 
@@ -75,7 +74,9 @@ def main(argv=None) -> int:
     for inp in a.inputs:
         try:
             out = convert(a.direction, read_text(inp), a.east_only)
-        except Exception as e:  # keep going over a batch, report at the end
+        except BaseException as e:  # keep going over a batch (incl. pyo3 PanicException), report at the end
+            if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                raise
             failed += 1
             print(f"{inp}: {type(e).__name__}: {e}", file=sys.stderr)
             continue

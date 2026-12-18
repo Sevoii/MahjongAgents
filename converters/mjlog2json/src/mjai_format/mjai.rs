@@ -13,10 +13,13 @@ pub enum Event {
     None,
 
     StartGame {
+        #[serde(default = "default_names")]
         names: [String; 4],
 
         // akochan specific
+        #[serde(default)]
         kyoku_first: u8,
+        #[serde(default = "default_aka_flag")]
         aka_flag: bool,
     },
     StartKyoku {
@@ -87,10 +90,21 @@ pub enum Event {
     },
     Ryukyoku {
         deltas: Option<[i32; 4]>,
+        /// Draw reason (e.g. `fanpai`, `kyushukyuhai`, `exhaustive_draw`), when the log has one.
+        #[serde(default)]
+        reason: Option<String>,
     },
 
     EndKyoku,
     EndGame,
+}
+
+fn default_names() -> [String; 4] {
+    ["P0", "P1", "P2", "P3"].map(String::from)
+}
+
+const fn default_aka_flag() -> bool {
+    true
 }
 
 impl Event {
@@ -140,5 +154,24 @@ mod test {
     fn optional_field_deser() {
         let a = r#"{"type":"hora","actor":0,"target":0}"#;
         serde_json::from_str::<Event>(a).unwrap();
+    }
+
+    #[test]
+    fn start_game_defaults_and_unknown_fields() {
+        let a = r#"{"type":"start_game","game_uuid":"x"}"#;
+        let Event::StartGame { names, kyoku_first, aka_flag } = serde_json::from_str::<Event>(a).unwrap() else {
+            panic!("not start_game");
+        };
+        assert_eq!(names, default_names());
+        assert_eq!(kyoku_first, 0);
+        assert!(aka_flag);
+    }
+
+    #[test]
+    fn ryukyoku_reason_is_optional() {
+        let e = serde_json::from_str::<Event>(r#"{"type":"ryukyoku","deltas":[0,0,0,0]}"#).unwrap();
+        assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"type":"ryukyoku","deltas":[0,0,0,0]}"#);
+        let e = serde_json::from_str::<Event>(r#"{"type":"ryukyoku","reason":"fanpai"}"#).unwrap();
+        assert!(matches!(e, Event::Ryukyoku { reason: Some(_), .. }));
     }
 }
