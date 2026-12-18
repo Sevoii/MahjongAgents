@@ -30,6 +30,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 import torch
+from mjagents.transfer import to_device_packed
 from riichienv import ActionType
 
 from mjagents.protocol import controlled_mask
@@ -131,13 +132,18 @@ class MiaiVecEnvAgent:
 
     name = "miai"
 
-    def __init__(self, device=None, bot=None, weights=None, controlled=None, strict: bool = False, name: str = "miai"):
+    def __init__(self, device=None, bot=None, weights=None, controlled=None, strict: bool = False, name: str = "miai",
+                 fast: Optional[bool] = None, precision: str = "tf32"):
         path, default_bot = resolve_weights(weights)
         self.name = name
         self.bot = bot or default_bot
         self.device = torch.device(device) if device is not None else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
         self.net = MikiriNet.from_safetensors(path, self.device)
+        # fast: bf16 + CUDA graphs (fast.py), default on CUDA; the fp32 reference step otherwise
+        self.fast = (self.device.type == "cuda") if fast is None else bool(fast)
+        self._fast = None
+        self.precision = precision
         self.controlled = controlled
         self.strict = strict
         self.exact = np.zeros(0, np.int32)
@@ -150,6 +156,12 @@ class MiaiVecEnvAgent:
 
     # -- streams --------------------------------------------------------------------------------------------------
     def _ensure_cache(self, n_slots: int):
+        if self.fast:
+            if self._fast is None:
+                from .fast import FastMikiri
+                self._fast = FastMikiri(self.net, n_slots, precision=self.precision)
+            self._fast.ensure(n_slots)
+            return
         old = self._cache
         if old is not None and old.n_streams >= n_slots:
             return
@@ -264,6 +276,8 @@ class MiaiVecEnvAgent:
         """Run every pending frame of ``touched`` through the network in order. The logits and move table of a stream's
         last decision frame are kept."""
         depth = max((len(st.frames) for st in touched), default=0)
+        if self.fast:
+            return self._forward_fast(touched, depth)
         for t in range(depth):
             grp = [st for st in touched if len(st.frames) > t]
             frames = [st.frames[t] for st in grp]
@@ -278,6 +292,35 @@ class MiaiVecEnvAgent:
                 rows = lg[acted].cpu().numpy()
                 for j, row in zip(acted, rows):
                     grp[j].logits, grp[j].table = row, frames[j][4]
+        for st in touched:
+            st.frames = []
+
+    def _forward_fast(self, touched: List[_Stream], depth: int):
+        """``_forward`` on ``FastMikiri``: the steps queue on the GPU and the decision logits come back in one copy."""
+        fm = self._fast
+        keep = []    # (streams, frames, logits rows on the device)
+        for t in range(depth):
+            grp = [st for st in touched if len(st.frames) > t]
+            frames = [st.frames[t] for st in grp]
+            cells = torch.from_numpy(np.stack([f[0] for f in frames]).astype(np.int16))   # ids < 1451: int16 is exact
+            mask = torch.from_numpy(np.stack([f[1] for f in frames]))
+            reset = torch.tensor([f[2] for f in frames])
+            idx = torch.tensor([st.slot for st in grp], dtype=torch.int32)
+            cells, idx, reset, mask = to_device_packed([cells, idx, reset, mask], fm.dev)   # one copy
+            lg = fm.step(cells, idx, reset, mask)
+            self.stats["forwards"] += 1
+            self.stats["frames"] += len(grp)
+            acted = [j for j, f in enumerate(frames) if f[3]]
+            if acted:
+                keep.append(([grp[j] for j in acted], [frames[j] for j in acted],
+                             lg[torch.tensor(acted, device=lg.device)].clone()))
+        if keep:
+            rows = torch.cat([k[2] for k in keep]).cpu().numpy()
+            r = 0
+            for sts, frs, _ in keep:    # in step order, so a stream keeps its last decision frame
+                for st, fr in zip(sts, frs):
+                    st.logits, st.table = rows[r], fr[4]
+                    r += 1
         for st in touched:
             st.frames = []
 
@@ -338,6 +381,7 @@ class MiaiVecEnvAgent:
         """Forget every stream (the next poll may come from a different VecEnv)."""
         self._streams.clear()
         self._cache = None
+        self._fast = None
 
     def close(self):
         self.reset()

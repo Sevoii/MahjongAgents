@@ -135,7 +135,7 @@ class GraphRunner:
         ag = self.agent
         for grp in ent.plan.groups:
             grp.reset_masks()  # a plan is reused for every batch of its shape: masks depend on this batch's `past`
-        with torch.inference_mode(), torch.autocast(ag.device.type, dtype=ag.amp_dtype, enabled=ag.amp_dtype is not None):
+        with torch.inference_mode(), ag.precision():
             # derived inputs are computed here, inside the graph (not once when the views are made)
             dec = dict(ent.dec)
             dec["dec_kan_select"] = dec.pop("ks") != 0

@@ -9,4 +9,4 @@ pub mod waits;
 pub mod writer;
 
 pub use tokenizer::Tokenizer;
-pub use writer::{view_block, Crc32, InputWriter};
+pub use writer::{merge_blocks, view_block, Crc32, InputWriter};

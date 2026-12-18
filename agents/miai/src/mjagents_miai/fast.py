@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: MIT
+"""Fast GPU stepping for MikiriNet: TF32 / fp16 matrix math, in-place KV ring, no host syncs, CUDA graphs per batch bucket.
+
+``MikiriNet.step`` (model.py) is the reference: fp32 throughout, verified against the C++ oracle. ``FastMikiri`` runs
+the same network with
+
+* ``precision="tf32"`` (default): fp32 activations with TF32 tensor-core GEMMs, as accurate as the reference against
+  the oracle; ``"fp16"``: the matrix inputs in fp16 (same 10-bit mantissa as TF32, half the memory traffic; the
+  range is checked by ``tests/test_fast.py``); norms, softmax and the residual stream stay fp32 either way. Fresh k / v
+  are rounded to bf16 as the model itself does (the C++ engine and ``MikiriNet.step``); the ring stores them as bf16
+  (tf32) or as fp16 (fp16: every bf16-rounded value is exact in fp16, and attention then reads it without a cast);
+* the cell embedding as one ``embedding_bag`` (sum) instead of materializing ``[B, keys, slots, width]``;
+* a ring of ``window`` slots: the fresh k / v are written first and attention reads the ring in place through
+  ``scaled_dot_product_attention`` (GQA), so the history is never concatenated or converted to fp32;
+* no host synchronization inside ``step`` (resets via ``torch.where``), so it can be captured;
+* ``FastMikiri.step`` replays a CUDA graph captured for the smallest bucket ``>= B`` (padding rows step private dummy
+  streams), so a step costs a few kernel launches instead of ~900.
+
+``tests/test_fast.py`` measures the greedy agreement with the oracle on its decision frames (tf32: 11,720 / 11,722,
+both flips near-ties, max logit difference 0.032).
+"""
+from __future__ import annotations
+
+import math
+from typing import Dict, Optional
+
+import torch
+import torch.nn.functional as F
+
+from .model import MASKED_LOGIT, MikiriNet, _rotate
+
+
+def _rms(x, eps, w=None):
+    return F.rms_norm(x, (x.shape[-1],), w, eps)
+
+class _tf32:
+    """Allow TF32 GEMMs inside the block only (eager steps and graph capture; replays reuse the captured kernels)."""
+
+    def __init__(self, on: bool):
+        self.on = on
+
+    def __enter__(self):
+        self.prev = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = self.on or self.prev
+
+    def __exit__(self, *exc):
+        torch.backends.cuda.matmul.allow_tf32 = self.prev
+
+
+BUCKETS = (1, 2, 4, 8, 16, 32, 64, 96, 128, 192, 256)   # larger steps run in chunks (compute bound from ~16 rows)
+
+
+class FastMikiri:
+    """``step(cells, stream_idx, reset, mask)`` over ``n_streams`` streams (call ``ensure(n)`` to grow; the ring is
+    kept). ``graphs=False`` runs eagerly (on CPU use the reference instead)."""
+
+    def __init__(self, net: MikiriNet, n_streams: int = 0, graphs: Optional[bool] = None,
+                 buckets=BUCKETS, precision: str = "tf32"):
+        if precision not in ("tf32", "fp16"):
+            raise ValueError(f"precision must be 'tf32' or 'fp16', got {precision!r}")
+        self.precision = precision
+        self.net, self.a = net, net.spec
+        a = self.a
+        self.dev = net.device
+        self.graphs = (self.dev.type == "cuda") if graphs is None else graphs
+        self.buckets = tuple(buckets)
+        mdt = torch.float16 if precision == "fp16" else torch.float32   # tf32: fp32 activations, TF32 tensor-core GEMMs
+        self.mdt = mdt
+        self.wb = {k: v.to(mdt).contiguous() for k, v in net.w.items() if v.dim() == 2 and not k.startswith("actor.embed")}
+        self.w = net.w
+        V, D = a["cell_vocab"], a["width"]
+        # embedding table with a zero padding row at index V (absent cells)
+        self.table = torch.cat((net.w["actor.embed.cell"], torch.zeros(1, D, device=self.dev)), 0).contiguous()
+        self.cap = a["window"]
+        self.n_streams = 0
+        self.kv = None
+        self.pos = None
+        self._graphs: Dict[int, tuple] = {}
+        self._pool = None
+        self.ensure(n_streams)
+
+    # -- cache ----------------------------------------------------------------------------------------------------
+    def ensure(self, n_streams: int):
+        """At least `n_streams` real streams, plus one dummy row that every padding row of a bucket steps (their
+        writes collide harmlessly). Growing keeps the ring contents and drops the captured graphs."""
+        if self.kv is not None and n_streams <= self.n_streams:
+            return
+        a = self.a
+        rows = n_streams + 1
+        kh = a["keys"] * a["temporal_kv_heads"]
+        # the model rounds fresh k / v to bf16; fp16 holds every such value exactly (10-bit mantissa), so the fp16 path
+        # keeps its ring in fp16 and attends without converting the history every step
+        rdt = torch.float16 if self.precision == "fp16" else torch.bfloat16
+        kv = torch.zeros(a["layers"], 2, rows, kh, self.cap, a["temporal_head_dim"], dtype=rdt, device=self.dev)
+        pos = torch.zeros(rows, dtype=torch.long, device=self.dev)
+        if self.kv is not None:
+            kv[:, :, :self.n_streams] = self.kv[:, :, :self.n_streams]
+            pos[:self.n_streams] = self.pos[:self.n_streams]
+        self.kv, self.pos, self.n_streams = kv, pos, n_streams
+        self._graphs.clear()
+        self._pool = None
+
+    def reset_streams(self, idx):
+        self.pos[torch.as_tensor(idx, device=self.dev, dtype=torch.long)] = 0
+
+    # -- network --------------------------------------------------------------------------------------------------
+    def _lin(self, x, name):
+        return (x.to(self.mdt) @ self.wb[name].t()).float()
+
+    def _spatial(self, x, p):
+        a, w = self.a, self.w
+        B, K, D = x.shape
+        H, d = a["spatial_heads"], a["spatial_head_dim"]
+        q, k, v = self._lin(_rms(x, a["rms_eps"]), p + ".qkv.weight").split(H * d, dim=-1)
+        q = _rms(q.reshape(B, K, H, d), a["rms_eps"], w[p + ".q_norm"]).transpose(1, 2)
+        k = _rms(k.reshape(B, K, H, d), a["rms_eps"], w[p + ".k_norm"]).transpose(1, 2)
+        v = v.reshape(B, K, H, d).transpose(1, 2)
+        bf = self.mdt
+        o = F.scaled_dot_product_attention(q.to(bf), k.to(bf), v.to(bf))
+        return x + self._lin(o.transpose(1, 2).reshape(B, K, H * d), p + ".output.weight")
+
+    def _ffn(self, x, p):
+        h = torch.relu(self._lin(_rms(x, self.a["rms_eps"]), p + ".up.weight"))
+        return x + self._lin(h * h, p + ".down.weight")
+
+    def _temporal(self, x, p, layer, idx, slot, cos, sin, valid):
+        a, w = self.a, self.w
+        B, K, D = x.shape
+        Hq, Hk, d = a["temporal_heads"], a["temporal_kv_heads"], a["temporal_head_dim"]
+        q, k, v = self._lin(_rms(x, a["rms_eps"]), p + ".qkv.weight").split([Hq * d, Hk * d, Hk * d], dim=-1)
+        q = _rms(q.reshape(B, K, Hq, d), a["rms_eps"], w[p + ".q_norm"])
+        k = _rms(k.reshape(B, K, Hk, d), a["rms_eps"], w[p + ".k_norm"])
+        c, s = cos[:, None, None, :], sin[:, None, None, :]
+        q, k = _rotate(q, c, s), _rotate(k, c, s)
+        bf = torch.bfloat16
+        ring_k, ring_v = self.kv[layer, 0], self.kv[layer, 1]          # [rows, K*Hk, cap, d]
+        heads = torch.arange(K * Hk, device=x.device)
+        rdt = ring_k.dtype
+        ring_k[idx[:, None], heads[None], slot[:, None]] = k.reshape(B, K * Hk, d).to(bf).to(rdt)   # bf16-rounded
+        ring_v[idx[:, None], heads[None], slot[:, None]] = v.reshape(B, K * Hk, d).to(bf).to(rdt)
+        hk, hv = ring_k[idx], ring_v[idx]                                 # [B, K*Hk, cap, d]
+        G = Hq // Hk                                                      # q head h uses kv head h // G
+        md = self.mdt
+        if hk.dtype != md:
+            hk, hv = hk.to(md), hv.to(md)                                 # tf32: the bf16 ring widened (as the reference)
+        qg = q.reshape(B, K * Hk, G, d).to(md)
+        sc = torch.matmul(qg, hk.transpose(-1, -2)).float() * (1.0 / math.sqrt(d))   # [B, K*Hk, G, cap]
+        sc = sc.masked_fill(~valid[:, None, None, :], float("-inf"))
+        o = torch.matmul(torch.softmax(sc, dim=-1).to(md), hv).float()   # [B, K*Hk, G, d]
+        return x + self._lin(o.reshape(B, K, Hq * d), p + ".output.weight")
+
+    def _forward(self, cells, idx, reset, mask):
+        """Graph-safe step: cells [B, K, S] long, idx [B] long, reset [B] bool, mask [B, A] bool -> logits [B, A]."""
+        a, w = self.a, self.w
+        B, K, S = cells.shape
+        V = a["cell_vocab"]
+        pos = torch.where(reset, torch.zeros_like(idx), self.pos[idx])
+        flat = torch.where(cells >= 0, cells, torch.full_like(cells, V)).view(B * K, S)
+        x = F.embedding_bag(flat, self.table, mode="sum", padding_idx=V).view(B, K, -1)
+        x = _rotate(x + w["actor.embed.key"][None], self.net.entry_cos, self.net.entry_sin)
+        ang = pos.float()[:, None] * self.net.t_inv[None]
+        cos, sin = torch.cos(ang), torch.sin(ang)
+        slot = pos % self.cap
+        valid = torch.arange(self.cap, device=self.dev)[None] <= torch.clamp(pos, max=self.cap - 1)[:, None]
+        for i in range(a["layers"]):
+            p = f"actor.blocks.{i}"
+            x = self._spatial(x, p + ".pre_spatial")
+            x = self._ffn(x, p + ".pre_ffn")
+            x = self._temporal(x, p + ".temporal", i, idx, slot, cos, sin, valid)
+            x = self._ffn(x, p + ".mid_ffn")
+            x = self._spatial(x, p + ".post_spatial")
+            x = self._ffn(x, p + ".post_ffn")
+        self.pos[idx] = pos + 1
+        y = _rms(x, a["rms_eps"], w["actor.output_norm"])
+        tk, tf = a["tile_keys"], a["tile_families"]
+        tile = (self._lin(y[:, :tk], "actor.readout.tile.weight") + w["actor.readout.tile.bias"]).reshape(B, tk * tf)
+        glob = self._lin(y[:, K - 1], "actor.readout.global.weight") + w["actor.readout.global.bias"]
+        raw = torch.cat((tile, glob), dim=1)
+        return torch.where(mask, raw, torch.full_like(raw, MASKED_LOGIT))
+
+    # -- graphs ---------------------------------------------------------------------------------------------------
+    def _bucket(self, B: int) -> int:
+        for b in self.buckets:
+            if b >= B:
+                return b
+        raise ValueError(f"batch {B} is larger than the largest bucket {self.buckets[-1]}")
+
+    def _graph(self, Bb: int):
+        g = self._graphs.get(Bb)
+        if g is not None:
+            return g
+        a = self.a
+        cells = torch.full((Bb, a["keys"], a["slots"]), -1, dtype=torch.long, device=self.dev)
+        idx = torch.full((Bb,), self.n_streams, dtype=torch.long, device=self.dev)    # the dummy row until filled
+        reset = torch.ones(Bb, dtype=torch.bool, device=self.dev)
+        mask = torch.ones(Bb, a["actions"], dtype=torch.bool, device=self.dev)
+        saved = self.pos.clone()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s), torch.no_grad(), _tf32(self.precision == "tf32"):
+            for _ in range(2):
+                self._forward(cells, idx, reset, mask)
+        torch.cuda.current_stream().wait_stream(s)
+        graph = torch.cuda.CUDAGraph()
+        if self._pool is None:
+            self._pool = torch.cuda.graph_pool_handle()
+        with torch.no_grad(), _tf32(self.precision == "tf32"), torch.cuda.graph(graph, pool=self._pool):
+            out = self._forward(cells, idx, reset, mask)
+        self.pos.copy_(saved)
+        g = self._graphs[Bb] = (graph, cells, idx, reset, mask, out)
+        return g
+
+    @torch.no_grad()
+    def step(self, cells, stream_idx, reset=None, mask=None) -> torch.Tensor:
+        """Advance ``B`` distinct streams one frame each; returns masked logits ``[B, actions]`` on the device (only
+        valid until the next ``step`` when graphs are used: copy or consume it first)."""
+        dev = self.dev
+        cells = torch.as_tensor(cells).to(dev, non_blocking=True).long()
+        idx = torch.as_tensor(stream_idx).to(dev, non_blocking=True).long()
+        B = cells.shape[0]
+        reset = (torch.zeros(B, dtype=torch.bool) if reset is None else torch.as_tensor(reset)).to(dev).bool()
+        mask = (torch.ones(B, self.a["actions"], dtype=torch.bool) if mask is None
+                else torch.as_tensor(mask)).to(dev, non_blocking=True).bool()
+        if not self.graphs:
+            with _tf32(self.precision == "tf32"):
+                return self._forward(cells, idx, reset, mask)
+        top = self.buckets[-1]
+        if B > top:   # larger than the biggest graph: consecutive chunks (distinct streams, so the order is free)
+            return torch.cat([self.step(cells[i:i + top], idx[i:i + top], reset[i:i + top], mask[i:i + top]).clone()
+                              for i in range(0, B, top)])
+        graph, g_cells, g_idx, g_reset, g_mask, out = self._graph(self._bucket(B))
+        Bb = g_cells.shape[0]
+        g_cells[:B].copy_(cells)
+        g_idx[:B].copy_(idx)
+        g_reset[:B].copy_(reset)
+        g_mask[:B].copy_(mask)
+        if Bb > B:   # padding rows: dummy streams, reset every time
+            g_cells[B:].fill_(-1)
+            g_idx[B:].fill_(self.n_streams)
+            g_reset[B:].fill_(True)
+        graph.replay()
+        return out[:B]

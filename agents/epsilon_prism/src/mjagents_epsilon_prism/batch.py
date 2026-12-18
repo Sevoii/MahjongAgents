@@ -154,13 +154,22 @@ class Batch:
     aggs: dict = field(default_factory=dict)
 
     def to(self, device):
-        self.tensors = {k: v.to(device) for k, v in self.tensors.items()}
-        self.index = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in self.index.items()}
+        """Move every tensor to `device` in one host-to-device copy (``mjagents.transfer.to_device_packed``)."""
+        from mjagents.transfer import to_device_packed
+
+        slots = []          # (setter, tensor)
+        for k, v in self.tensors.items():
+            slots.append((lambda t, k=k: self.tensors.__setitem__(k, t), v))
+        for k, v in self.index.items():
+            if torch.is_tensor(v):
+                slots.append((lambda t, k=k: self.index.__setitem__(k, t), v))
         for a in self.aggs.values():
             for n in ("direct_transitions", "spread_transitions", "spread_mask", "order"):
                 v = getattr(a, n)
                 if v is not None:
-                    setattr(a, n, v.to(device))
+                    slots.append((lambda t, a=a, n=n: setattr(a, n, t), v))
+        for (put, _), t in zip(slots, to_device_packed([v for _, v in slots], device)):
+            put(t)
         return self
 
 
@@ -179,10 +188,6 @@ def collate(decisions, input_schema=None):
     n_ev = np.array([d["EVENT_CATEGORY"].shape[0] for d in decisions])
     n_tr = np.array([d["TRANSITION_CATEGORY"].shape[0] for d in decisions])
     n_ac = np.array([d["ACTION_COLUMN"].shape[0] for d in decisions])
-    first_ev = np.concatenate([[0], np.cumsum(n_ev)[:-1]]).astype(np.int64)
-    first_tr = np.concatenate([[0], np.cumsum(n_tr)[:-1]]).astype(np.int64)
-    first_ac = np.concatenate([[0], np.cumsum(n_ac)[:-1]]).astype(np.int64)
-    E, Tn, A = int(n_ev.sum()), int(n_tr.sum()), int(n_ac.sum())
 
     raw = {}
     for name in T.TENSORS:
@@ -193,7 +198,72 @@ def collate(decisions, input_schema=None):
     raw["RELATION"] = np.concatenate(
         [np.concatenate([r[0:1] for r in rel]), np.concatenate([r[1:5] for r in rel]),
          np.concatenate([r[5:39] for r in rel]), np.concatenate([r[39:] for r in rel])], axis=0)
+    return _assemble(R, n_ev, n_tr, n_ac, raw)
 
+
+def collate_view(view, r0=0, r1=None):
+    """``collate`` of decisions ``r0 .. r1-1`` of a multi-decision View (the service's merged step block), without
+    per-decision dicts: every region is one slice of the view (index columns are still per decision and are rebased
+    here, exactly as ``collate`` does)."""
+    return collate_views([(view, r0, view.D if r1 is None else r1)])
+
+
+def collate_views(segments):
+    """``collate`` of the decisions of several (view, r0, r1) row ranges, in order (one batch across service steps)."""
+    parts = [_view_raw(v, r0, r1) for v, r0, r1 in segments]
+    if len(parts) == 1:
+        n_ev, n_tr, n_ac, raw = parts[0]
+    else:
+        n_ev, n_tr, n_ac = (np.concatenate([p[i] for p in parts]) for i in range(3))
+        raw = {k: (tuple(np.concatenate([p[3][k][i] for p in parts], axis=0) for i in range(4)) if k == "RELATION"
+                   else np.concatenate([p[3][k] for p in parts], axis=0)) for k in parts[0][3]}
+    raw["RELATION"] = np.concatenate(raw["RELATION"], axis=0)   # [round R | seats 4R | tiles 34R | events E]
+    return _assemble(len(n_ev), n_ev, n_tr, n_ac, raw)
+
+
+def _view_raw(view, r0, r1):
+    """Regions of rows r0 .. r1-1 of a merged View; RELATION as its 4 TOKEN-axis sections (round, seats, tiles, events)."""
+    R = r1 - r0
+    if R <= 0:
+        raise ValueError("empty batch")
+    if view.shard.header["input_schema"] != T.INPUT_SCHEMA:
+        raise ValueError(f"view input schema {view.shard.header['input_schema']} != network input schema {T.INPUT_SCHEMA}")
+    m, fx = view.meta, T.FIXED_TOKENS
+    n_ev = m["n_event"][r0:r1].astype(np.int64)
+    n_tr = m["n_trans"][r0:r1].astype(np.int64)
+    n_ac = m["n_act"][r0:r1].astype(np.int64)
+    ev0 = int(m["event_start"][r0])
+    ev1 = ev0 + int(n_ev.sum())
+    if r1 < view.D and int(m["event_start"][r1]) != ev1:
+        raise ValueError("event_start is not cumulative (not a merged block?)")
+    t0, t1, a0, a1 = (int(x) for x in (view.trans_off[r0], view.trans_off[r1], view.act_off[r0], view.act_off[r1]))
+    sl = {"ROW": (r0, r1), "SEAT": (4 * r0, 4 * r1), "TILE": (34 * r0, 34 * r1), "EVENT": (ev0, ev1),
+          "TRANSITION": (t0, t1), "ACTION": (a0, a1)}
+    a = view.arrays
+    raw = {}
+    for name, spec in T.TENSORS.items():
+        if name == "RELATION":
+            f = a[name][fx * r0:fx * r1].reshape(R, fx, -1)
+            w = f.shape[2]
+            raw[name] = (f[:, 0], f[:, 1:5].reshape(-1, w), f[:, 5:fx].reshape(-1, w), view.ev_rel[ev0:ev1])
+        else:
+            lo, hi = sl[spec["axis"]]
+            raw[name] = np.array(a[name][lo:hi])          # a writable copy (the view is read-only bytes)
+    rc0, ac0 = raw["ROW_COLUMN"], raw["ACTION_COLUMN"]
+    for c in ("FIRST_EVENT", "FIRST_ACTION", "FIRST_TRANSITION"):
+        if (rc0[:, T.ROW_COL[c]] != 0).any():
+            raise ValueError(f"a decision of the view is not a 1-row batch ({c} != 0)")
+    if (ac0[:, T.ACT_COL["ROW"]] != 0).any():
+        raise ValueError("a decision of the view is not a 1-row batch (ACTION_COLUMN.ROW != 0)")
+    return n_ev, n_tr, n_ac, raw
+
+
+def _assemble(R, n_ev, n_tr, n_ac, raw):
+    """Rebase the index columns of concatenated 1-row decisions, widen BF16 and build the index."""
+    first_ev = np.concatenate([[0], np.cumsum(n_ev)[:-1]]).astype(np.int64)
+    first_tr = np.concatenate([[0], np.cumsum(n_tr)[:-1]]).astype(np.int64)
+    first_ac = np.concatenate([[0], np.cumsum(n_ac)[:-1]]).astype(np.int64)
+    E, Tn, A = int(n_ev.sum()), int(n_tr.sum()), int(n_ac.sum())
     rc = raw["ROW_COLUMN"].astype(np.int32).copy()
     for name, cum in (("FIRST_EVENT", first_ev), ("FIRST_ACTION", first_ac), ("FIRST_TRANSITION", first_tr)):
         rc[:, T.ROW_COL[name]] = cum
@@ -353,6 +423,8 @@ def _build_index(R, E, Tn, A, tensors, rc, ac):
         response_count=len(resp_a), response_actions=L(resp_a), response_gates=L(gate_pos[resp_a]),
         turn_count=len(turn_a), turn_actions=L(turn_a), turn_gates=L(gate_pos[turn_a]), turn_rows=L(turn_rows),
         discard_value_slots=torch.from_numpy(dvs.reshape(R, capacity)),
+        row_actions=L(action_count),                 # (moved with the batch: no upload inside forward)
+        action_rows=L(row),
     )
     return Batch(R, E, Tn, A, tensors, rc, ac, action_count.astype(np.int64), max_events, S, capacity, index, aggs)
 

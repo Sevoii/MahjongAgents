@@ -499,6 +499,90 @@ pub fn view_block(
     Ok(out)
 }
 
+/// Several one-decision view blocks (`view_block`) as one block of `D = blocks.len()` decisions, laid out exactly as a
+/// shard's multi-decision block (docs/encoding-format.md): the meta rows in order with `event_start` = the decision's
+/// first event, every tensor region concatenated over the decisions (RELATION: all fixed tokens, then all event
+/// tokens), then all codes, all prior_shanten, all prior_ukeire. The per-decision crc32 is unchanged (it does not
+/// cover event_start).
+pub fn merge_blocks(blocks: &[Vec<u8>]) -> Res<Vec<u8>> {
+    use super::schema::{tensor_width, Axis, FIXED_TOKENS, SEATS, TENSORS, TILES};
+    struct Parts<'a> {
+        meta: &'a [u8],
+        regions: Vec<(&'a [u8], &'a [u8])>, // (main part, RELATION event part)
+        tail: [&'a [u8]; 3],                // codes, prior_shanten, prior_ukeire
+    }
+    let rd = |b: &[u8], o: usize| -> Res<usize> {
+        let v = i32::from_le_bytes(b.get(o..o + 4).ok_or("short block")?.try_into().unwrap());
+        usize::try_from(v).map_err(|_| format!("negative count {v} in a view block"))
+    };
+    let (mut st, mut sa, mut se) = (0usize, 0usize, 0usize);
+    let mut parts = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        if rd(b, 0)? != 1 {
+            return Err("merge_blocks needs one-decision blocks".into());
+        }
+        let (t, a, e) = (rd(b, 4)?, rd(b, 8)?, rd(b, 12)?);
+        let mut pos = 16;
+        let mut take = |n: usize| -> Res<&[u8]> {
+            let r = b.get(pos..pos + n).ok_or("short block")?;
+            pos += n;
+            Ok(r)
+        };
+        let meta = take(4 * META_COLUMNS)?;
+        let mut regions = Vec::with_capacity(TENSORS.len());
+        for (i, &(_, axis, bytes)) in TENSORS.iter().enumerate() {
+            let row = tensor_width(i) * bytes;
+            let count = match axis {
+                Axis::Row => 1,
+                Axis::Seat => SEATS,
+                Axis::Tile => TILES,
+                Axis::Event => e,
+                Axis::Token => FIXED_TOKENS,
+                Axis::Transition => t,
+                Axis::Action => a,
+            };
+            let main = take(count * row)?;
+            let extra = if axis == Axis::Token { take(e * row)? } else { &[][..] };
+            regions.push((main, extra));
+        }
+        let tail = [take(4 * a)?, take(4 * a)?, take(4 * a)?];
+        if pos != b.len() {
+            return Err(format!("view block has {} trailing bytes", b.len() - pos));
+        }
+        parts.push(Parts { meta, regions, tail });
+        st += t;
+        sa += a;
+        se += e;
+    }
+    let total: usize = blocks.iter().map(|b| b.len()).sum::<usize>() - 16 * blocks.len() + 16;
+    let mut out = Vec::with_capacity(total);
+    put_i32(&mut out, &[blocks.len() as i32, st as i32, sa as i32, se as i32]);
+    let mut first_event = 0usize;
+    for (p, b) in parts.iter().zip(blocks) {
+        let start = out.len();
+        out.extend_from_slice(p.meta);
+        out[start + 4 * META_EVENT_START..start + 4 * META_EVENT_START + 4].copy_from_slice(&(first_event as i32).to_le_bytes());
+        first_event += rd(b, 12)?;
+    }
+    for i in 0..TENSORS.len() {
+        for p in &parts {
+            out.extend_from_slice(p.regions[i].0);
+        }
+        if TENSORS[i].1 == Axis::Token {
+            for p in &parts {
+                out.extend_from_slice(p.regions[i].1);
+            }
+        }
+    }
+    for k in 0..3 {
+        for p in &parts {
+            out.extend_from_slice(p.tail[k]);
+        }
+    }
+    debug_assert_eq!(out.len(), total);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::Crc32;

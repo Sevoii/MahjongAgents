@@ -81,7 +81,7 @@ class ModelSSeatBot:
         checkpoint = default_checkpoint() if checkpoint is None else checkpoint
         device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.agent = ModelAgent(str(checkpoint), device=device, greedy=True, kv_cache=False,
-                                amp="bf16" if device.startswith("cuda") else None)
+                                amp="fp16" if device.startswith("cuda") else None)
         if not self.agent.round:
             raise ValueError(f"{checkpoint} is not a round-format checkpoint")
         self.seats = {}
