@@ -8,6 +8,7 @@ import pytest
 
 from mjagents.baseline import RandomAgent
 from mjsim import Position, WallMaker, parse_tiles, run_discard_simulation, simulate_discards
+from mjsim.discard import stable_rule
 from mjsim.tiles import TileAllocator
 
 HAND, DRAW = "23456m34p678s155z", "7p"
@@ -33,18 +34,22 @@ def test_allocator_red_fives():
         a.take(4, True)
 
 
-@pytest.mark.parametrize("seat,round_,turn", [(1, "E2", 0), (3, "E1", 0), (0, "S3", 2), (2, "E4", 5)])
-def test_layout(seat, round_, turn):
-    pos = Position(HAND, DRAW, seat, round_, "4p", turn=turn)
+@pytest.mark.parametrize("seat,round_", [(1, "E2"), (3, "E1"), (0, "S3"), (2, "E4")])
+def test_layout(seat, round_):
+    pos = Position(HAND, DRAW, seat, round_, "4p")
     m = WallMaker(pos)
     lay = m.layout(np.random.default_rng(seat))
     tiles = sum(lay["haipai"], []) + lay["live"] + lay["rinshan"] + lay["dora_ind"] + lay["ura_ind"]
     assert sorted(tiles) == list(range(136))
-    assert lay["haipai"][(seat - pos.oya) % 4] == m.hand_ids
-    assert lay["live"][4 * turn + (seat - pos.oya) % 4] == m.drawn_id
+    assert lay["haipai"][(seat - pos.oya) % 4] == m.hand_ids     # haipai is indexed from the dealer
+    assert lay["live"][(seat - pos.oya) % 4] == m.drawn_id
     assert lay["dora_ind"][0] // 4 == 12    # 4p
-    for j in m.our_prefix:                  # our scripted river holds no possible wait
-        assert lay["live"][j] // 4 not in m.unsafe
+
+
+def test_stable_rule():
+    assert stable_rule()["stable_wall"] and stable_rule("mjsoul")["stable_wall"]
+    assert stable_rule("mjsoul")["dealer_first_discard_is_tedashi"]
+    assert stable_rule({"sanchaho_is_draw": False}) == {"sanchaho_is_draw": False, "stable_wall": True}
 
 
 def test_walls_differ_per_simulation():
@@ -65,7 +70,7 @@ def test_bad_inputs():
 
 
 class Probe(RandomAgent):
-    """Random play that also records, per slot, what happened up to our seat's (turn + 1)-th discard."""
+    """Random play (it calls a lot) that also records, per slot, the events up to our seat's first discard."""
 
     needs_omniscient = True
 
@@ -88,30 +93,29 @@ class Probe(RandomAgent):
                         self.rows[g] = []
                 elif g in self.rows:
                     self.rows[g].append((t, a, pai))
-                    ours = [e for e in self.rows[g] if e[0] == 3 and e[1] == pos.seat]
-                    if t == 3 and a == pos.seat and len(ours) == pos.turn + 1:
+                    if t == 3 and a == pos.seat:
                         self.done.append(self.rows.pop(g))
         return super().act(poll)
 
 
-@pytest.mark.parametrize("seat,round_,turn", [(1, "E2", 0), (3, "E1", 0), (2, "E4", 3)])
-def test_prefix_reaches_our_draw(seat, round_, turn):
+@pytest.mark.parametrize("seat,round_", [(0, "E1"), (1, "E1"), (3, "E1"), (1, "S3")])
+def test_wall_reaches_our_draw(seat, round_):
     discards = ["1z", "5z", "2m", DRAW]
-    pos = Position(HAND, DRAW, seat, round_, "4p", turn=turn)
-    probe = Probe(pos)
-    r = run_discard_simulation(HAND, DRAW, discards, seat, round_, "4p", n_sims=6, model=probe, turn=turn, seed=1,
-                               slots=8, threads=2)
-    assert r.deltas.shape == (4, 6) and (r.deltas % 100 == 0).all()
-    assert len(probe.done) >= 24
-    hits = Counter()
-    for rows in probe.done[:24]:
-        # nothing but draws and tsumogiri before our decision, our last draw is the drawn tile
-        assert {t for t, _, _ in rows} <= {2, 3}, rows
-        draws = [pai for t, a, pai in rows if t == 2 and a == seat]
-        assert draws[-1] == 15                                   # 7p
-        assert sum(t == 3 for t, _, _ in rows) == 4 * turn + (seat - pos.oya) % 4 + 1
+    n = 12
+    probe = Probe(Position(HAND, DRAW, seat, round_, "4p"))
+    r = run_discard_simulation(HAND, DRAW, discards, seat, round_, "4p", n_sims=n, model=probe, seed=1, slots=16,
+                               threads=2)
+    assert r.deltas.shape == (4, n) and (r.deltas % 100 == 0).all()
+    assert len(probe.done) == 4 * n      # rounds that ended before our turn were re-rolled, not recorded
+    hits, calls = Counter(), 0
+    for rows in probe.done:
+        ours = [(t, pai) for t, a, pai in rows if a == seat and t not in (9, 14)]
+        assert ours[0] == (2, 15) and len(ours) == 2, rows           # our only events: draw 7p, then the discard
+        calls += any(t in (4, 5, 6) for t, _, _ in rows)             # chi / pon / daiminkan by the others
         hits[rows[-1][2]] += 1
-    assert hits == Counter({27: 6, 31: 6, 1: 6, 15: 6})          # E, P, 2m, 7p: every discard N times
+    assert hits == Counter({27: n, 31: n, 1: n, 15: n})               # E, P, 2m, 7p: every discard N times
+    if (seat - (int(round_[1]) - 1)) % 4 >= 2:
+        assert calls, "no call before our turn: the stable wall was not exercised"
 
 
 def test_common_walls_pair_simulations():

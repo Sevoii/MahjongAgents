@@ -18,8 +18,8 @@ ev = simulate_discards(
     model="miai",                               # default; any mjagents agent name or agent object
 )                                               # -> float64[3]: mean point change of seat 0 over the round
 
-r = run_discard_simulation(...same arguments..., turn=2, honba=0, kyotaku=0, scores=None, seed=0)
-print(r.table())        # mean, stderr, win%, deal-in%, draw% per discard
+r = run_discard_simulation(...same arguments..., honba=0, kyotaku=0, scores=None, seed=0)
+print(r.table())        # mean, stderr, win%, deal-in%, draw% per discard; r.rerolls = walls replaced
 r.deltas                # int32 [n_discards, n_sims]; r.paired_stderr(ref) for differences between discards
 ```
 
@@ -28,11 +28,13 @@ How it works (details in `src/mjsim/discard.py`):
 * **Walls.** Each simulation gets its own random wall built around the fixed tiles: our haipai is `hand`, the live-wall
   tile our seat draws is `draw`, the first dora indicator is the given one, everything else is shuffled. With
   `common_walls=True` (default) simulation `n` uses the same wall for every discard, so the discards are compared on
-  identical deals. Slots are started with `VecEnv.start_game_from_round`; `riichienv_ext` is not modified.
-* **Prefix.** A round starts from the deal, so seats before ours in turn order (and `turn` whole go-arounds before
-  that) play a scripted prefix: they discard what they draw and every call / ron / tsumo offered is declined, so our
-  draw really is `draw`. Our own scripted discards avoid any tile kind that could be a wait (no self-furiten).
-  `turn=0` is the first go-around: riichi is then a double riichi. Use `turn>=1` to avoid first-turn effects.
+  identical deals. Slots are started with `VecEnv.start_game_from_round`.
+* **The wall fixes the draw.** Simulations run with the fork's `GameRule.stable_wall`: every seat draws from its own
+  queue of the live wall, so calls by the other seats never change which tile a seat draws. The seats before ours play
+  their first turns normally (the model, calls included) and our first draw is always `draw`. Our own seat declines
+  every call or ron offered before its decision, so the hand stays exactly `hand`. If the round ends before our
+  decision (someone wins or an abortive draw), the wall is replaced and the simulation run again (`rerolls`).
+  The decision is always our first turn of the round, so a riichi there is a double riichi.
 * **Play.** Our chosen discard is played exactly (tsumogiri when it is the drawn tile); then the model plays all four
   seats until `end_kyoku`. The result is our point change over the round (hora / ryukyoku deltas, honba and riichi
   sticks included, minus 1000 per riichi of ours).
@@ -40,7 +42,8 @@ How it works (details in `src/mjsim/discard.py`):
   next simulation; slots without work play on with random moves (no network cost).
 
 Limits: one dora indicator (more would need kans, i.e. a mid-round resume from events, which the VecEnv does not expose),
-no melds or real rivers before the decision, discards only (no riichi + discard option), 4-player.
+our first turn of the round only (no melds or rivers of our own), discards only (no riichi + discard option), 4-player.
+`riichienv_ext` change this needs: `VecEnv(rule=...)` now reads the `stable_wall` field.
 
 Speed: Mikiri on CPU is about 8 s per simulated round (compute bound), so 3 discards x 16 sims took about 6 minutes;
 a GPU is used automatically when torch sees one (`device` defaults to `"cuda"` if available, else `"cpu"`;

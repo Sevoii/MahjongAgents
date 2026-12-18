@@ -65,6 +65,7 @@ fn extract_rule(o: Option<&Bound<'_, PyAny>>) -> PyResult<GameRule> {
     field!(kuikae_forbidden);
     field!(dealer_first_discard_is_tedashi);
     field!(heavenly_hand_picks_best_win_tile);
+    field!(stable_wall);
     Ok(r)
 }
 

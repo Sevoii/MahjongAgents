@@ -15,12 +15,14 @@ permutation of the remaining tiles, drawn fresh for each simulation. With ``comm
 ``n`` uses the same random wall for every discard (common random numbers: the comparison between discards is not
 blurred by different deals); each simulation still gets its own wall.
 
-The engine deals a round from its start, so the seats before ours in turn order (and, with ``turn > 0``, whole
-go-arounds before that) play a scripted *prefix*: every draw is discarded straight away (tsumogiri) and every call,
-ron, tsumo or kyuushu offered in the prefix is declined. Hands stay exactly as dealt, our draw is exactly `draw`, and
-the rivers hold random tiles (our own prefix discards avoid every tile kind that could be a wait of our hand, so we are
-not in furiten from our own river). ``turn = 0`` is the first go-around, where a riichi is a double riichi and a
-complete hand a chiihou/tenhou; ``turn >= 1`` avoids those first-turn effects.
+The engine deals a round from its start, and the seats before ours in turn order play their first turns normally
+(the model plays them; they may also call). The wall alone makes our draw exactly `draw`: simulations run with the
+fork's ``GameRule.stable_wall``, where every seat draws from its own queue of the live wall, so the other seats' calls
+never change which tile a seat draws. Our own seat declines every call or ron it is offered before its decision, so
+the hand stays exactly `hand`. If the round ends before our decision (a win or an abortive draw before our first
+turn), that wall is replaced by a fresh one and the simulation is run again (``DiscardSimResult.rerolls`` counts them;
+with ``common_walls`` the replacement is shared by every discard that hit the same wall). Our decision is always the
+first go-around, so a riichi there is a double riichi.
 
 At our decision the chosen discard is played; from then on `model` (default ``"miai"``, any ``mjagents`` agent) plays
 all four seats, our seat included, until the round ends (``end_kyoku``). The result per simulation is our seat's
@@ -28,7 +30,8 @@ point change over that round: outcome deltas (hora / ryukyoku, honba and riichi 
 of ours. The slot then starts the next simulation; slots without work play on with random moves (cheap, no network).
 
 Limits: one dora indicator (a round dealt from its start shows exactly one; more need kans, i.e. a mid-round resume
-from events that the VecEnv does not expose), no melds or rivers of our own, 4-player red-five rules (``game_mode``).
+from events that the VecEnv does not expose), our first turn of the round only (no melds or rivers of our own),
+4-player red-five rules (``game_mode``).
 """
 from __future__ import annotations
 
@@ -63,26 +66,10 @@ def parse_round(round_) -> tuple:
     return int(b), int(k)
 
 
-def wait_kinds(kinds: Sequence[int]) -> set:
-    """Tile kinds that could be a wait of a hand made of `kinds` (same kind, or within two in the same suit; all
-    terminals and honors when the hand leans towards kokushi)."""
-    out = set()
-    for k in set(kinds):
-        out.add(k)
-        if k < 27:
-            for j in range(max(k - 2, k // 9 * 9), min(k + 2, k // 9 * 9 + 8) + 1):
-                out.add(j)
-    yao = {0, 8, 9, 17, 18, 26, *range(27, 34)}
-    if len(yao & set(kinds)) >= 8:
-        out |= yao
-    return out
-
-
 @dataclass
 class Position:
     """The decision to simulate: our 13-tile `hand`, the tile `draw` drawn into it, our absolute `seat` (0-3; the dealer is
-    seat ``kyoku - 1``), the round, the visible dora indicator and the scores. `turn`: how many discards our seat has
-    already made (scripted, see the module docstring)."""
+    seat ``kyoku - 1``), the round, the visible dora indicator and the scores."""
     hand: TileSpec
     draw: TileSpec
     seat: int
@@ -91,7 +78,6 @@ class Position:
     honba: int = 0
     kyotaku: int = 0
     scores: Optional[Sequence[int]] = None
-    turn: int = 0
 
     def __post_init__(self):
         self.bakaze, self.kyoku = parse_round(self.round)
@@ -110,10 +96,9 @@ class Position:
         self.scores = [25000] * 4 if self.scores is None else [int(x) for x in self.scores]
         if len(self.scores) != 4:
             raise ValueError("scores needs 4 values (absolute seats)")
-        self.offset = (self.seat - self.oya) % 4   # draws before our first one in a go-around
-        self.draw_pos = 4 * self.turn + self.offset  # index of our draw in the live wall
-        if not 0 <= self.turn or self.draw_pos >= LIVE - 4:
-            raise ValueError(f"turn {self.turn} is out of range")
+        # seats before ours in turn order; also the index of our first draw in the live wall (plain draw order, which
+        # the stable wall turns into our seat's queue: live[d] belongs to seat (oya + d % 4) % 4)
+        self.offset = (self.seat - self.oya) % 4
 
 
 class WallMaker:
@@ -126,10 +111,6 @@ class WallMaker:
         self.drawn_id = alloc.take(*pos.drawn_tile)
         self.dora_ids = alloc.take_all(pos.dora_tiles)
         self.free = np.array(alloc.remaining(), np.int64)
-        kinds = [t // 4 for t in self.hand_ids + [self.drawn_id]]
-        self.unsafe = wait_kinds(kinds)
-        d = pos.offset
-        self.our_prefix = [d + 4 * t for t in range(pos.turn)]
 
     def discard_id(self, spec: TileSpec) -> int:
         """The physical id our seat discards for `spec`: the drawn tile if it is that tile (tsumogiri), else a copy of
@@ -147,24 +128,13 @@ class WallMaker:
         pos = self.pos
         pool = list(rng.permutation(self.free))
         live: List[Optional[int]] = [None] * LIVE
-        live[pos.draw_pos] = self.drawn_id
-        for j in self.our_prefix:   # our own river: nothing that could be a wait
-            k = next((i for i, t in enumerate(pool) if t // 4 not in self.unsafe), None)
-            if k is None:
-                raise ValueError("no safe tiles left for our prefix discards")
-            live[j] = pool.pop(k)
+        live[pos.offset] = self.drawn_id
         haipai = []   # haipai[j] = seat (oya + j) % 4
         for s in range(4):
             haipai.append(list(self.hand_ids) if s == pos.offset else [pool.pop() for _ in range(13)])
         for j in range(LIVE):
             if live[j] is None:
                 live[j] = pool.pop()
-        if pos.turn >= 1:   # no four-winds abort in the scripted first go-around
-            first = [live[j] // 4 for j in range(4)]
-            if first[0] in range(27, 31) and len(set(first)) == 1:
-                fix = next(j for j in range(4) if j not in self.our_prefix)
-                swap = next(j for j in range(pos.draw_pos + 1, LIVE) if not 27 <= live[j] // 4 <= 30)
-                live[fix], live[swap] = live[swap], live[fix]
         rinshan = [pool.pop() for _ in range(4)]
         dora = list(self.dora_ids) + [pool.pop() for _ in range(5 - len(self.dora_ids))]
         ura = [pool.pop() for _ in range(5)]
@@ -181,6 +151,7 @@ class DiscardSimResult:
     dealt_in: np.ndarray      # bool: another seat won by ron off us
     exhaustive: np.ndarray    # bool: the round ended in a draw (ryukyoku)
     seconds: float = 0.0
+    rerolls: int = 0          # walls replaced because the round ended before our decision
     agent_stats: Dict = field(default_factory=dict)
 
     @property
@@ -208,14 +179,32 @@ class DiscardSimResult:
 
 
 class _Slot:
-    __slots__ = ("job", "prefix", "own_turns", "delta", "won", "dealt_in", "draw")
+    __slots__ = ("job", "attempt", "prefix", "delta", "won", "dealt_in", "draw")
 
     def __init__(self):
         self.job = -1      # job index, -1 = no work (random play)
 
-    def start(self, job: int):
-        self.job, self.prefix, self.own_turns = job, True, 0
+    def start(self, job: int, attempt: int):
+        self.job, self.attempt, self.prefix = job, attempt, True   # prefix: our decision has not come yet
         self.delta, self.won, self.dealt_in, self.draw = 0, False, False, False
+
+
+def stable_rule(rule=None) -> dict:
+    """`rule` (None / "tenhou" / "mjsoul" / dict of ``GameRule`` fields / ``riichienv.GameRule``) as a dict of
+    ``GameRule`` fields for ``VecEnv``, with ``stable_wall`` on."""
+    from riichienv import GameRule
+
+    if isinstance(rule, dict):
+        out = dict(rule)
+    else:
+        base = GameRule.default_tenhou() if rule is None or rule == "tenhou" else (
+            GameRule.default_mjsoul() if rule == "mjsoul" else rule)
+        if isinstance(base, str):
+            raise ValueError(f"unknown rule preset {rule!r}")
+        out = {k: getattr(base, k) for k in dir(base)
+               if not k.startswith("_") and isinstance(getattr(base, k), bool)}
+    out["stable_wall"] = True
+    return out
 
 
 def default_device() -> str:
@@ -250,17 +239,17 @@ def _make_agent(model, model_kwargs):
 def run_discard_simulation(hand: TileSpec, draw: TileSpec, discards: Sequence[TileSpec], seat: int,
                            round: Union[str, tuple] = "E1", dora_indicators: Optional[TileSpec] = None,
                            n_sims: int = 100, model="miai", model_kwargs: Optional[dict] = None, *, honba: int = 0,
-                           kyotaku: int = 0, scores: Optional[Sequence[int]] = None, turn: int = 0,
+                           kyotaku: int = 0, scores: Optional[Sequence[int]] = None,
                            common_walls: bool = True, seed: Optional[int] = None, slots: Optional[int] = None,
                            threads: Optional[int] = None, rule=None, game_mode: str = "4p-red-half",
-                           progress: bool = False) -> DiscardSimResult:
+                           progress: bool = False, max_rerolls: int = 50) -> DiscardSimResult:
     """Simulate `n_sims` rounds per discard in `discards`; see the module docstring. `model`: an ``mjagents`` agent
     name (``load_agent(model, **model_kwargs)``; ``device`` defaults to "cuda" when available, else "cpu") or an agent
-    object. `slots`: games run at once (default
-    ``min(jobs, 256)``). `seed`: walls (None = fresh entropy)."""
+    object. `slots`: games run at once (default ``min(jobs, 256)``). `seed`: walls (None = fresh entropy). `rule`:
+    see ``stable_rule`` (``stable_wall`` is always switched on). `max_rerolls`: per simulation."""
     import riichienv_ext as X
 
-    pos = Position(hand, draw, seat, round, dora_indicators, honba, kyotaku, scores, turn)
+    pos = Position(hand, draw, seat, round, dora_indicators, honba, kyotaku, scores)
     if not discards:
         raise ValueError("discards is empty")
     if n_sims < 1:
@@ -270,12 +259,14 @@ def run_discard_simulation(hand: TileSpec, draw: TileSpec, discards: Sequence[Ti
     names = [id_name(t) for t in targets]
     D, N = len(targets), int(n_sims)
     rng = np.random.default_rng(seed)
-    if common_walls:
-        walls = [maker.layout(rng) for _ in range(N)]
-        wall_of = lambda job: walls[job % N]  # noqa: E731
-    else:
-        walls = [maker.layout(rng) for _ in range(D * N)]
-        wall_of = lambda job: walls[job]  # noqa: E731
+    # walls[key][attempt]: key = simulation (shared by the discards) or job; attempt > 0 = a replacement wall
+    walls = [[maker.layout(rng)] for _ in range(N if common_walls else D * N)]
+
+    def wall_of(job: int, attempt: int) -> dict:
+        versions = walls[job % N if common_walls else job]
+        while len(versions) <= attempt:
+            versions.append(maker.layout(rng))
+        return versions[attempt]
 
     agent = _make_agent(model, model_kwargs)
     if hasattr(agent, "reset"):
@@ -283,20 +274,20 @@ def run_discard_simulation(hand: TileSpec, draw: TileSpec, discards: Sequence[Ti
     omni = bool(getattr(agent, "needs_omniscient", False))
     n_jobs = D * N
     S = min(int(slots or 256), n_jobs)
-    env = X.VecEnv(S, np.zeros(0, np.uint64), rule=rule, threads=threads, game_mode=game_mode)
-    queue = deque(range(n_jobs))
+    env = X.VecEnv(S, np.zeros(0, np.uint64), rule=stable_rule(rule), threads=threads, game_mode=game_mode)
+    queue = deque((job, 0) for job in range(n_jobs))
     state = [_Slot() for _ in range(S)]
     deltas = np.zeros((D, N), np.int32)
     won, dealt, draw = (np.zeros((D, N), bool) for _ in range(3))
-    done = 0
+    done = rerolls = 0
 
     def start(g: int):
         if not queue:
             state[g].job = -1
             return
-        job = queue.popleft()
-        state[g].start(job)
-        env.start_game_from_round(g, wall_of(job), pos.scores, pos.bakaze, pos.oya, pos.honba, pos.kyotaku,
+        job, attempt = queue.popleft()
+        state[g].start(job, attempt)
+        env.start_game_from_round(g, wall_of(job, attempt), pos.scores, pos.bakaze, pos.oya, pos.honba, pos.kyotaku,
                                   seed=int(rng.integers(1 << 63)))
 
     for g in range(S):
@@ -327,15 +318,23 @@ def run_discard_simulation(hand: TileSpec, draw: TileSpec, discards: Sequence[Ti
                         st.draw = True
                     oi += 1
                 elif t == T_END_KYOKU:
+                    finished.append(g)
+                    if st.prefix:    # the round ended before our decision: run it again on a new wall
+                        if st.attempt >= max_rerolls:
+                            raise RuntimeError(f"simulation {st.job}: the round ended before our decision on "
+                                               f"{st.attempt + 1} walls in a row")
+                        queue.appendleft((st.job, st.attempt + 1))
+                        rerolls += 1
+                        st.job = -1
+                        break
                     d, j = divmod(st.job, N)   # job = discard * N + simulation
                     deltas[d, j], won[d, j], dealt[d, j], draw[d, j] = st.delta, st.won, st.dealt_in, st.draw
                     done += 1
-                    finished.append(g)
                     st.job = -1
                     break
         if done >= n_jobs:
             break
-        # 2. answers: the model for slots with work, random moves elsewhere, scripted rows on top
+        # 2. answers: the model for slots with work, random moves elsewhere, our seat forced until its decision
         n = int(p["n_decisions"])
         ctrl = np.zeros((S, 4), bool)
         ctrl[[g for g, st in enumerate(state) if st.job >= 0]] = True
@@ -349,14 +348,14 @@ def run_discard_simulation(hand: TileSpec, draw: TileSpec, discards: Sequence[Ti
             rnd = env.random_actions(int(rng.integers(1 << 63)))
             actions[~mine] = rnd[~mine]
             exact[~mine] = -1
-        _script(p, state, pos, targets, N, maker.drawn_id, actions, exact)
+        _force_ours(p, state, pos, targets, N, maker.drawn_id, actions, exact)
         env.step(actions, exact=exact)
         for g in finished:
             start(g)
         if progress and time.perf_counter() - last > 10:
             last = time.perf_counter()
             print(f"[mjsim] {done}/{n_jobs} simulations, {last - t0:.0f} s", flush=True)
-    return DiscardSimResult(names, deltas, won, dealt, draw, time.perf_counter() - t0,
+    return DiscardSimResult(names, deltas, won, dealt, draw, time.perf_counter() - t0, rerolls,
                             dict(getattr(agent, "stats", {}) or {}))
 
 
@@ -369,35 +368,30 @@ def simulate_discards(hand: TileSpec, draw: TileSpec, discards: Sequence[TileSpe
                                   **kw).mean
 
 
-def _script(p, state, pos: Position, targets, n_sims: int, drawn_id: int, actions, exact):
-    """Overwrite the answers of slots still in the prefix: tsumogiri / decline everything, then our forced discard."""
+def _force_ours(p, state, pos: Position, targets, n_sims: int, drawn_id: int, actions, exact):
+    """Our seat's rows until its decision: decline every call / ron, then play the simulation's discard exactly. The
+    other seats are left to the model."""
     n = int(p["n_decisions"])
     if not n:
         return
     gi, se, masks = p["game_idx"], p["seat"], p["mask"]
     bounds, ltype, ltile, lts, lidx = p["leg_offsets"], p["leg_type"], p["leg_tile"], p["leg_tsumogiri"], p["leg_idx"]
-    for i in range(n):
+    for i in np.flatnonzero(se == pos.seat):
         st = state[int(gi[i])]
         if st.job < 0 or not st.prefix:
             continue
-        s, lo, hi = int(se[i]), int(bounds[i]), int(bounds[i + 1])
-        if not int(masks[i]) & DISCARD_BITS:     # a call / ron window: decline
+        if not int(masks[i]) & DISCARD_BITS:     # a call / ron window before our turn: decline
             actions[i], exact[i] = A_PASS, -1
             continue
+        lo, hi = int(bounds[i]), int(bounds[i + 1])
         drawn = next((j for j in range(lo, hi) if ltype[j] == AT_DISCARD and lts[j]), None)
-        if drawn is None:
-            raise RuntimeError(f"simulation {st.job}: seat {s} has no drawn tile in the scripted prefix")
-        if s == pos.seat and st.own_turns == pos.turn:
-            if int(ltile[drawn]) != drawn_id:
-                raise RuntimeError(f"simulation {st.job}: our draw is {id_name(int(ltile[drawn]))}, expected "
-                                   f"{id_name(drawn_id)} (the scripted prefix went off course)")
-            want = targets[st.job // n_sims]
-            e = next((j for j in range(lo, hi) if ltype[j] == AT_DISCARD and int(ltile[j]) == want), None)
-            if e is None:
-                raise RuntimeError(f"simulation {st.job}: discard {id_name(want)} is not legal")
-            actions[i], exact[i] = lidx[e], e - lo
-            st.prefix = False
-            continue
-        actions[i], exact[i] = lidx[drawn], drawn - lo
-        if s == pos.seat:
-            st.own_turns += 1
+        if drawn is None or int(ltile[drawn]) != drawn_id:
+            got = "nothing" if drawn is None else id_name(int(ltile[drawn]))
+            raise RuntimeError(f"simulation {st.job}: our draw is {got}, expected {id_name(drawn_id)} "
+                               "(is GameRule.stable_wall reaching the engine?)")
+        want = targets[st.job // n_sims]
+        e = next((j for j in range(lo, hi) if ltype[j] == AT_DISCARD and int(ltile[j]) == want), None)
+        if e is None:
+            raise RuntimeError(f"simulation {st.job}: discard {id_name(want)} is not legal")
+        actions[i], exact[i] = lidx[e], e - lo
+        st.prefix = False
