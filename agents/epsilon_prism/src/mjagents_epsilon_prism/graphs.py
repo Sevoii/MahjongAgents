@@ -43,7 +43,7 @@ def _layout(Rb: int, Eb: int):
 
 
 class _Graph:
-    def __init__(self, model, Rb: int, Eb: int, pool, amp=None):
+    def __init__(self, model, Rb: int, Eb: int, pool, amp=None, stream=None):
         from .model import Precision
         dev = model.p["01stateEmbedding_tableG"].device
         self.Rb, self.Eb, self.S = Rb, Eb, T.FIXED_TOKENS + Eb
@@ -68,14 +68,14 @@ class _Graph:
                    "tile_relations": torch.from_numpy(T.TILE_RELATIONS).to(dev)})
         self._pad_rows(0)
         self.dev.copy_(self.host)
-        s = torch.cuda.Stream()
+        s = stream or torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s), torch.no_grad(), Precision(amp):
             for _ in range(2):                      # warm-up: cuBLAS handles, model constants
                 model.backbone_static(self.ns)
         torch.cuda.current_stream().wait_stream(s)
         self.graph = torch.cuda.CUDAGraph()
-        with torch.no_grad(), Precision(amp), torch.cuda.graph(self.graph, pool=pool):
+        with torch.no_grad(), Precision(amp), torch.cuda.graph(self.graph, pool=pool, stream=s):
             self.states, self.layer0 = model.backbone_static(self.ns)
 
     def _pad_rows(self, R: int):
@@ -206,7 +206,11 @@ class BackboneGraphs:
         if g is None:
             if self._pool is None:
                 self._pool = torch.cuda.graph_pool_handle()
-            g = self._g[key] = _Graph(self.model, *key, self._pool, self.amp)
+                # warm-up and capture on this object's own stream: cuBLAS keeps one workspace per stream, and a graph replays
+                # with the workspace it was captured with. On torch's shared default capture stream that workspace can live in
+                # another library's graph pool (e.g. a Model S graph captured earlier in the process) and be freed under us.
+                self._stream = torch.cuda.Stream()
+            g = self._g[key] = _Graph(self.model, *key, self._pool, self.amp, self._stream)
         g.load(b)
         self._cur = (g, b.rows, b.tokens)
 

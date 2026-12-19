@@ -195,7 +195,12 @@ class FastMikiri:
         reset = torch.ones(Bb, dtype=torch.bool, device=self.dev)
         mask = torch.ones(Bb, a["actions"], dtype=torch.bool, device=self.dev)
         saved = self.pos.clone()
-        s = torch.cuda.Stream()
+        # warm-up and capture on this object's own stream: cuBLAS keeps one workspace per stream, and a graph replays
+        # with the workspace it was captured with. On torch's shared default capture stream that workspace can live in
+        # another library's graph pool (e.g. a Model S graph captured earlier in the process) and be freed under us.
+        if getattr(self, "_stream", None) is None:
+            self._stream = torch.cuda.Stream()
+        s = self._stream
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s), torch.no_grad(), _tf32(self.precision == "tf32"):
             for _ in range(2):
@@ -204,7 +209,7 @@ class FastMikiri:
         graph = torch.cuda.CUDAGraph()
         if self._pool is None:
             self._pool = torch.cuda.graph_pool_handle()
-        with torch.no_grad(), _tf32(self.precision == "tf32"), torch.cuda.graph(graph, pool=self._pool):
+        with torch.no_grad(), _tf32(self.precision == "tf32"), torch.cuda.graph(graph, pool=self._pool, stream=s):
             out = self._forward(cells, idx, reset, mask)
         self.pos.copy_(saved)
         g = self._graphs[Bb] = (graph, cells, idx, reset, mask, out)

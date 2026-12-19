@@ -149,7 +149,12 @@ class GraphRunner:
         cache positions with the same k / v (cache writes are keyed by (row, position) and attention only reads
         positions <= past + slot) and draw nothing from the generator, so the real forward that follows (the first
         replay) gives the result an eager run would."""
-        s = torch.cuda.Stream()
+        # warm-up and capture on this object's own stream: cuBLAS keeps one workspace per stream, and a graph replays
+        # with the workspace it was captured with. On torch's shared default capture stream that workspace can live in
+        # another library's graph pool (e.g. a Model S graph captured earlier in the process) and be freed under us.
+        if getattr(self, "_stream", None) is None:
+            self._stream = torch.cuda.Stream()
+        s = self._stream
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             for _ in range(2):
@@ -158,7 +163,7 @@ class GraphRunner:
         torch.cuda.synchronize()
         ent.batch, ent.plan, ent.dec = self._views(ent.key, lay)  # fresh plan: its cached masks must be built inside the graph
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, pool=self.pool):
+        with torch.cuda.graph(g, pool=self.pool, stream=s):
             ent.res = self._forward(ent)
         ent.graph = g
         self.stats["captures"] += 1
