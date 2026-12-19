@@ -1,0 +1,16 @@
+ERROR: Invalid empty module name
+job 3551200 on adroit-h11n4: 2 cores, 4096 MB requested
+[bench] {"kind": "cpu", "host": "adroit-h11n4", "job": "3551200", "cores": 2, "mem_requested_gb": 4.0, "torch": "2.16.0+cu132", "torch_cuda": "13.2"}
+[bench] warm-up 6 s, RSS 0.71 GB
+[mjsim] 45/1000 simulations, 10 s
+[mjsim] 163/1000 simulations, 20 s
+[mjsim] 279/1000 simulations, 30 s
+[mjsim] 369/1000 simulations, 41 s
+[mjsim] 457/1000 simulations, 51 s
+[mjsim] 551/1000 simulations, 61 s
+[mjsim] 640/1000 simulations, 71 s
+[mjsim] 721/1000 simulations, 82 s
+[mjsim] 813/1000 simulations, 92 s
+[mjsim] 966/1000 simulations, 102 s
+[bench] phase {"slots": 256, "rounds": 1000, "seconds": 103.6, "rounds_per_s": 9.7, "steady_rounds_per_s": 9.0, "cpu_util_pct": 98.1, "peak_rss_gb": 1.15, "rerolls": 6, "pct_encode": 3.3, "pct_stage": 0.0, "pct_network": 0.0, "pct_events": 0.4, "pct_other": 96.3, "network_calls": 252, "network_rows": 45490, "rows_per_call": 180.5, "calls_per_s": 2.4}
+[bench] summary {"info": {"kind": "cpu", "host": "adroit-h11n4", "job": "3551200", "cores": 2, "mem_requested_gb": 4.0, "torch": "2.16.0+cu132", "torch_cuda": "13.2"}, "phases": [{"slots": 256, "rounds": 1000, "seconds": 103.6, "rounds_per_s": 9.7, "steady_rounds_per_s": 9.0, "cpu_util_pct": 98.1, "peak_rss_gb": 1.15, "rerolls": 6, "pct_encode": 3.3, "pct_stage": 0.0, "pct_network": 0.0, "pct_events": 0.4, "pct_other": 96.3, "network_calls": 252, "network_rows": 45490, "rows_per_call": 180.5, "calls_per_s": 2.4}], "peak_rss_gb": 1.19, "suggested_mem": "2G (peak RSS x 1.5, rounded up)", "minutes": 1.9}

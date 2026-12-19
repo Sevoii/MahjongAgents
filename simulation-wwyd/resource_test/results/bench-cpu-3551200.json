@@ -1,0 +1,35 @@
+{
+ "info": {
+  "kind": "cpu",
+  "host": "adroit-h11n4",
+  "job": "3551200",
+  "cores": 2,
+  "mem_requested_gb": 4.0,
+  "torch": "2.16.0+cu132",
+  "torch_cuda": "13.2"
+ },
+ "phases": [
+  {
+   "slots": 256,
+   "rounds": 1000,
+   "seconds": 103.6,
+   "rounds_per_s": 9.7,
+   "steady_rounds_per_s": 9.0,
+   "cpu_util_pct": 98.1,
+   "peak_rss_gb": 1.15,
+   "rerolls": 6,
+   "pct_encode": 3.3,
+   "pct_stage": 0.0,
+   "pct_network": 0.0,
+   "pct_events": 0.4,
+   "pct_other": 96.3,
+   "network_calls": 252,
+   "network_rows": 45490,
+   "rows_per_call": 180.5,
+   "calls_per_s": 2.4
+  }
+ ],
+ "peak_rss_gb": 1.19,
+ "suggested_mem": "2G (peak RSS x 1.5, rounded up)",
+ "minutes": 1.9
+}

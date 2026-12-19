@@ -1,0 +1,19 @@
+{
+  "netid": "az4754",
+  "results_dir": "/scratch/network/{netid}/wwyd-results",
+  "venv_dir": "/scratch/network/{netid}/wwyd-venv",
+  "n_sims": 2500,
+  "cpu_workers": 8,
+  "cpu_cores_per_worker": 2,
+  "cpu_mem": "2400M",
+  "gpu_workers": 4,
+  "gpu_cores_per_worker": 4,
+  "gpu_mem": "2400M",
+  "time_limit": "03:55:00",
+  "chained_rounds": 3,
+  "slots_cpu": 256,
+  "slots_gpu": 256,
+  "stale_claim_minutes": 10,
+  "torch": "torch==2.16.0",
+  "torch_index_url": ""
+}
