@@ -1,7 +1,7 @@
 # wwyd discard simulations (internal, do not share further)
 
 Simulates 1,113 "what would you discard" problems with the Epsilon Prism mahjong AI: for each problem, the accepted
-answer and 1-2 alternative discards, 2,500 simulated rounds each (about 10 million rounds in all). Every discard of a
+answer and 1-4 alternative discards, 2,500 simulated rounds each (about 8.7 million rounds in all). Every discard of a
 problem plays the same 2,500 walls; a wall whose round ends before our turn, or in an abortive draw, is dropped for all
 of them. Everything is prebuilt; you only need to set it up once and submit. Written for Princeton's Adroit cluster
 (Slurm).

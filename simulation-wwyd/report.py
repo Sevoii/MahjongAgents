@@ -5,7 +5,7 @@ This collects them into <results_dir>/summary.json:
 
     {source: {"data": [{tile, mean, var, win, num_sims, epsilon_ev, deal_in, draw, answer}, ...],   # best mean first
               "paired": {tiles, mean_diff, stderr, n, p},     # the two best means, compared on the same walls
-              "answers", "picks", "n_walls", "n_kept", "dropped": {"early", "abortive"}}}
+              "answers", "picks", "comment_tiles", "n_walls", "n_kept", "dropped": {"early", "abortive"}}}
 
 Only walls that every discard played through count (a round that ended before our turn, or in an abortive draw, drops
 that wall for every discard). `var` is the population variance; `epsilon_ev` is Epsilon's own score of the discard at
@@ -69,7 +69,7 @@ def summarize(problem, raw):
             data[-1]["epsilon_ev_riichi"] = e["ev_riichi"]
     order = sorted(range(len(tiles)), key=lambda i: -(data[i]["mean"] if n else 0))
     out = {"source": problem["source"], "index": problem["index"], "answers": problem["answers"],
-           "picks": problem.get("picks", []), "model": "epsilon_prism v760",
+           "picks": problem.get("picks", []), "comment_tiles": problem.get("comment_tiles", []), "model": "epsilon_prism v760",
            "data": [data[i] for i in order], "n_walls": int(status.shape[1]), "n_kept": n,
            "dropped": {"early": early, "abortive": int(walls_dropped.sum()) - early}}
     out["paired"] = paired(tiles, deltas, order[0], order[1]) if len(tiles) > 1 and n > 1 else None

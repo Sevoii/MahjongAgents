@@ -1,0 +1,1553 @@
+{
+ "300-7": {
+  "named": [
+   "5p"
+  ],
+  "tiles": [],
+  "reason": "The comment says to prioritize making a head. It says that even if the 2p backfire is drawn, 5p can still serve as the head. This treats 5p as the tile kept for the head (the pair 5p-5p), not as a discard. So 5p is mentioned as a tile to keep, not as an alternative discard to 1p.",
+  "model": "sonnet",
+  "cost_usd": 0.011387999999999999
+ },
+ "300-38": {
+  "named": [
+   "2p",
+   "5p",
+   "3p",
+   "4p"
+  ],
+  "tiles": [
+   "2p",
+   "5p"
+  ],
+  "reason": "The comment says \"Discarding 2p or 5p gives us the largest acceptance, but it is likely that we end up waiting on penchan 7p.\" So the alternatives it names are 2p and 5p. It doesn't mention 3p or 4p.",
+  "model": "sonnet",
+  "cost_usd": 0.011508
+ },
+ "300-145": {
+  "named": [
+   "4p",
+   "6p"
+  ],
+  "tiles": [],
+  "reason": "The comment only explains why 2p is best. It says the pinzu shape after cutting 2p accepts 1p, 4p, 6p and 9p. That makes 4p and 6p tiles the hand can draw, not alternative discards. The comment names no other discard, so neither 4p nor 6p is treated as an alternative.",
+  "model": "sonnet",
+  "cost_usd": 0.012628
+ },
+ "nanikiru-3567": {
+  "named": [
+   "4m",
+   "6m"
+  ],
+  "tiles": [],
+  "reason": "The comment says to discard one 2m from 2m2m4m6m to leave the ryankan shape 2m4m6m. That means the 4m and 6m are the tiles being kept. The comment doesn't offer either one as an alternative discard to 2m. It says \"discard one 2m\" and nothing else.",
+  "model": "sonnet",
+  "cost_usd": 0.011368
+ },
+ "300-21": {
+  "named": [
+   "1z"
+  ],
+  "tiles": [],
+  "reason": "The comment doesn't offer 1z as an alternative discard. It treats 1z as the pair to keep, and says to call it (double East, which is dora) if it comes out. The only discard it discusses is 7p. It contrasts that with a different choice, which keeps the pinzu 3-sided wait and gives up chiitoi. So none of the named tiles counts as an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.013026000000000001
+ },
+ "nanikiru-1017": {
+  "named": [
+   "2p"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 2p only as the draw that would complete iipeikou after discarding 3p. It does not suggest discarding 2p instead.",
+  "model": "sonnet",
+  "cost_usd": 0.014456
+ },
+ "nanikiru-1122": {
+  "named": [
+   "4s",
+   "7p"
+  ],
+  "tiles": [],
+  "reason": "The comment explains why 2s is discarded: it fixes 4s as the pair, so 4s is kept. It also notes that drawing the dora 7p reaches tenpai with iipeikou, so 7p is a desired draw. Neither tile is offered as an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.015342000000000001
+ },
+ "301-25": {
+  "named": [
+   "7s"
+  ],
+  "tiles": [
+   "7s"
+  ],
+  "reason": "The comment treats 7s as the alternative to 8s. Discarding 7s keeps the iipeikou shape (89s 89s plus 9s), but the comment says that shape would need a bad wait on 7s, and only 3 tiles are left. It adds that even if you could get the 1-7 wait, you would lose pinfu. The comment therefore rejects 7s and chooses 8s, which gives an easy pinfu tenpai.",
+  "model": "sonnet",
+  "cost_usd": 0.009926500000000001
+ },
+ "301-112": {
+  "named": [
+   "1p"
+  ],
+  "tiles": [
+   "1p"
+  ],
+  "reason": "The comment says to fix 1p as the head because you already have a chun (7z) triplet. That makes 1p the pair to keep, and 2p is discarded instead of a 1p. The only named tile is 1p, so it is the alternative discard the comment is steering you away from. Discarding a 1p would break the pair, which is the thing the comment says to fix.",
+  "model": "sonnet",
+  "cost_usd": 0.0094105
+ },
+ "nanikiru-3410": {
+  "named": [
+   "5z"
+  ],
+  "tiles": [],
+  "reason": "The comment says to discard 9p and riichi, and that there's no need to go for honitsu. The honitsu route would mean discarding 5z... but 5z is a triplet (haku) and wouldn't be discarded for honitsu. Honitsu in pinzu would instead mean discarding the 2m and 3m (manzu), not 5z. The only named tile is 5z, and the comment mentions 5z only as a yaku/value source (riichi, 5z, red dora = 7700+) to keep. So the comment doesn't treat 5z as an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0101265
+ },
+ "301-122": {
+  "named": [
+   "6s"
+  ],
+  "tiles": [
+   "6s"
+  ],
+  "reason": "The comment says going for the bad-wait 456 sanshoku is foolish. It prefers fixing 6s as the head (pair) and keeping the 4s discard. That makes 6s the alternative discard: it would keep the 4s and aim for the 456 sanshoku. The comment rejects that line.",
+  "model": "sonnet",
+  "cost_usd": 0.0093905
+ },
+ "300-31": {
+  "named": [
+   "5s"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 5s only as an accepted tile (2s5s7s) after discarding 9s, not as a competing discard. It supports 9s alone and names no alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0129305
+ },
+ "nanikiru-1500": {
+  "named": [
+   "2m",
+   "3m"
+  ],
+  "tiles": [],
+  "reason": "The comment names 2m and 3m only as parts of the shape description (2m3m4m + 2m2m4m). It never compares discards, so neither is stated as an alternative to 4m. The comment's tenpai claim also doesn't match the hand: after discarding 4m, the pinzu part 2p3p3p7p8p is unresolved, so the hand isn't tenpai.",
+  "model": "sonnet",
+  "cost_usd": 0.019364
+ },
+ "nanikiru-3591": {
+  "named": [
+   "7m"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 7m only as a tile to draw. A 7m draw would make a pinfu iipeikou tenpai. It doesn't offer 7m as a discard in place of 8p. The book discards 8p to commit to the mentsu hand, so the comment names no alternative discards.",
+  "model": "sonnet",
+  "cost_usd": 0.0104205
+ },
+ "nanikiru-3402": {
+  "named": [
+   "0s"
+  ],
+  "tiles": [
+   "0s"
+  ],
+  "reason": "The comment says to discard 1m to break tenpai. The hand is 1m 3m4m5m6m 2p3p 8p8p 3s3s3s 0s with a 4p draw, so it is already tenpai. The alternative would be keeping tenpai by discarding 0s (the red 5s), which would be the immediate tenpai-keeping play. The comment says tanyao and the red 0s add value, so it rejects discarding 0s and keeps it.",
+  "model": "sonnet",
+  "cost_usd": 0.0097605
+ },
+ "nanikiru-1133": {
+  "named": [
+   "9s"
+  ],
+  "tiles": [
+   "9s"
+  ],
+  "reason": "The comment says to discard 7s to fix 9s as the pair. The alternative it implicitly weighs is discarding 9s, which would leave 7s and 9s as an unsettled pair of floating tiles.",
+  "model": "sonnet",
+  "cost_usd": 0.0125785
+ },
+ "301-146": {
+  "named": [
+   "0s",
+   "7p"
+  ],
+  "tiles": [],
+  "reason": "The comment names 0s only as a reason to keep it, since the red five lets you keep the maximum acceptance. It names 7p only as a draw that gives pinfu. Neither is offered as an alternative discard to 3m.",
+  "model": "sonnet",
+  "cost_usd": 0.015558500000000001
+ },
+ "300-252": {
+  "named": [
+   "4m"
+  ],
+  "tiles": [
+   "4m"
+  ],
+  "reason": "The comment says we'd like to use the manzu joint (3m4m4m6m6m) since it can accept dora 5m, and that only one dora indicator 4m remains. This favors keeping the manzu shape. It names 4m only as another candidate, and the comment treats 4m as an alternative discard. Discarding 4m would break the manzu shape that takes the dora 5m, and it leaves a 4-head hand with fewer chiitoi options, so 7p is better.",
+  "model": "sonnet",
+  "cost_usd": 0.0101625
+ },
+ "nanikiru-3582": {
+  "named": [
+   "4s",
+   "2s",
+   "3s"
+  ],
+  "tiles": [
+   "4s"
+  ],
+  "reason": "The comment says discarding 4s gives maximum ukeire but 2p is preferred to use the two dora. 2s and 3s are only mentioned as part of the 2s3s4s group in the sanshoku remark, not as alternative discards.",
+  "model": "sonnet",
+  "cost_usd": 0.0115445
+ },
+ "301-178": {
+  "named": [
+   "5p"
+  ],
+  "tiles": [
+   "5p"
+  ],
+  "reason": "The comment says to cut 2p before 5p so the 6p9p wait isn't obvious. That makes 5p the alternative discard it is weighed against, and 2p is preferred because it hides the wait.",
+  "model": "sonnet",
+  "cost_usd": 0.0089545
+ },
+ "nanikiru-1215": {
+  "named": [
+   "5p"
+  ],
+  "tiles": [],
+  "reason": "The comment says to discard 6m to fix the ryanmen. It adds that this keeps iipeikou alive if you draw 5p. The only named tile is 5p, but the comment mentions it as a draw to wait for, not as a discard to compare with 6m. So it names no alternative discards.",
+  "model": "sonnet",
+  "cost_usd": 0.0091445
+ },
+ "300-185": {
+  "named": [
+   "1p"
+  ],
+  "tiles": [
+   "1p"
+  ],
+  "reason": "The comment says the choice is between 1p and 9p. It picks 9p because the pinzu shape then accepts 2p, 4p and 7p. So 1p is the alternative discard the comment treats as competing with 9p.",
+  "model": "sonnet",
+  "cost_usd": 0.0092065
+ },
+ "301-292": {
+  "named": [
+   "8m"
+  ],
+  "tiles": [
+   "8m"
+  ],
+  "reason": "The comment says to fix the head with 8m, which means keeping the 8m pair and discarding 9m. That makes 8m the tile it favors, not an alternative. The only other 8m discard it implies is breaking the pair, and the comment doesn't recommend that. The comment treats 8m as the head to keep, so the 8m discard is the alternative it argues against.",
+  "model": "sonnet",
+  "cost_usd": 0.009556499999999999
+ },
+ "nanikiru-3559": {
+  "named": [
+   "3m"
+  ],
+  "tiles": [
+   "3m"
+  ],
+  "reason": "The comment says to discard one 6m in advance so that a 5m draw lets you discard 3m and reach tenpai for ittsuu. That means 3m is the discard you would make after drawing 5m. It is not an alternative to 6m now. The hand has two 3m and two 6m, and the book keeps the 3m and cuts a 6m. So 3m is the other candidate the comment implicitly sets against 6m, but only as a later discard.",
+  "model": "sonnet",
+  "cost_usd": 0.009740500000000001
+ },
+ "300-125": {
+  "named": [
+   "8m"
+  ],
+  "tiles": [
+   "8m"
+  ],
+  "reason": "The comment says discarding 8m is the widest option, but it risks a tanki wait if manzu completes first. It treats 8m as the alternative to the book answer 4m.",
+  "model": "sonnet",
+  "cost_usd": 0.009032499999999999
+ },
+ "nanikiru-609": {
+  "named": [
+   "4p",
+   "5p",
+   "6p",
+   "7p"
+  ],
+  "tiles": [],
+  "reason": "The comment names 4p5p6p7p only as a strong shape to keep (\"keep the strong shapes and drop the weak taatsu\"). It proposes no discard among those tiles as an alternative to 4s.",
+  "model": "sonnet",
+  "cost_usd": 0.0117425
+ },
+ "301-204": {
+  "named": [
+   "6s",
+   "5s",
+   "4s",
+   "7s"
+  ],
+  "tiles": [
+   "5s"
+  ],
+  "reason": "The comment names \"3s5s\" as the pair of cuts being compared. 3s is the book answer and 5s is the alternative. 6s, 4s and 7s are not discussed as discards.",
+  "model": "sonnet",
+  "cost_usd": 0.013318499999999999
+ },
+ "301-230": {
+  "named": [
+   "0m"
+  ],
+  "tiles": [
+   "0m"
+  ],
+  "reason": "The comment says the floating 0m (red 5m) is very strong. It also says breaking tenpai with an instant riichi for 2600 isn't bad. So 0m is the tile the comment treats as an alternative discard to 9p. The comment's reasoning is that the floating red 5m is too valuable to discard. The book prefers 9p, which keeps the 0m and goes for a ryanmen tenpai with 6 tiles.",
+  "model": "sonnet",
+  "cost_usd": 0.0098265
+ },
+ "nanikiru-3560": {
+  "named": [
+   "3p",
+   "6p"
+  ],
+  "tiles": [
+   "3p",
+   "6p"
+  ],
+  "reason": "The comment says discarding \"3p6p\" gives a 1-shanten for ittsuu. The hand has 1m2m3m 4m4m 6m7m 9m and 2p2p 3p4p 0p (red 5p), with 6p drawn. Ittsuu in manzu would need 456m and 789m, so that doesn't fit here. The ittsuu must be in pinzu: 123p, 456p, 789p. Discarding 3p or 6p both keep a 1-shanten that aims at ittsuu. The comment names both as alternatives to 9m.",
+  "model": "sonnet",
+  "cost_usd": 0.010224500000000001
+ },
+ "301-95": {
+  "named": [
+   "4m",
+   "5m"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 4m only as a tsumo tile that fails to give ryanmen tenpai, and 5m only as part of the 2m5m chi/wait. Neither is discussed as an alternative discard to 7p.",
+  "model": "sonnet",
+  "cost_usd": 0.0151905
+ },
+ "nanikiru-3562": {
+  "named": [
+   "5z"
+  ],
+  "tiles": [
+   "5z"
+  ],
+  "reason": "The comment says to discard 4p to keep both ittsuu and the 5z atozuke option open. The 5z pair is the atozuke option it wants to keep, so discarding 5z would give that up. That makes 5z a competing candidate the comment is arguing against. It treats 5z as an alternative discard to 4p.",
+  "model": "sonnet",
+  "cost_usd": 0.0092605
+ },
+ "301-290": {
+  "named": [
+   "0s"
+  ],
+  "tiles": [
+   "0s"
+  ],
+  "reason": "The comment says the 123 sanshoku (1s-2s-3s with 1m-2m-3m and 1p-2p-3p) is visible, but going for it would mean discarding 0s (the red 5s). So 0s is the alternative discard it mentions. The book rejects it and prefers 1s because the pinzu shape is easy to extend and improve.",
+  "model": "sonnet",
+  "cost_usd": 0.0094125
+ },
+ "301-4": {
+  "named": [
+   "8m",
+   "7m"
+  ],
+  "tiles": [],
+  "reason": "The comment explains why 5p is right: it fixes the ryanmen, which makes pinfu easy, and the manzu shape then accepts 3 tiles. It writes \"5m8m, 7m\" as those accepted tiles, not as other discards. So neither 8m nor 7m is presented as an alternative to 5p.",
+  "model": "sonnet",
+  "cost_usd": 0.0136825
+ },
+ "300-32": {
+  "named": [
+   "8p"
+  ],
+  "tiles": [],
+  "reason": "The comment says 8p is the dora (indicator 8p makes 9p dora, so actually 9p is dora). Still, the comment mentions that if 8p is drawn, we would have to discard the dora, which is unlikely. So 8p is the tile whose draw would force a dora discard. It is not really an alternative discard to 3m. The comment treats no named tile as an alternative discard, since it only mentions 8p as a possible later draw.",
+  "model": "sonnet",
+  "cost_usd": 0.0097125
+ },
+ "301-267": {
+  "named": [
+   "2p"
+  ],
+  "tiles": [
+   "2p"
+  ],
+  "reason": "The comment says \"I want to get a head, so I'll keep 2p.\" This means 2p is the tile it considers discarding as an alternative to 2s, and it decides to keep it. The reason given is that drawing 3p would make 2p-3p-4p-0p (2345p), four consecutive tiles that form a shape which gives a head easily.",
+  "model": "sonnet",
+  "cost_usd": 0.0094205
+ },
+ "nanikiru-607": {
+  "named": [
+   "0p"
+  ],
+  "tiles": [],
+  "reason": "The comment says 0p is a strong floating tile that raises the score, so it should be kept and not discarded from 2-shanten. The book answer is 1m, a weak tile. The comment names 0p only as the tile not to discard, so it is not an alternative discard to 1m. It is the tempting wrong choice.",
+  "model": "sonnet",
+  "cost_usd": 0.0093125
+ },
+ "nanikiru-3413": {
+  "named": [
+   "0s",
+   "2m",
+   "3m"
+  ],
+  "tiles": [
+   "0s"
+  ],
+  "reason": "The comment says discarding 0s would keep tenpai but leave a yakuless bad shape, so 0s is the only named alternative to 4m. 2m and 3m appear only as tiles to draw after discarding 4m.",
+  "model": "sonnet",
+  "cost_usd": 0.0126725
+ },
+ "nanikiru-1103": {
+  "named": [
+   "7p"
+  ],
+  "tiles": [
+   "7p"
+  ],
+  "reason": "The comment says to discard 6p so that 7p is fixed as the pair. That makes the 7p pair the thing being compared. The alternative it implies is discarding 7p, which would keep the 6p-7p shape, so 7p is the named alternative to 6p.",
+  "model": "sonnet",
+  "cost_usd": 0.009116500000000001
+ },
+ "300-172": {
+  "named": [
+   "4s"
+  ],
+  "tiles": [
+   "4s"
+  ],
+  "reason": "The comment says discarding 4s makes it hard to make a head from the remaining shapes. That makes 4s the alternative discard the comment considers and rejects. The book instead discards 8s, which keeps the 44s pair as the head.",
+  "model": "sonnet",
+  "cost_usd": 0.0092245
+ },
+ "301-240": {
+  "named": [
+   "7p"
+  ],
+  "tiles": [
+   "7p"
+  ],
+  "reason": "The only named tile is 7p. The comment weighs it against 8p. Cutting 7p would keep 7p 8p and draws of 6p, but the comment prefers 3p/4p draws for the 234 sanshoku. It also says two blocks are hard to make near the 7p triplet, so it cuts 8p.",
+  "model": "sonnet",
+  "cost_usd": 0.0118465
+ },
+ "nanikiru-1107": {
+  "named": [
+   "1m"
+  ],
+  "tiles": [
+   "1m"
+  ],
+  "reason": "The comment says to fix the pair so the 1m dora isn't discarded. That means the alternative discard it has in mind is 1m, which would break the 1m pair (the dora). The book answer is 3m, which keeps the 1m pair intact.",
+  "model": "sonnet",
+  "cost_usd": 0.0089885
+ },
+ "nanikiru-1501": {
+  "named": [
+   "5m"
+  ],
+  "tiles": [
+   "5m"
+  ],
+  "reason": "The comment says to discard 3m so that 5m is fixed as the pair. The hand has 3m 3m 4m 0m 5m 5m, and 5m is the only named tile. Fixing 5m as the pair means keeping both 5m (0m and 5m) as the pair and not breaking them up. Discarding a 5m would be the competing choice, since it would give up that pair. So the comment treats a 5m discard as the alternative to 3m.",
+  "model": "sonnet",
+  "cost_usd": 0.0096125
+ },
+ "nanikiru-1401": {
+  "named": [
+   "2m"
+  ],
+  "tiles": [
+   "2m"
+  ],
+  "reason": "The comment says discarding 3m fixes 2m as the pair, so the dora 2m (indicator 1m) stays in the hand. That makes 2m the alternative the comment compares against. Discarding 2m would break up the 2m triplet or pair and let the dora leave the hand. So the comment treats 2m as the alternative discard to 3m.",
+  "model": "sonnet",
+  "cost_usd": 0.009348500000000001
+ },
+ "300-223": {
+  "named": [
+   "1z"
+  ],
+  "tiles": [],
+  "reason": "The comment says the hand relies on the 1z pair, so 1z is kept as a block. It treats 2s as the discard that leaves 5 blocks, with no mention of 1z as an alternative.",
+  "model": "sonnet",
+  "cost_usd": 0.0107545
+ },
+ "301-269": {
+  "named": [
+   "6m",
+   "7m",
+   "8m"
+  ],
+  "tiles": [],
+  "reason": "The comment says to cut the weakest penchan (8s9s, so discard 9s) and not to touch the 6m6m7m8m aryanmen shape. It names no alternative among 6m, 7m or 8m.",
+  "model": "sonnet",
+  "cost_usd": 0.0119405
+ },
+ "300-79": {
+  "named": [
+   "5p"
+  ],
+  "tiles": [
+   "5p"
+  ],
+  "reason": "The comment's sanshoku line, which needs a draw of 2p or 5p before tenpai and then a win on 5s, is the alternative to 7m. It involves discarding 5p. The book rejects it as too hard to complete and plays 7m for maximum acceptance.",
+  "model": "sonnet",
+  "cost_usd": 0.015338499999999998
+ },
+ "nanikiru-1101": {
+  "named": [
+   "5s"
+  ],
+  "tiles": [
+   "5s"
+  ],
+  "reason": "The comment says discarding 6s fixes the 5s (0s+5s) as the pair. The alternative is to discard a 5s and keep the 6s, which breaks that pair.",
+  "model": "sonnet",
+  "cost_usd": 0.0112045
+ },
+ "300-190": {
+  "named": [
+   "8m"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 8m only as the dora that the hand keeps, not as a discard to compare with 5p. The \"other options\" it refers to are unnamed, so no named tile is an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0115625
+ },
+ "301-202": {
+  "named": [
+   "9p"
+  ],
+  "tiles": [
+   "9p"
+  ],
+  "reason": "The comment says the digital player \"fixed the pair and cut dora 9p\". It argues that this gives up ittsu and the dora, so it is worse than the book answer, 8p. The only alternative it treats as a discard is 9p.",
+  "model": "sonnet",
+  "cost_usd": 0.0094265
+ },
+ "301-21": {
+  "named": [
+   "3p"
+  ],
+  "tiles": [],
+  "reason": "The comment only recommends 2s (keeping the 345 sanshoku and the bulging 3p-3p-5p-6p-7p-8p shape, expecting 3p/4p draws). It never offers 3p as an alternative discard; it argues for keeping the 3p tiles.",
+  "model": "sonnet",
+  "cost_usd": 0.0122005
+ },
+ "301-215": {
+  "named": [
+   "7m",
+   "8m"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 7m/8m only as a future cut after drawing 7p (from 7m7m8m8m, for perfect iishanten). They are not presented as alternatives to 3z now. The only alternative it discusses is touching pinzu, which it rejects.",
+  "model": "sonnet",
+  "cost_usd": 0.012666499999999999
+ },
+ "300-50": {
+  "named": [
+   "5p",
+   "6p"
+  ],
+  "tiles": [
+   "5p",
+   "6p"
+  ],
+  "reason": "The comment says that aiming for 234 sanshoku would mean dropping the 5p6p ryanmen. It rejects that plan (\"we should give up on 234 sanshoku\") and drops the weakest joint, 2m, instead. So 5p and 6p are named as the alternative discard. The comment treats them as the pair, and it doesn't pick one of the two.",
+  "model": "sonnet",
+  "cost_usd": 0.0096805
+ },
+ "301-29": {
+  "named": [
+   "2p",
+   "3p"
+  ],
+  "tiles": [
+   "2p",
+   "3p"
+  ],
+  "reason": "The comment discusses the 1p1p2p3p shape and says that drawing 2p or 3p would give an iipeikou with a bad kanchan or penchan wait. It says that cutting 1p avoids that bad-shape tenpai. The comment treats 2p and 3p as the alternative discards, since keeping 1p1p2p3p leads to that outcome. Cutting 2p or 3p would break the iipeikou-capable shape.",
+  "model": "sonnet",
+  "cost_usd": 0.0101285
+ },
+ "301-187": {
+  "named": [
+   "3m",
+   "5p"
+  ],
+  "tiles": [
+   "3m"
+  ],
+  "reason": "The comment names 3m as the alternative discard. It says 3m gives the maximum acceptance but leaves a bad pinzu shape, so the book prefers 4s. 5p appears only as a tile to draw (\"Drawing either 5p or 8p gives you a perfect iishanten\"). It isn't offered as a discard.",
+  "model": "sonnet",
+  "cost_usd": 0.011256500000000001
+ },
+ "nanikiru-2006": {
+  "named": [
+   "1m"
+  ],
+  "tiles": [
+   "1m"
+  ],
+  "reason": "The comment says 6p is discarded for maximum ukeire. It then says that after drawing 2p5p, discarding 1m gives tenpai on 2p5p. So 1m is the alternative discard that the comment compares with 6p.",
+  "model": "sonnet",
+  "cost_usd": 0.0091025
+ },
+ "nanikiru-3437": {
+  "named": [
+   "4m"
+  ],
+  "tiles": [],
+  "reason": "The comment only says to discard 1s and riichi for the 1m4m7m pinfu wait with takame iipeikou. It names no alternative discard, and 4m is not mentioned.",
+  "model": "sonnet",
+  "cost_usd": 0.0115605
+ },
+ "300-228": {
+  "named": [
+   "5m",
+   "3s"
+  ],
+  "tiles": [
+   "5m",
+   "3s"
+  ],
+  "reason": "The comment says the choice is between 5m, 4p and 3s. Both 5m and 3s are named as alternatives to the book answer 4p, and the comment picks 4p after considering aka and final shape.",
+  "model": "sonnet",
+  "cost_usd": 0.0092685
+ },
+ "nanikiru-3312": {
+  "named": [
+   "4p",
+   "5p"
+  ],
+  "tiles": [],
+  "reason": "The comment recommends 2p and mentions 4p and 5p only as winning tiles (4p for tanyao iipeikou, 5p-8p for tanpin with takame iipeikou), not as competing discards.",
+  "model": "sonnet",
+  "cost_usd": 0.012504499999999998
+ },
+ "301-295": {
+  "named": [
+   "6p",
+   "6s"
+  ],
+  "tiles": [
+   "6p",
+   "6s"
+  ],
+  "reason": "The comment says there are 3 choices for the head (6m, 6p, 6s) when moving forward with 3 pairs (toitsu). It treats both 6p and 6s as alternatives to the book answer 6m, and it recommends 6m because it fixes the suji of the triplet as the head.",
+  "model": "sonnet",
+  "cost_usd": 0.0095225
+ },
+ "nanikiru-3574": {
+  "named": [
+   "1z"
+  ],
+  "tiles": [],
+  "reason": "The comment says to discard 2m so the hand can reach tenpai with a yaku, either through 456 sanshoku or a 1z triplet. Keeping 1z is part of that plan, so 1z isn't an alternative discard. The only named tile is 1z, and the comment doesn't present it as a competing discard to 2m.",
+  "model": "sonnet",
+  "cost_usd": 0.0093085
+ },
+ "nanikiru-3566": {
+  "named": [
+   "2s",
+   "1s",
+   "4s"
+  ],
+  "tiles": [
+   "2s"
+  ],
+  "reason": "The comment says \"Discard 5s instead of 2s\", so 2s is the only named tile offered as an alternative discard. 1s and 4s are mentioned only as draws (1s4s) that would produce iipeikou.",
+  "model": "sonnet",
+  "cost_usd": 0.0119245
+ },
+ "nanikiru-204": {
+  "named": [
+   "1m"
+  ],
+  "tiles": [
+   "1m"
+  ],
+  "reason": "The comment says that keeping 2p and drawing 3p would make a ryanmen. Even so, the hand is far from winning. So it keeps the 1m dora to aim for a high-scoring hand. That makes 1m the alternative discard to 2p. The comment considers discarding 1m and rejects it in favor of 2p.",
+  "model": "sonnet",
+  "cost_usd": 0.0093705
+ },
+ "300-196": {
+  "named": [
+   "5p"
+  ],
+  "tiles": [
+   "5p"
+  ],
+  "reason": "The comment says that drawing 7p also gives sanshoku, besides drawing 5p. So the book wants to keep the 3p4p + 5p6p shape that waits on 5p and 7p. The only named alternative is 5p, which is the tile that might be discarded instead of 6m. The comment treats 5p as the tempting alternative discard, and the book answer 6m keeps both 5p and 7p as sanshoku draws.",
+  "model": "sonnet",
+  "cost_usd": 0.0096425
+ },
+ "nanikiru-1125": {
+  "named": [
+   "3p"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 3p only as the dora to keep and improve into a triplet after discarding 7m. It doesn't offer 3p as an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0131405
+ },
+ "301-196": {
+  "named": [
+   "9p"
+  ],
+  "tiles": [
+   "9p"
+  ],
+  "reason": "The comment treats cutting 9p, to go for sanshoku, as the alternative to 8p. It rejects that route because the wait is bad and it loses too many tiles to wait on.",
+  "model": "sonnet",
+  "cost_usd": 0.0091205
+ },
+ "300-121": {
+  "named": [
+   "3m"
+  ],
+  "tiles": [
+   "3m"
+  ],
+  "reason": "The comment says the manzu shape (1m 2m 2m 3m 4m 6m) is a ryanmen/kanchan-like shape attached to a terminal that can accept 3m5m. It points to the manzu area, so discarding 3m is the alternative that the comment weighs against 5p. That discard keeps 1 shanten. The book still prefers 5p.",
+  "model": "sonnet",
+  "cost_usd": 0.0094725
+ },
+ "nanikiru-606": {
+  "named": [
+   "6s"
+  ],
+  "tiles": [],
+  "reason": "The comment names 6s only as a tile to keep (\"Discard the penchan to keep the 6s\"). It doesn't offer 6s as an alternative discard to 1m. The 1m-2m penchan is the weak taatsu to cut.",
+  "model": "sonnet",
+  "cost_usd": 0.0101925
+ },
+ "nanikiru-2209": {
+  "named": [
+   "8m"
+  ],
+  "tiles": [
+   "8m"
+  ],
+  "reason": "The comment recommends discarding 7s. It names 8m as the alternative, which keeps both the 456m and 567m sanshoku possibilities. The comment says this alternative significantly reduces ukeire and is suboptimal.",
+  "model": "sonnet",
+  "cost_usd": 0.009150499999999999
+ },
+ "nanikiru-3524": {
+  "named": [
+   "4m",
+   "5s"
+  ],
+  "tiles": [
+   "4m"
+  ],
+  "reason": "The comment says discarding 6m fixes 4m as the pair, so the alternative is discarding a 4m to keep 4m6m for a kanchan 5m sanshoku. 5s only appears as a winning tile in the 5s8s wait, not as a discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0136205
+ },
+ "300-4": {
+  "named": [
+   "6p"
+  ],
+  "tiles": [
+   "6p"
+  ],
+  "reason": "The comment says the pinzu shape (4p 5p 5p 6p 7p 9p) is a ryanmen plus kanchan waiting on 3p6p8p, and that you should keep whichever shape is more likely to become pinfu. That makes 6p the alternative discard. Discarding 6p leaves 4p5p 5p 7p 9p, which changes the pinzu shape. The book still prefers 5s.",
+  "model": "sonnet",
+  "cost_usd": 0.0096525
+ },
+ "301-78": {
+  "named": [
+   "3p",
+   "6p"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 3p and 6p only as pair (head) candidates that stay in the hand, in the line about pinfu tenpai after drawing 2p or 7p. It doesn't present either as a discard instead of 7s.",
+  "model": "sonnet",
+  "cost_usd": 0.0143205
+ },
+ "300-240": {
+  "named": [
+   "4s",
+   "2s",
+   "6s"
+  ],
+  "tiles": [
+   "4s"
+  ],
+  "reason": "The comment says discarding 4s from the 2s2s4s4s6s6s flying pairs shape is flexible, but 2m is stronger. It adds that after the hand advances a step, 4s can still be discarded, and that both choices would be kanchan. The only souzu tile it names as an alternative discard is 4s. Discarding from souzu is the move it says others likely choose.",
+  "model": "sonnet",
+  "cost_usd": 0.010014499999999999
+ },
+ "300-88": {
+  "named": [
+   "4p"
+  ],
+  "tiles": [
+   "4p"
+  ],
+  "reason": "The comment says \"Do not discard dora\", and the dora is 4p. So 4p is the tile the comment names as an alternative discard to 1s, and it rejects discarding it. Keeping 4p supports the dora head and ittsuu (1-9p).",
+  "model": "sonnet",
+  "cost_usd": 0.0091545
+ },
+ "301-252": {
+  "named": [
+   "6s"
+  ],
+  "tiles": [
+   "6s"
+  ],
+  "reason": "The comment says that if you draw 6s, you can riichi the 8s kanchan. That makes 6s a tile it treats as a different discard from 9m. The comment's other case is drawing 8s, which isn't a named choice.",
+  "model": "sonnet",
+  "cost_usd": 0.0090205
+ },
+ "nanikiru-2300": {
+  "named": [
+   "2s",
+   "3s",
+   "4s",
+   "7p",
+   "8p"
+  ],
+  "tiles": [
+   "7p",
+   "8p"
+  ],
+  "reason": "The comment says to lock in the 7p8p9p mentsu and leave pair-making to the sou block. The implied alternative is keeping the 9p pair by discarding 7p or 8p, which it rejects. The sou tiles 2s, 3s and 4s are kept as part of the pair-forming block.",
+  "model": "sonnet",
+  "cost_usd": 0.0147505
+ },
+ "301-26": {
+  "named": [
+   "2p",
+   "3p",
+   "4p"
+  ],
+  "tiles": [
+   "4p"
+  ],
+  "reason": "The comment treats 1234p as a sequence plus a floating tile. The alternative to discarding 1p is discarding 4p, which keeps 123p. This is inferred, since the comment doesn't name a tile. Its penchan 1p2p worry only applies if 1p stays in the hand.",
+  "model": "sonnet",
+  "cost_usd": 0.015368499999999998
+ },
+ "301-155": {
+  "named": [
+   "3p",
+   "5p",
+   "6p",
+   "7p"
+  ],
+  "tiles": [
+   "3p"
+  ],
+  "reason": "The comment weighs two ways to break the 1p3p kanchan. Cutting 1p is the \"outside\" cut: 2p is lost, but 4p is still accepted with 3p kept. The only other option it implies is discarding 3p. It never treats 5p, 6p or 7p as alternatives.",
+  "model": "sonnet",
+  "cost_usd": 0.014600499999999999
+ },
+ "nanikiru-3517": {
+  "named": [
+   "4m"
+  ],
+  "tiles": [],
+  "reason": "The comment says to discard 2m to fix 4m as the pair. That makes 4m the tile being kept, not an alternative discard, so no named tile qualifies.",
+  "model": "sonnet",
+  "cost_usd": 0.012406499999999999
+ },
+ "300-134": {
+  "named": [
+   "5m"
+  ],
+  "tiles": [],
+  "reason": "The comment backs 6s for the largest acceptance and for being able to take the dora 5m. The 0m it mentions is the red 5m, which it names as a tile to draw and not miss. It never presents 5m as a discard candidate.",
+  "model": "sonnet",
+  "cost_usd": 0.012624499999999999
+ },
+ "nanikiru-707": {
+  "named": [
+   "6p",
+   "3s"
+  ],
+  "tiles": [
+   "6p",
+   "3s"
+  ],
+  "reason": "The comment says \"Discarding 6p3s would leave you at 2-shanten\", so it treats both 6p and 3s as the alternative discards. These keep the hand at 2-shanten. The book prefers 9m, which goes back to 3-shanten, because it aims for tanyao or the 234 sanshoku.",
+  "model": "sonnet",
+  "cost_usd": 0.009386499999999999
+ },
+ "300-43": {
+  "named": [
+   "5s"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 5s only as a tile to draw for sanankou (the 5s pair becoming a triplet), not as a competing discard. The only discard it discusses is 3s, because 3s gets in the way of sanankou. So none of the named tiles is treated as an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0118985
+ },
+ "300-146": {
+  "named": [
+   "4p"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 4p (dora) only as a tile that is kept and used (along with the aka 5p) if drawn after discarding 7s. It never presents 4p as an alternative discard to 7s.",
+  "model": "sonnet",
+  "cost_usd": 0.013972499999999999
+ },
+ "301-281": {
+  "named": [
+   "3m",
+   "5m"
+  ],
+  "tiles": [],
+  "reason": "The comment recommends only 2m. It says to drop 2m so tanyao is confirmed, and it says 4m can still be used in the 3m4m5m shape. That means 3m and 5m are tiles to keep, as the pieces of that shape. It names no other discard candidates, so neither 3m nor 5m is treated as an alternative.",
+  "model": "sonnet",
+  "cost_usd": 0.014404499999999999
+ },
+ "nanikiru-1306": {
+  "named": [
+   "3m",
+   "6s"
+  ],
+  "tiles": [
+   "6s"
+  ],
+  "reason": "The comment says discarding 2m fixes 3m as the pair, and that its ukeire is one more than discarding 6s. So 6s is the named alternative it compares against. 3m is the tile that becomes the pair, not a discard alternative. The comment doesn't name 3m as a competing discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0093025
+ },
+ "nanikiru-1120": {
+  "named": [
+   "2m"
+  ],
+  "tiles": [
+   "2m"
+  ],
+  "reason": "The comment says to discard 4m so that 2m stays as the pair. That sets up 2m as the alternative discard, which would break the 22m pair and leave 44m as the pair. The comment rejects that option, but 2m is the only named tile it compares against 4m.",
+  "model": "sonnet",
+  "cost_usd": 0.011730499999999998
+ },
+ "nanikiru-3563": {
+  "named": [
+   "0m"
+  ],
+  "tiles": [
+   "0m"
+  ],
+  "reason": "The comment says that discarding the 0m (red 5m) would leave a hand with no yaku and no dora. It treats 0m as the alternative discard to 8m. Discarding 8m keeps the 0m and gives a kanchan wait on 6m.",
+  "model": "sonnet",
+  "cost_usd": 0.0091545
+ },
+ "nanikiru-603": {
+  "named": [
+   "7m"
+  ],
+  "tiles": [
+   "7m"
+  ],
+  "reason": "The comment says discarding 7m would leave you without a pair if you draw 5p. That makes 7m the alternative discard it rejects in favor of 3m, which keeps the three pairs (7m, 4p, 6p).",
+  "model": "sonnet",
+  "cost_usd": 0.0089785
+ },
+ "301-286": {
+  "named": [
+   "6m"
+  ],
+  "tiles": [],
+  "reason": "The comment names 6m only as a waiting tile (4m6m9m), not as a discard candidate. The alternative it discusses is keeping 8p.",
+  "model": "sonnet",
+  "cost_usd": 0.012140499999999999
+ },
+ "301-297": {
+  "named": [
+   "0s"
+  ],
+  "tiles": [],
+  "reason": "The comment names 0s only as the tile a future 3s will connect to, so it is kept. The recommended discard is 2s, dropping the 1s2s penchan from the inside. 0s is not offered as an alternative.",
+  "model": "sonnet",
+  "cost_usd": 0.011644499999999999
+ },
+ "nanikiru-3628": {
+  "named": [
+   "2s"
+  ],
+  "tiles": [],
+  "reason": "The comment only discusses discarding 6p. 2s appears as a draw (drawing 2s gives iipeikou tenpai), not as a discard candidate.",
+  "model": "sonnet",
+  "cost_usd": 0.0115365
+ },
+ "nanikiru-3317": {
+  "named": [
+   "4m",
+   "7m"
+  ],
+  "tiles": [],
+  "reason": "The comment's 4m and 7m are the resulting waits (4m/7m ron or tsumo) after discarding 3m and declaring riichi. They are not offered as alternative discards.",
+  "model": "sonnet",
+  "cost_usd": 0.0157305
+ },
+ "300-277": {
+  "named": [
+   "5p",
+   "1p"
+  ],
+  "tiles": [],
+  "reason": "The comment names 2m as the discard, and it mentions the dora 1p only as a tile to keep. It says we can use the dora 1p if we draw it into a pair, so 1p is a tile to hold, not a discard alternative. The comment never mentions 5p as a discard. It only lists 5p as part of the 2p5p8p wait. So neither named tile is treated as an alternative discard to 2m.",
+  "model": "sonnet",
+  "cost_usd": 0.0096545
+ },
+ "300-126": {
+  "named": [
+   "6m",
+   "7m",
+   "6p",
+   "7p"
+  ],
+  "tiles": [],
+  "reason": "The comment names 6m, 7m, 6p and 7p only as tiles to draw. Drawing any of them and pairing it gives a ryanmen tenpai (4 types, 12 tiles). It doesn't present any of them as an alternative discard to 4s. The alternative it weighs is the unconfirmed sanshoku, and it doesn't say which tile that line would discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0182031
+ },
+ "300-15": {
+  "named": [
+   "0m",
+   "7m",
+   "5s"
+  ],
+  "tiles": [
+   "5s"
+  ],
+  "reason": "The comment says the 0m7m kanchan is weak and we should assume we will call, so it doesn't treat 7m or 0m as a discard. It names 5s as the alternative to 8s: \"fix a group in souzu ... by cutting either 5s or 8s\". It then prefers 8s because 567 sanshoku stays possible and drawing 4s extends the shape.",
+  "model": "sonnet",
+  "cost_usd": 0.0099465
+ },
+ "nanikiru-3205": {
+  "named": [
+   "5s"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 5s only as a draw that would give iipeikou after discarding 8p. It doesn't suggest discarding 5s, so no named tile is an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.010614499999999999
+ },
+ "300-27": {
+  "named": [
+   "6m"
+  ],
+  "tiles": [
+   "6m"
+  ],
+  "reason": "The comment names 6m (drawing 6m gives iipeikou) as a tempting but kanchan-based option. It says to leave the messy manzu shapes alone and fix the souzu ryanmen by discarding 6s. So 6m is the alternative the comment treats as inferior to 6s.",
+  "model": "sonnet",
+  "cost_usd": 0.0095665
+ },
+ "301-96": {
+  "named": [
+   "4p"
+  ],
+  "tiles": [
+   "4p"
+  ],
+  "reason": "The comment says the 4p cut is a half-hearted play. It keeps four pairs (22m, 88m, 77p, 88p) for chiitoitsu, so the comment treats it as an alternative to the 7p discard, which builds a 3-sided wait on the pinzu.",
+  "model": "sonnet",
+  "cost_usd": 0.0092405
+ },
+ "301-147": {
+  "named": [
+   "0s",
+   "6s",
+   "4p",
+   "1m"
+  ],
+  "tiles": [
+   "4p"
+  ],
+  "reason": "The comment says \"I want to treat either 4p or 9p as floating tiles,\" so 4p is the alternative to 9p. It keeps the souzu for their improvements. It also says drawing 4p gives tanyao when dropping the 1m head, but that is a point about the draw, not a discard alternative.",
+  "model": "sonnet",
+  "cost_usd": 0.0097285
+ },
+ "301-262": {
+  "named": [
+   "2s"
+  ],
+  "tiles": [
+   "2s"
+  ],
+  "reason": "The comment says you can also pon on 2s to get a ryanmen wart. This means it treats discarding 2s as an alternative to 3m. The 2s discard breaks the triplet and leaves a pair or a single 2s. The comment mentions 2s only as a pon target, so it is not clearly an alternative discard. It does talk about the 2s in the context of the hand's shape. I take the named 2s as the alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.009714500000000001
+ },
+ "nanikiru-406": {
+  "named": [
+   "4s",
+   "5s"
+  ],
+  "tiles": [
+   "4s",
+   "5s"
+  ],
+  "reason": "The comment says to drop the kanchan (7m9m, so 9m) because the hand has too many taatsu. It mentions the 4s4s5s5s portion as a nido-uke for 3s6s, which means keeping both 4s and 5s. It then says to prioritize the ryanmen over the kanchan. So 4s and 5s are the alternatives it considers, because discarding either would break the 4s4s5s5s shape. It rejects both in favor of 9m.",
+  "model": "sonnet",
+  "cost_usd": 0.0099765
+ },
+ "301-124": {
+  "named": [
+   "0m"
+  ],
+  "tiles": [],
+  "reason": "The comment keeps the manzu shape (waiting on 2m5m7m), which includes the red 5m (0m). It cuts the 4z pair because honors prevent tanyao. 0m is not an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.013170499999999998
+ },
+ "nanikiru-1019": {
+  "named": [
+   "3m"
+  ],
+  "tiles": [],
+  "reason": "The comment only names 3m, and it names it as the tile to draw, not as an alternative discard. Discarding 1m leaves 2m 2m 3m 4m 4m 5m. Drawing 3m then gives 234m + 234m + 2m 4m 5m... in the book's reading, that completes iipeikou. Discarding 3m is not the comment's alternative. So the comment treats no named tile as an alternative discard to 1m.",
+  "model": "sonnet",
+  "cost_usd": 0.0095825
+ },
+ "300-206": {
+  "named": [
+   "7z"
+  ],
+  "tiles": [
+   "7z"
+  ],
+  "reason": "The comment says to consider the shape as if 7z (the red dragon pair) had been called. That means it treats 7z as the alternative discard to 5p. Discarding 7z would break the pair and keep the complicated pinzu shape. The book prefers 5p, which fixes the pinzu shape and leaves the 8s kanchan for an insta-riichi.",
+  "model": "sonnet",
+  "cost_usd": 0.0096905
+ },
+ "300-287": {
+  "named": [
+   "1p",
+   "4p"
+  ],
+  "tiles": [
+   "1p"
+  ],
+  "reason": "The comment says the widest choices are discarding 1p or 5p. The only named tile other than 5p that it offers as an alternative is 1p. It mentions 4p only in the \"1p4p7p\" wait, and that isn't a discard option.",
+  "model": "sonnet",
+  "cost_usd": 0.009204500000000001
+ },
+ "301-149": {
+  "named": [
+   "7s"
+  ],
+  "tiles": [
+   "7s"
+  ],
+  "reason": "The comment says to avoid the 7s penchan riichi. That means discarding 7s is the alternative it has in mind. Discarding 7s would leave 6s 8s 8s 9s, and the comment wants to avoid a riichi that ends up waiting on the 7s penchan. So it treats 7s as an alternative discard to 3m, and the book rejects it.",
+  "model": "sonnet",
+  "cost_usd": 0.0094845
+ },
+ "301-231": {
+  "named": [
+   "1p"
+  ],
+  "tiles": [
+   "1p"
+  ],
+  "reason": "The comment says it would be extremely difficult to score more than 5200 without using the dora 1p. That treats discarding 1p as an alternative to 2m, and it rejects that alternative because it gives up the dora. The book's choice is to keep 1p and discard 2m.",
+  "model": "sonnet",
+  "cost_usd": 0.0092205
+ },
+ "300-232": {
+  "named": [
+   "4s",
+   "5s"
+  ],
+  "tiles": [
+   "4s",
+   "5s"
+  ],
+  "reason": "The comment says \"don't cut 4s or 5s\", so it names both as alternative discards to 1m and rejects both. The book answer is to cut the penchan 1m.",
+  "model": "sonnet",
+  "cost_usd": 0.0111545
+ },
+ "nanikiru-300": {
+  "named": [
+   "9m"
+  ],
+  "tiles": [
+   "9m"
+  ],
+  "reason": "The comment says that if you draw 3m next, you should discard 9m instead of 1m. That keeps the furiten ryanmen, so 9m is named as the alternative discard to 1m in that case.",
+  "model": "sonnet",
+  "cost_usd": 0.009062500000000001
+ },
+ "301-20": {
+  "named": [
+   "3p"
+  ],
+  "tiles": [
+   "3p"
+  ],
+  "reason": "The comment treats cutting a 3p, which breaks the pair (head) in pinzu, as the alternative to 8p. It says it's better not to mess with the head, and that 3p would leave a worse pinzu acceptance because the 3p pair is already used as the head.",
+  "model": "sonnet",
+  "cost_usd": 0.0095745
+ },
+ "nanikiru-1301": {
+  "named": [
+   "4m",
+   "6s"
+  ],
+  "tiles": [
+   "6s"
+  ],
+  "reason": "The comment says the ukeire is the same as discarding 6s, so 6s is the alternative discard it compares with 5m. 4m is only named as the tile that becomes the pair if 5m goes. It isn't offered as a discard.",
+  "model": "sonnet",
+  "cost_usd": 0.009978500000000001
+ },
+ "300-189": {
+  "named": [
+   "7s"
+  ],
+  "tiles": [
+   "7s"
+  ],
+  "reason": "The comment says that \"cutting from souzu\" is the alternative to 1p. 7s is the dora indicator and gives an unpleasant shape. It names 7s as the tile that would be cut from souzu, and the wait would likely be the dora-indicator kanchan on 7s. The book prefers 1p because it gives much better acceptance.",
+  "model": "sonnet",
+  "cost_usd": 0.0096525
+ },
+ "301-156": {
+  "named": [
+   "6p"
+  ],
+  "tiles": [
+   "6p"
+  ],
+  "reason": "The comment says instant riichi is also acceptable, with 4p6p draws mentioned. That points to discarding 6p as the alternative to 7s. The book still prefers 7s to fix the souzu ryanmen.",
+  "model": "sonnet",
+  "cost_usd": 0.0182685
+ },
+ "300-113": {
+  "named": [
+   "6p",
+   "7p"
+  ],
+  "tiles": [
+   "7p"
+  ],
+  "reason": "The comment aims for a 5p8p wait, which needs 6p7p. Discarding 6p would break that shape, so the competing alternative is discarding a 7p. The book prefers 3m because keeping all of 6777p also lets the 4th 7p bring tenpai.",
+  "model": "sonnet",
+  "cost_usd": 0.0203605
+ },
+ "301-159": {
+  "named": [
+   "5p",
+   "6p",
+   "4p"
+  ],
+  "tiles": [
+   "5p",
+   "6p"
+  ],
+  "reason": "The comment says the max-acceptance iishanten play is cutting 5p or 6p, and recommends 2s instead to aim for a ryanmen wait with better tsumo and iipeikou chances. 4p is not named as a discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0123185
+ },
+ "301-18": {
+  "named": [
+   "2p"
+  ],
+  "tiles": [
+   "2p"
+  ],
+  "reason": "The comment says the choice is between 2p and 3p. 2p is the alternative discard, and 3p is correct because it keeps the pinfu-capable shape.",
+  "model": "sonnet",
+  "cost_usd": 0.0088225
+ },
+ "nanikiru-3611": {
+  "named": [
+   "6s"
+  ],
+  "tiles": [
+   "6s"
+  ],
+  "reason": "The comment says to discard 9p, which is dora, to fix the tanyao yaku. It then says that if you draw 2p or 5p, you should discard 6s to be tenpai waiting on 2p5p. So 6s is not an alternative to 9p right now. It's a later discard, made only after drawing 2p or 5p. Of the named tiles, 6s is the only one the comment mentions, and it treats it as a conditional follow-up discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0097525
+ },
+ "300-279": {
+  "named": [
+   "6z"
+  ],
+  "tiles": [],
+  "reason": "The comment does not offer 6z as an alternative discard. It mentions 6z only as the yakuhai/dora pair, and as a reason to assume a closed hand because another player may hold the other pair. The alternatives it weighs are breaking a pair (7s) versus keeping 3 heads, plus the 8s kanchan versus the 7p kanchan.",
+  "model": "sonnet",
+  "cost_usd": 0.0155985
+ },
+ "nanikiru-3588": {
+  "named": [
+   "0m"
+  ],
+  "tiles": [
+   "0m"
+  ],
+  "reason": "The comment says to discard 9m so the 0m (red five manzu) stays in the hand, rather than going for the 789 sanshoku. The 0m is the tile that would be thrown away if you gave up the akadora to chase 789 sanshoku. So the comment treats 0m as the alternative discard to 9m.",
+  "model": "sonnet",
+  "cost_usd": 0.0092505
+ },
+ "301-282": {
+  "named": [
+   "3p"
+  ],
+  "tiles": [
+   "3p"
+  ],
+  "reason": "The comment says the fastest tenpai comes from dropping 3p, but that leaves only a riichi-nomi hand. It weighs 3p against the book's 3m and prefers 3m, which gives up sanshoku (needing 2p and 4m) for an easier tanyao and better value and shape.",
+  "model": "sonnet",
+  "cost_usd": 0.0096045
+ },
+ "nanikiru-3486": {
+  "named": [
+   "4m"
+  ],
+  "tiles": [],
+  "reason": "The comment recommends 9p for maximum ukeire. It mentions 4m only as a tile to draw (\"If you draw 4m, you also reach tenpai\"), not as a discard option. So it treats no named tile as an alternative to 9p.",
+  "model": "sonnet",
+  "cost_usd": 0.010746499999999999
+ },
+ "nanikiru-3496": {
+  "named": [
+   "6s",
+   "7m"
+  ],
+  "tiles": [
+   "6s"
+  ],
+  "reason": "The comment names 6s as the alternative discard. It says 6s gives the maximum ukeire and keeps ittsuu possible, but it leaves a bad shape. 7m is mentioned only as the draw that would give the 567 sanshoku with the 1m discard. It is not offered as a discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0094485
+ },
+ "nanikiru-706": {
+  "named": [
+   "2s",
+   "1p"
+  ],
+  "tiles": [],
+  "reason": "The comment does not present 2s or 1p as alternative discards to 3s. 2s is the dora, which the comment wants to avoid discarding, so it keeps the pair and discards 3s. 1p is only the discard after a later pon of 2s, a follow-up step rather than a competing choice this turn.",
+  "model": "sonnet",
+  "cost_usd": 0.017347299999999996
+ },
+ "nanikiru-101": {
+  "named": [
+   "9s"
+  ],
+  "tiles": [],
+  "reason": "The comment ranks isolated tiles for discarding (otakaze > terminals 1s9s > yakuhai > 2s8s). The 9s here are part of the 999s triplet, not isolated, so the mention of 9s is only a generic terminal category and not an alternative to 1m.",
+  "model": "sonnet",
+  "cost_usd": 0.0139405
+ },
+ "nanikiru-3568": {
+  "named": [
+   "8m"
+  ],
+  "tiles": [
+   "8m"
+  ],
+  "reason": "The comment says discarding 8m gives the maximum ukeire, but 1m is better for aiming at the 789 sanshoku. So 8m is the alternative discard that the comment contrasts with 1m.",
+  "model": "sonnet",
+  "cost_usd": 0.0089245
+ },
+ "301-257": {
+  "named": [
+   "3s",
+   "1s"
+  ],
+  "tiles": [
+   "3s",
+   "1s"
+  ],
+  "reason": "The comment discusses two alternatives to discarding 2s. The first is drawing 3s, which would be nice but only 3 are left. It then looks at 1s, which guarantees iipeikou but leaves a bad wait with only 3 tiles. Both named tiles are treated as alternatives, and the book prefers 2s to keep a possible 3-sided wait in pinzu or manzu.",
+  "model": "sonnet",
+  "cost_usd": 0.0097965
+ },
+ "nanikiru-3548": {
+  "named": [
+   "3m"
+  ],
+  "tiles": [],
+  "reason": "The comment says \"Keep 3m to aim for the 123 sanshoku\", so 3m is the tile it wants to keep, not discard. It doesn't treat 3m as an alternative discard to 3p. It names 3m only as a tile to keep, and it prefers discarding 3p to lock in the ryanmen that accepts the dora. So no named tile is an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0094705
+ },
+ "nanikiru-3565": {
+  "named": [
+   "6m"
+  ],
+  "tiles": [
+   "6m"
+  ],
+  "reason": "The comment says discarding 3m aims for iipeikou and sanankou, even though it leaves 2 fewer ukeire tiles than discarding 6m. So it treats 6m as the alternative discard, the one with higher tile acceptance.",
+  "model": "sonnet",
+  "cost_usd": 0.0090765
+ },
+ "301-62": {
+  "named": [
+   "6s"
+  ],
+  "tiles": [
+   "6s"
+  ],
+  "reason": "The comment says to aim for tenpai on a 7m draw or to draw something near the 6s. That wording makes 6s the tile you would be keeping, not discarding. The comment says to keep the strong leftover tile and discard the bad ones. So 6s is the strong tile that the comment treats as an alternative to keep, and 9p is the discard. The question is whether the comment treats 6s as an alternative discard. I read it as naming 6s as a candidate that loses to 9p, since the leftover 6s is strong and should be kept.",
+  "model": "sonnet",
+  "cost_usd": 0.0100185
+ },
+ "301-132": {
+  "named": [
+   "6s",
+   "5s"
+  ],
+  "tiles": [
+   "5s"
+  ],
+  "reason": "The comment only mentions 5s, as a future head if 8s is drawn. It doesn't present 5s or 6s as an alternative discard to 9s, and it never mentions 6s.",
+  "model": "sonnet",
+  "cost_usd": 0.0139625
+ },
+ "nanikiru-3535": {
+  "named": [
+   "4m",
+   "6z"
+  ],
+  "tiles": [],
+  "reason": "The comment says to discard 5p, and 4m and 6z are the draws that would bring tenpai with a yaku afterward. They are not alternative discards.",
+  "model": "sonnet",
+  "cost_usd": 0.0122165
+ },
+ "301-184": {
+  "named": [
+   "3p",
+   "5p"
+  ],
+  "tiles": [
+   "3p",
+   "5p"
+  ],
+  "reason": "The comment says \"The most flexibility is given by 3p-5p cuts, but the manzu shape is bad, so work on that.\" That treats both the 3p cut and the 5p cut as alternatives to the book answer 7m. The 7m cut is preferred because it improves the weak manzu shape.",
+  "model": "sonnet",
+  "cost_usd": 0.0094505
+ },
+ "300-265": {
+  "named": [
+   "0m"
+  ],
+  "tiles": [],
+  "reason": "The comment says to give up on chiitoi because 0m can't easily be used for it, then sort out 5 blocks for tanyao pinfu. That means 0m (red 5m) is kept and used in the 4m-5m-6m sequence, with the drawn 6m. So 0m isn't a discard alternative. The book discards 7z.",
+  "model": "sonnet",
+  "cost_usd": 0.0093025
+ },
+ "301-261": {
+  "named": [
+   "7m"
+  ],
+  "tiles": [
+   "7m"
+  ],
+  "reason": "The comment says the choice is between 4m and 7m because they are on the same suji (4-7). It then picks 4m over 7m because the 7m is part of the 789 sanshoku (7m with 7p and 7s), so 7m is the alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0091105
+ },
+ "nanikiru-3604": {
+  "named": [
+   "7p"
+  ],
+  "tiles": [
+   "7p"
+  ],
+  "reason": "The comment contrasts the book answer, discarding 8p, with discarding 7p instead. It says 7p would give a good shape tenpai only on a 7s draw. So 7p is the alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0090345
+ },
+ "301-227": {
+  "named": [
+   "8m"
+  ],
+  "tiles": [
+   "8m"
+  ],
+  "reason": "The comment says to stay dama with 2s and wait for improvements. It names 8m as an alternative discard to 2s, since discarding 8m would give iipeikou (6m 7m 8m / 6m 7m 9m shape change) when improved, but it's treated as a considered alternative rather than the choice. So 8m is treated as an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0095265
+ },
+ "301-233": {
+  "named": [
+   "3s",
+   "5s",
+   "7s"
+  ],
+  "tiles": [
+   "3s",
+   "5s"
+  ],
+  "reason": "The comment says three discards reach iishanten but with bad shapes; the hand's souzu is 111s 3s 5s 7s 9s, so those are the 3s, 5s and 7s discards. The book keeps the 3s5s7s ryankan by discarding 9s instead.",
+  "model": "sonnet",
+  "cost_usd": 0.015602499999999998
+ },
+ "nanikiru-3550": {
+  "named": [
+   "5p"
+  ],
+  "tiles": [
+   "5p"
+  ],
+  "reason": "The comment says to discard 7p so that 5p is fixed as the pair. That means the 5p, which includes the red 0p, is the tile it considers as the alternative, and it is kept as the pair instead of being discarded.",
+  "model": "sonnet",
+  "cost_usd": 0.0090005
+ },
+ "nanikiru-3543": {
+  "named": [
+   "6p"
+  ],
+  "tiles": [],
+  "reason": "The comment mentions 6p only as a winning tile (wait) after discarding 7p and declaring riichi, not as an alternative discard.",
+  "model": "sonnet",
+  "cost_usd": 0.0125805
+ },
+ "nanikiru-3207": {
+  "named": [
+   "3s",
+   "6s"
+  ],
+  "tiles": [],
+  "reason": "3s and 6s appear in the comment only as waiting tiles for the pinfu 1-shanten, not as discard candidates. The comment rejects the chiitoitsu line but doesn't name specific discards for it.",
+  "model": "sonnet",
+  "cost_usd": 0.014144499999999999
+ },
+ "300-260": {
+  "named": [
+   "4p",
+   "7p"
+  ],
+  "tiles": [
+   "4p",
+   "7p"
+  ],
+  "reason": "The comment says that with 3 pairs, dropping a pair gives higher acceptance. The pairs it means are the pinzu pairs 4p4p and 7p7p, which are suji of each other. Discarding either 4p or 7p would drop one of them. The comment says to keep all 3 pairs anyway, so it treats both as alternatives to 8m and rejects both.",
+  "model": "sonnet",
+  "cost_usd": 0.015026600000000001
+ },
+ "300-170": {
+  "named": [
+   "9m"
+  ],
+  "tiles": [
+   "9m"
+  ],
+  "reason": "The hand has three pairs (99m, 66p, 44s), and the comment says to break one. 9m is the dora pair, so the comment keeps it and the hand stays closed. Pinzu has 2 improvement types and souzu has 3, so the book cuts 4s. 9m is an implied alternative that the comment dismisses because it is dora.",
+  "model": "sonnet",
+  "cost_usd": 0.0160985
+ },
+ "300-92": {
+  "named": [
+   "3s",
+   "5m"
+  ],
+  "tiles": [
+   "5m"
+  ],
+  "reason": "The comment names 3s only as the dora indicator whose scarcity limits ryanpeikou. The competing ryanpeikou-oriented discard it implies is 5m, versus the book's 2s for pinfu with a 2m5m8m wait. This is an inference, since the comment doesn't name the discard.",
+  "model": "sonnet",
+  "cost_usd": 0.022094500000000003
+ }
+}

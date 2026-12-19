@@ -86,23 +86,29 @@ def normalize(tiles, e):
     return out[:2]
 
 
-def ask(e, cand, model="sonnet", effort="low", tries=3):
+def run_claude(prompt, system, schema, model="sonnet", effort="low"):
+    """One `claude -p` call with no tools, MCP servers or settings: (structured output, list-price cost)."""
     cmd = ["claude", "-p", "--model", model, "--effort", effort, "--tools", "", "--strict-mcp-config",
            "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
-           "--output-format", "json", "--json-schema", SCHEMA, "--system-prompt", SYSTEM]
+           "--output-format", "json", "--json-schema", schema, "--system-prompt", system]
     if sys.platform == "win32":
         cmd[0] = "claude.cmd"
+    p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=300)
+    try:
+        d = json.loads(p.stdout)
+        return d.get("structured_output") or json.loads(d["result"]), d.get("total_cost_usd")
+    except Exception as ex:
+        raise RuntimeError(f"{type(ex).__name__}: {ex}; stdout {p.stdout[:300]!r} stderr {p.stderr[:300]!r}")
+
+
+def ask(e, cand, model="sonnet", tries=3):
     last = None
     for _ in range(tries):
-        p = subprocess.run(cmd, input=prompt_for(e, cand), capture_output=True, text=True, encoding="utf-8",
-                           timeout=300)
         try:
-            d = json.loads(p.stdout)
-            out = d.get("structured_output") or json.loads(d["result"])
-            return {"tiles": normalize(out["tiles"], e), "reason": out["reason"], "model": model,
-                    "cost_usd": d.get("total_cost_usd")}
+            out, cost = run_claude(prompt_for(e, cand), SYSTEM, SCHEMA, model)
+            return {"tiles": normalize(out["tiles"], e), "reason": out["reason"], "model": model, "cost_usd": cost}
         except Exception as ex:   # bad JSON, a tile not held, the CLI failing: ask again
-            last = f"{type(ex).__name__}: {ex}; stdout {p.stdout[:300]!r} stderr {p.stderr[:300]!r}"
+            last = f"{type(ex).__name__}: {ex}"
     raise RuntimeError(last)
 
 
