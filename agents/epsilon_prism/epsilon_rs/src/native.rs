@@ -393,7 +393,7 @@ fn step_seat(ws: &mut Workspace, seat: &mut Seat) -> (Reply, Option<Vec<u8>>, u6
     let mut todo = std::mem::take(&mut seat.events);
     let mut stale = 0;
     loop {
-        let r: StepResult = match catch_unwind(AssertUnwindSafe(|| ws.step_inner(&mut seat.stream, &todo, &opts))) {
+        let r: StepResult = match catch_unwind(AssertUnwindSafe(|| ws.step_inner_mut(&mut seat.stream, &mut todo, &opts))) {
             Ok(r) => r,
             Err(_) => {
                 let (id, st) = (seat.stream.id.clone(), seat.stream.seat);
@@ -403,7 +403,13 @@ fn step_seat(ws: &mut Workspace, seat: &mut Seat) -> (Reply, Option<Vec<u8>>, u6
                 StepResult::error(&id, "panic".into())
             }
         };
-        let rest: Vec<Value> = if r.kind != "error" { todo.get(r.consumed.max(0) as usize..).unwrap_or(&[]).to_vec() } else { Vec::new() };
+        let rest: Vec<Value> = if r.kind != "error" {
+            let c = (r.consumed.max(0) as usize).min(todo.len());
+            todo.drain(..c);
+            std::mem::take(&mut todo)
+        } else {
+            Vec::new()
+        };
         let (reply, block) = match r.kind.as_str() {
             "error" => {
                 seat.pending_discard = None;

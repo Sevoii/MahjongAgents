@@ -394,51 +394,39 @@ impl InputWriter {
 }
 
 fn put_u16(out: &mut Vec<u8>, values: &[u16]) {
-    for v in values {
-        out.extend_from_slice(&v.to_le_bytes());
+    let start = out.len();
+    out.resize(start + 2 * values.len(), 0);
+    for (c, v) in out[start..].chunks_exact_mut(2).zip(values) {
+        c.copy_from_slice(&v.to_le_bytes());
     }
 }
 fn put_i32(out: &mut Vec<u8>, values: &[i32]) {
-    for v in values {
-        out.extend_from_slice(&v.to_le_bytes());
+    let start = out.len();
+    out.resize(start + 4 * values.len(), 0);
+    for (c, v) in out[start..].chunks_exact_mut(4).zip(values) {
+        c.copy_from_slice(&v.to_le_bytes());
     }
 }
 fn put_f32(out: &mut Vec<u8>, values: &[f32]) {
-    for v in values {
-        out.extend_from_slice(&v.to_le_bytes());
+    let start = out.len();
+    out.resize(start + 4 * values.len(), 0);
+    for (c, v) in out[start..].chunks_exact_mut(4).zip(values) {
+        c.copy_from_slice(&v.to_le_bytes());
     }
 }
 
-/// `java.util.zip.CRC32` (IEEE 802.3, reflected).
-pub struct Crc32(u32);
-
-fn crc_table() -> &'static [u32; 256] {
-    static T: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let mut table = [0u32; 256];
-        for (n, slot) in table.iter_mut().enumerate() {
-            let mut c = n as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            }
-            *slot = c;
-        }
-        table
-    })
-}
+/// `java.util.zip.CRC32` (IEEE 802.3, reflected), via `crc32fast` (table-free SIMD where available).
+pub struct Crc32(crc32fast::Hasher);
 
 impl Crc32 {
     pub fn new() -> Crc32 {
-        Crc32(0xFFFF_FFFF)
+        Crc32(crc32fast::Hasher::new())
     }
     pub fn update(&mut self, bytes: &[u8]) {
-        let table = crc_table();
-        for &b in bytes {
-            self.0 = table[((self.0 ^ b as u32) & 0xFF) as usize] ^ (self.0 >> 8);
-        }
+        self.0.update(bytes);
     }
     pub fn value(&self) -> u32 {
-        !self.0
+        self.0.clone().finalize()
     }
 }
 

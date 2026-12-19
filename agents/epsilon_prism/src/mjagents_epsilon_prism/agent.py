@@ -244,7 +244,7 @@ class BatchedAgent:
         batch = collate_views(segments).to(self.device)
         t1 = time.perf_counter()
         with torch.inference_mode(), self.prec:
-            out = self.model(batch, states=self._states_buf[:off])["greedy"].cpu().numpy().astype(np.int64)
+            out = self.model(batch, states=self._states_buf[:off], greedy_only=True)["greedy"].cpu().numpy().astype(np.int64)
         self.timing["collate"] += t1 - t0
         self.timing["forward"] += time.perf_counter() - t1
         self.timing["decisions"] += off

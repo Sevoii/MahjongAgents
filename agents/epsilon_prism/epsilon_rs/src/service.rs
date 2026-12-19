@@ -489,6 +489,12 @@ impl Service {
 
 impl Workspace {
     pub(crate) fn step_inner(&mut self, s: &mut Stream, events: &[Value], opts: &StepOptions) -> StepResult {
+        self.step_inner_mut(s, &mut events.to_vec(), opts)
+    }
+
+    /// `step_inner` on events the caller owns: they are applied in place (the tsumogiri repair rewrites the applied
+    /// ones; events past the returned `consumed` are untouched).
+    pub(crate) fn step_inner_mut(&mut self, s: &mut Stream, events: &mut [Value], opts: &StepOptions) -> StepResult {
         if s.broken {
             let mut r = StepResult::new(&s.id, 0);
             r.kind = "error".into();
@@ -509,18 +515,19 @@ impl Workspace {
         }
     }
 
-    fn step_events(&mut self, s: &mut Stream, events: &[Value], opts: &StepOptions) -> Res<StepResult> {
+    fn step_events(&mut self, s: &mut Stream, events: &mut [Value], opts: &StepOptions) -> Res<StepResult> {
         let n = events.len();
         for i in 0..n {
-            let mut ev = events[i].clone();
+            let (head, tail) = events.split_at_mut(i + 1);
+            let ev = &mut head[i];
             if !ev.is_object() {
                 return Err("event is not an object".into());
             }
-            s.apply_event(&mut ev)?;
+            s.apply_event(ev)?;
             if i + 1 == n {
                 break;
             }
-            let next = get_str(&events[i + 1], "type")?;
+            let next = get_str(&tail[0], "type")?;
             let ty = get_str(&ev, "type")?;
             let keeper = next == "none" || (ty == "dahai" && (next == "dora" || next == "reach_accepted"));
             if keeper {

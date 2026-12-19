@@ -425,14 +425,16 @@ class EpsilonPrism(torch.nn.Module):
         ix, R, cap = b.index, b.rows, b.action_capacity
         A = ix["action_slots"].numel()
         slots = R * cap
+        # each index list holds distinct actions (one category each): index_add_ sums exactly as index_put(accumulate),
+        # in one kernel instead of a sort
         sm = torch.zeros(A, dtype=values.dtype, device=values.device)
         if ix["discard_count"]:
-            sm = sm.index_put((ix["discard_actions"],), values[ix["discard_transitions"]], accumulate=True)
+            sm.index_add_(0, ix["discard_actions"], values[ix["discard_transitions"]])
         if ix["riichi_count"]:
             dama = values[ix["riichi_base_transitions"]]
-            sm = sm.index_put((ix["riichi_actions"],), dama + delta[ix["riichi_gates"]], accumulate=True)
+            sm.index_add_(0, ix["riichi_actions"], dama + delta[ix["riichi_gates"]])
         if ix["response_count"]:
-            sm = sm.index_put((ix["response_actions"],), delta[ix["response_gates"]], accumulate=True)
+            sm.index_add_(0, ix["response_actions"], delta[ix["response_gates"]])
         if ix["turn_count"]:
             dense = torch.zeros(slots, dtype=values.dtype, device=values.device)
             dense[ix["action_slots"]] = sm
@@ -441,17 +443,19 @@ class EpsilonPrism(torch.nn.Module):
             pivot = cand.argmax(1, keepdim=True)
             peak = dense.gather(1, pivot) * ix["pivot_present"]
             turn = peak.reshape(R)[ix["turn_rows"]] + delta[ix["turn_gates"]]
-            sm = sm.index_put((ix["turn_actions"],), turn, accumulate=True)
+            sm.index_add_(0, ix["turn_actions"], turn)
         out = torch.zeros(slots, dtype=values.dtype, device=values.device)
         out[ix["action_slots"]] = sm
         return out.reshape(R, cap)
 
     # ------------------------------------------------------------------ forward
     @torch.no_grad()
-    def forward(self, b: Batch, graphs=None, states=None):
+    def forward(self, b: Batch, graphs=None, states=None, greedy_only=False):
         """Run the network on a collated batch (already on the model's device). Returns a dict (documented in docs/pytorch-port.md).
         `graphs`: a ``graphs.BackboneGraphs`` already ``load``-ed with this batch (on the host): the backbone is replayed.
-        `states`: the backbone's final states [R, 39, H] computed already (then ``tokens_layer0`` is None)."""
+        `states`: the backbone's final states [R, 39, H] computed already (then ``tokens_layer0`` is None).
+        `greedy_only`: return only ``scores`` and ``greedy`` (the self-play path: skips the per-row slices and the
+        all-action aggregation, whose launches cost more than the arithmetic)."""
         if b.tensors["RELATION"].device != self.p[f"{self.depth + 2:02d}finalNorm_gain"].device:
             raise ValueError("batch and model are on different devices; call batch.to(device)")
         if states is not None:
@@ -475,6 +479,8 @@ class EpsilonPrism(torch.nn.Module):
                 b.tensors["ACTION_EXACT"][ix["gate_actions"]])
         scores = self.compose(b, values, delta)
         n_act = b.index["row_actions"]
+        if greedy_only:
+            return {"scores": scores, "greedy": greedy_pick(scores, n_act)}
         return {
             "scores": scores,                                  # [R, cap] padded (padding = 0), column k = row's k-th legal action
             "scores_ragged": [scores[r, :int(n)] for r, n in enumerate(b.row_actions)],
