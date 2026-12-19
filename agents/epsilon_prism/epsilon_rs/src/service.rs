@@ -428,10 +428,19 @@ pub fn compare_server(legal: &[Legal], server: &[Value]) -> Res<Option<Value>> {
     Ok(Some(json!({"service_only": a, "server_only": b})))
 }
 
-/// The service: streams by id, one generator shared by all of them (as in Java).
+/// The service: streams by id, and the scratch encoder that steps them (one per thread for a parallel step).
 #[derive(Default)]
 pub struct Service {
     pub streams: HashMap<String, Stream>,
+    pub(crate) ws: Workspace,
+    /// extra workspaces for the threads of a parallel step (kept, so their buffers are allocated once)
+    pub(crate) pool: Vec<Workspace>,
+}
+
+/// The scratch state of stepping one stream: one generator for every stream (as in Java) and the encoder. Streams
+/// share nothing else, so disjoint streams can be stepped on different threads, each with its own workspace.
+#[derive(Default)]
+pub struct Workspace {
     gen: ActionGenerator,
     actions: Vec<Action>,
     riichi_extra: Vec<Action>,
@@ -472,12 +481,14 @@ impl Service {
             r.events = 0;
             return r;
         };
-        let r = self.step_inner(&mut s, events, opts);
+        let r = self.ws.step_inner(&mut s, events, opts);
         self.streams.insert(id.to_string(), s);
         r
     }
+}
 
-    fn step_inner(&mut self, s: &mut Stream, events: &[Value], opts: &StepOptions) -> StepResult {
+impl Workspace {
+    pub(crate) fn step_inner(&mut self, s: &mut Stream, events: &[Value], opts: &StepOptions) -> StepResult {
         if s.broken {
             let mut r = StepResult::new(&s.id, 0);
             r.kind = "error".into();

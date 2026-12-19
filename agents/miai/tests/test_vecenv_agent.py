@@ -121,8 +121,8 @@ def _replay(paths, agent):
             while j < len(s.events) and not s.session[j]["acted"]:
                 j += 1
             j = min(j, len(s.events) - 1)
-            agent._feed(sts[i], s.events[pos[i]:j + 1])
             todo.append((i, j))
+        agent._feed_all([(sts[i], streams[i].events[pos[i]:j + 1]) for i, j in todo])
         agent._forward([sts[i] for i, _ in todo if sts[i].frames])
         for i, j in todo:
             s, st = streams[i], sts[i]

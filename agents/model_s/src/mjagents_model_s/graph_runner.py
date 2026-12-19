@@ -19,6 +19,10 @@ Here every forward has one of a few *static* shapes ``(Bq, Np, W)`` instead:
 
 With ``cuda_graph=False`` the same static-shape computation runs eagerly (used on CPU and as the graph's reference).
 Captures happen lazily, one graph per shape, all in one memory pool; ``max_graphs`` bounds them (eager beyond that).
+
+The rounding is deliberately coarse (rows and widths to 64, tokens to 256): a 256-game run then needs ~30 shapes instead
+of ~105, and every forward replays a graph. Finer rounding pads less (~1.12x instead of ~1.27x) but overflowed the graph
+limit, ran a quarter of the forwards eagerly and spent ~6 s capturing: 8.3 -> 13 games/s on an RTX 3060.
 """
 from __future__ import annotations
 
@@ -64,8 +68,8 @@ class Entry:
 
 
 class GraphRunner:
-    def __init__(self, agent, stage, cache, S=8, row_mult=32, tok_mult=128, w_mult=32, groups=4, cuda_graph=True,
-                 max_graphs=64):
+    def __init__(self, agent, stage, cache, S=8, row_mult=64, tok_mult=256, w_mult=64, groups=4, cuda_graph=True,
+                 max_graphs=256):
         self.agent, self.stage, self.cache = agent, stage, cache
         self.S, self.row_mult, self.tok_mult, self.w_mult, self.G = S, row_mult, tok_mult, w_mult, groups
         if row_mult % groups:
@@ -135,7 +139,7 @@ class GraphRunner:
         ag = self.agent
         for grp in ent.plan.groups:
             grp.reset_masks()  # a plan is reused for every batch of its shape: masks depend on this batch's `past`
-        with torch.inference_mode(), torch.autocast(ag.device.type, dtype=ag.amp_dtype, enabled=ag.amp_dtype is not None):
+        with torch.inference_mode(), ag.precision():
             # derived inputs are computed here, inside the graph (not once when the views are made)
             dec = dict(ent.dec)
             dec["dec_kan_select"] = dec.pop("ks") != 0
@@ -149,7 +153,12 @@ class GraphRunner:
         cache positions with the same k / v (cache writes are keyed by (row, position) and attention only reads
         positions <= past + slot) and draw nothing from the generator, so the real forward that follows (the first
         replay) gives the result an eager run would."""
-        s = torch.cuda.Stream()
+        # warm-up and capture on this object's own stream: cuBLAS keeps one workspace per stream, and a graph replays
+        # with the workspace it was captured with. On torch's shared default capture stream that workspace can live in
+        # another library's graph pool (e.g. a Model S graph captured earlier in the process) and be freed under us.
+        if getattr(self, "_stream", None) is None:
+            self._stream = torch.cuda.Stream()
+        s = self._stream
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             for _ in range(2):
@@ -158,7 +167,7 @@ class GraphRunner:
         torch.cuda.synchronize()
         ent.batch, ent.plan, ent.dec = self._views(ent.key, lay)  # fresh plan: its cached masks must be built inside the graph
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, pool=self.pool):
+        with torch.cuda.graph(g, pool=self.pool, stream=s):
             ent.res = self._forward(ent)
         ent.graph = g
         self.stats["captures"] += 1

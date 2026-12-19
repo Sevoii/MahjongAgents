@@ -5,11 +5,16 @@ from .model import MikiriNet
 __all__ = ["MikiriNet", "make_agent"]
 
 
-def make_agent(device=None, bot=None, weights=None, controlled=None, strict=False, name="miai"):
+def make_agent(device=None, bot=None, weights=None, controlled=None, strict=False, name="miai", fast=None,
+               precision="fp16"):
     """``MiaiVecEnvAgent`` for ``riichienv_ext.VecEnv`` (mjagents protocol; sets ``exact`` after every ``act``).
 
     ``device`` None = cuda if available else cpu; ``weights`` "4p" (default, bot "B") | "4p-H" (bot "H") | a path;
-    ``bot`` overrides the bot (A / B / C / H)."""
+    ``bot`` overrides the bot (A / B / C / H); ``fast`` (default: on CUDA) = the GPU fast path with CUDA graphs
+    (``fast.py``), off = the fp32 reference step;
+    ``precision`` "fp16" (default: fp16 matrix inputs, ~1.8x faster than tf32; its decisions match fp32 on 99.94% of
+    real-game decisions, every flip a near tie) | "tf32" (oracle-level accuracy)."""
     from .vecenv import MiaiVecEnvAgent
 
-    return MiaiVecEnvAgent(device=device, bot=bot, weights=weights, controlled=controlled, strict=strict, name=name)
+    return MiaiVecEnvAgent(device=device, bot=bot, weights=weights, controlled=controlled, strict=strict, name=name,
+                           fast=fast, precision=precision)

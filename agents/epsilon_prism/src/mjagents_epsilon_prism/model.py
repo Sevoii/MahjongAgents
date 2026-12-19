@@ -24,6 +24,33 @@ DEFAULT_WEIGHTS = Path(os.environ.get("EPSILON_WEIGHTS",
                                       Path(__file__).resolve().parents[2] / "weights" / "epsilon-prism-v760"))
 
 
+
+class Precision:
+    """Inference precision context: None (fp32), "tf32" (fp32 with TF32 GEMMs), "fp16" / "bf16" (autocast: GEMMs and
+    attention in 16 bit, softmax / norms / reductions in fp32 by autocast's rules)."""
+
+    def __init__(self, amp=None):
+        if amp in ("none", "fp32"):
+            amp = None
+        if amp not in (None, "tf32", "fp16", "bf16"):
+            raise ValueError(f"amp must be None, 'tf32', 'fp16' or 'bf16', got {amp!r}")
+        self.amp = amp
+
+    def __enter__(self):
+        self.prev = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = self.amp == "tf32"
+        self.ac = None
+        if self.amp in ("fp16", "bf16"):
+            self.ac = torch.autocast("cuda", dtype=torch.float16 if self.amp == "fp16" else torch.bfloat16,
+                                     cache_enabled=False)   # no weight-cast cache: CUDA graph capture
+            self.ac.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        if self.ac is not None:
+            self.ac.__exit__(*exc)
+        torch.backends.cuda.matmul.allow_tf32 = self.prev
+
 def greedy_pick(scores, n_actions):
     """GreedyPlayer / Greedy.argmax(scores, prior=null, n): highest score, ties -> lowest index. NaN as in Java: a NaN
     never replaces the current best, so NaN scores at index > 0 are skipped, but a NaN at index 0 is kept (pick 0).
@@ -32,7 +59,7 @@ def greedy_pick(scores, n_actions):
     """
     s = scores.clone()
     cap = s.shape[1]
-    valid = torch.arange(cap, device=s.device)[None, :] < torch.as_tensor(n_actions, device=s.device)[:, None]
+    valid = torch.arange(cap, device=s.device)[None, :] < torch.as_tensor(n_actions).to(s.device)[:, None]
     s = torch.where(valid & ~torch.isnan(s), s, torch.full_like(s, float("-inf")))
     top = s.max(dim=1, keepdim=True).values
     idx = torch.arange(cap, device=s.device)[None, :].expand_as(s)
@@ -60,9 +87,50 @@ class EpsilonPrism(torch.nn.Module):
         self.heads = self.attention // HEAD
         self.eps = 1e-5 * 256 / self.hidden
         self.check_ids = True      # range-check embedding ids / key codes (one device sync per call; set False to skip)
+        self.check_ids_on_host = False  # BatchedAgent: run those checks on the CPU batch instead (check_batch_ids)
         self.row_chunk = 64        # rows per encoder chunk (bounds the [R,S,S] relation intermediates)
         self.transition_chunk = 1024   # transitions per candidate-attention chunk (bounds [T,39,2A])
         self.p = torch.nn.ParameterDict({k: torch.nn.Parameter(v, requires_grad=False) for k, v in params.items()})
+        self._consts = {}          # (name, device) -> small constant tensors, uploaded once (an upload waits for the GPU)
+
+    def _const(self, name, values, device, dtype=torch.int64):
+        key = (name, str(device))
+        t = self._consts.get(key)
+        if t is None:
+            t = self._consts[key] = torch.as_tensor(values, dtype=dtype, device=device)
+        return t
+
+    def check_batch_ids(self, b):
+        """The id range checks of ``check_ids`` on a batch that is still on the CPU (no device sync). Raises ValueError."""
+        for pack, name in (("ROUND", "ROUND_CATEGORY"), ("SEAT", "SEAT_CATEGORY"), ("TILE", "TILE_CATEGORY"),
+                           ("EVENT", "EVENT_CATEGORY"), ("TRANSITION", "TRANSITION_CATEGORY")):
+            cat = b.tensors[name]
+            if cat.numel() == 0:
+                continue
+            voc = torch.as_tensor(T.VOCAB[pack])
+            bad = cat.to(torch.int64) >= voc[None, :]
+            if bool(bad.any()):
+                c = int(bad.any(dim=0).nonzero()[0])
+                raise ValueError(f"{pack} category column {c} has id {int(cat[:, c].max())} >= vocabulary {int(voc[c])}")
+        if bool((b.tensors["TRANSITION_CODE"].to(torch.int64) >= T.CODE_COUNT).any()):
+            raise ValueError(f"TRANSITION_CODE has a code >= {T.CODE_COUNT}")
+
+    @staticmethod
+    def check_view_ids(view):
+        """``check_batch_ids`` on every decision of a View at once (its raw arrays, before any collate)."""
+        a = view.arrays
+        for pack, name in (("ROUND", "ROUND_CATEGORY"), ("SEAT", "SEAT_CATEGORY"), ("TILE", "TILE_CATEGORY"),
+                           ("EVENT", "EVENT_CATEGORY"), ("TRANSITION", "TRANSITION_CATEGORY")):
+            cat = a[name]
+            if cat.size == 0:
+                continue
+            voc = np.asarray(T.VOCAB[pack])
+            bad = cat >= voc[None, :]
+            if bad.any():
+                c = int(np.flatnonzero(bad.any(axis=0))[0])
+                raise ValueError(f"{pack} category column {c} has id {int(cat[:, c].max())} >= vocabulary {int(voc[c])}")
+        if a["TRANSITION_CODE"].size and int(a["TRANSITION_CODE"].max()) >= T.CODE_COUNT:
+            raise ValueError(f"TRANSITION_CODE has a code >= {T.CODE_COUNT}")
 
     # ------------------------------------------------------------------ loading
     @classmethod
@@ -96,12 +164,13 @@ class EpsilonPrism(torch.nn.Module):
     def _pack(self, pack, category, scalars, table, idx, extra_dense=()):
         """FieldPack.pack -> embeddingFeaturePack: [N, k*d + flags + scalars] (embedding rows table[id + namespace offset])."""
         cfg = T.PACKS[pack]
-        emb_cols = torch.tensor(cfg["embedded"], device=category.device)
-        offs = torch.tensor(cfg["offsets"], device=category.device, dtype=torch.int64)
-        flag_cols = torch.tensor(cfg["flags"], device=category.device)
+        dev = category.device
+        emb_cols = self._const(pack + ".embedded", cfg["embedded"], dev)
+        offs = self._const(pack + ".offsets", cfg["offsets"], dev)
+        flag_cols = self._const(pack + ".flags", cfg["flags"], dev)
         cat = category.to(torch.int64)
         if self.check_ids:                                            # ids of column c must be < vocabulary[c] (own namespace)
-            voc = torch.as_tensor(T.VOCAB[pack], device=cat.device)
+            voc = self._const(pack + ".vocab", T.VOCAB[pack], dev)
             bad = cat >= voc[None, :]
             if bool(bad.any()):
                 c = int(bad.any(dim=0).nonzero()[0])
@@ -136,8 +205,8 @@ class EpsilonPrism(torch.nn.Module):
     def relation_attributes(self, b):
         """RELATION attributes scattered to [R, S, 9] (NDArrays.scatterRows by tokenSlots; padding attributes = 0)."""
         R, S = b.rows, b.tokens
-        rel = b.tensors["RELATION"].to(torch.int64)
-        attrs = torch.zeros(R * S, rel.shape[1], dtype=torch.int64, device=rel.device)
+        rel = b.tensors["RELATION"].to(torch.int32)
+        attrs = torch.zeros(R * S, rel.shape[1], dtype=torch.int32, device=rel.device)
         attrs[b.index["token_slots"]] = rel
         return attrs.reshape(R, S, -1)
 
@@ -150,7 +219,7 @@ class EpsilonPrism(torch.nn.Module):
         k = lambda c: c[:, None, :]                                              # key side   [R, 1, S]
         tq, tk = types.view(1, S, 1), types.view(1, 1, S)
         EV, SE, TI = T.TOKEN_TYPES.index("EVENT"), T.TOKEN_TYPES.index("SEAT"), T.TOKEN_TYPES.index("TILE")
-        i32 = lambda c: c.to(torch.int64)
+        i32 = lambda c: c.to(torch.int32)      # integer codes: int32 is exact here and half the traffic of int64
         select = lambda cond, v: v * i32(cond)
         tile, owner, event = col("TILE"), col("OWNER"), col("EVENT")
         riichi, last_discard, link = col("OWNER_RIICHI_EVENT"), col("OWNER_LAST_DISCARD_EVENT"), col("LINK")
@@ -161,7 +230,7 @@ class EpsilonPrism(torch.nn.Module):
         tileQ, tileK = q(tile), k(tile)
         both = (tileQ > 0) & (tileK > 0)
         rel_idx = (tileQ - 1).clamp(min=0) * 34 + (tileK - 1).clamp(min=0)
-        relation = b.index["tile_relations"][rel_idx.reshape(-1)].reshape(R, S, S)
+        relation = b.index["tile_relations"][rel_idx.reshape(-1)].reshape(R, S, S).to(torch.int32)
         first_half = relation < T.ENTRIES - 1
         tile_first = select(both & first_half, relation + 1)
         tile_second = select(both & ~first_half, relation - (T.ENTRIES - 1 - 1))
@@ -207,7 +276,7 @@ class EpsilonPrism(torch.nn.Module):
         safety_code = (link_code + select(seat_to_tile, opponent_safety(ownerQ, True) + 3)
                        + select(tile_to_seat, opponent_safety(ownerK, False) + 7))
         segs = [type_pair, tile_first, tile_second, seat, riichi_code, time, safety_code]
-        codes = torch.stack([s.expand(R, S, S) for s in segs], dim=1)             # [R, 7, S, S]
+        codes = torch.stack([s.expand(R, S, S).to(torch.int32) for s in segs], dim=1)   # [R, 7, S, S] int32
         return codes
 
     def encoder_layer(self, layer, x, present, codes, queries):
@@ -225,9 +294,10 @@ class EpsilonPrism(torch.nn.Module):
         vh = kv[..., A:].reshape(R, S, nh, HEAD).permute(0, 2, 1, 3)
         logits = torch.matmul(qh, kh.transpose(-1, -2)) * SCALE                     # [R,h,Q,S]
         rho = p[n + "relation"]                                                     # [112, heads]
-        bias = 0
-        for s in range(T.SEGMENTS):
-            bias = bias + rho[s * T.ENTRIES + codes[:, s, :Q]]                       # [R,Q,S,h]
+        # sum over the 7 segments of rho[s * ENTRIES + code_s], as one embedding_bag (no [R,Q,S,h] per segment)
+        seg = self._const("segment_offsets", [s * T.ENTRIES for s in range(T.SEGMENTS)], codes.device, codes.dtype)
+        bag = (codes[:, :, :Q] + seg[None, :, None, None]).permute(0, 2, 3, 1).reshape(-1, T.SEGMENTS)
+        bias = F.embedding_bag(bag, rho, mode="sum").reshape(R, Q, S, -1)          # [R,Q,S,h]
         logits = logits + bias.permute(0, 3, 1, 2)
         logits = logits.masked_fill(~present[:, None, None, :], float("-inf"))
         pr = torch.softmax(logits, dim=-1)
@@ -253,6 +323,31 @@ class EpsilonPrism(torch.nn.Module):
         layer_outputs = [torch.cat(o, 0) for o in outs]
         states = _rms_norm(layer_outputs[-1], self.p[f"{self.depth + 2:02d}finalNorm_gain"], self.eps)
         return states, layer_outputs
+
+    def backbone_static(self, st):
+        """``backbone`` on fixed shapes (graphs.BackboneGraphs): `st` has rows R, tokens S = 39 + max_events, the
+        category / scalar tensors with events padded per row ([R * max_events, w]), ``attrs`` [R, S, 9] and ``present``
+        [R, S]. Returns (states [R, 39, H], layer0 [R, S, H]); no host synchronization."""
+        R, H, E = st.rows, self.hidden, st.max_events
+        tokens0 = torch.cat([
+            self._embed(st, "ROUND", "G", "ROUND_CATEGORY", "ROUND_SCALAR").reshape(R, 1, H),
+            self._embed(st, "SEAT", "P", "SEAT_CATEGORY", "SEAT_SCALAR").reshape(R, 4, H),
+            self._embed(st, "TILE", "T", "TILE_CATEGORY", None).reshape(R, 34, H),
+            self._embed(st, "EVENT", "E", "EVENT_CATEGORY", "EVENT_SCALAR").reshape(R, E, H)], dim=1)
+        attrs = st.tensors["attrs"].to(torch.int32)
+        present = st.tensors["present"]
+        outs = [[] for _ in range(self.depth)]
+        for r0 in range(0, R, self.row_chunk):
+            r1 = min(r0 + self.row_chunk, R)
+            codes = self.relation_codes(st, attrs[r0:r1])
+            tokens = tokens0[r0:r1]
+            for layer in range(self.depth):
+                q = T.FIXED_TOKENS if layer == self.depth - 1 else st.tokens
+                tokens = self.encoder_layer(layer, tokens, present[r0:r1], codes, q)
+                outs[layer].append(tokens)
+        layer_outputs = [torch.cat(o, 0) for o in outs]
+        states = _rms_norm(layer_outputs[-1], self.p[f"{self.depth + 2:02d}finalNorm_gain"], self.eps)
+        return states, layer_outputs[0]
 
     def candidate_layer(self, b, states):
         """CandidateLayer.forward: z [T,H] per transition."""
@@ -353,11 +448,19 @@ class EpsilonPrism(torch.nn.Module):
 
     # ------------------------------------------------------------------ forward
     @torch.no_grad()
-    def forward(self, b: Batch):
-        """Run the network on a collated batch (already on the model's device). Returns a dict (documented in docs/pytorch-port.md)."""
+    def forward(self, b: Batch, graphs=None, states=None):
+        """Run the network on a collated batch (already on the model's device). Returns a dict (documented in docs/pytorch-port.md).
+        `graphs`: a ``graphs.BackboneGraphs`` already ``load``-ed with this batch (on the host): the backbone is replayed.
+        `states`: the backbone's final states [R, 39, H] computed already (then ``tokens_layer0`` is None)."""
         if b.tensors["RELATION"].device != self.p[f"{self.depth + 2:02d}finalNorm_gain"].device:
             raise ValueError("batch and model are on different devices; call batch.to(device)")
-        states, layer_outputs = self.backbone(b)
+        if states is not None:
+            layer_outputs = [None]
+        elif graphs is not None:
+            states, layer0 = graphs.run()
+            layer_outputs = [layer0]
+        else:
+            states, layer_outputs = self.backbone(b)
         decision = states[:, T.TYPE_FIRST["ROUND"]]                                  # [R,H] y_G
         z = self.candidate_layer(b, states)                                         # [T,H]
         values = self.discard_value(b, z)                                           # [T]
@@ -371,7 +474,7 @@ class EpsilonPrism(torch.nn.Module):
                 decision[ix["gate_rows"]], ix["gate_kinds"],
                 b.tensors["ACTION_EXACT"][ix["gate_actions"]])
         scores = self.compose(b, values, delta)
-        n_act = torch.as_tensor(b.row_actions, device=scores.device)
+        n_act = b.index["row_actions"]
         return {
             "scores": scores,                                  # [R, cap] padded (padding = 0), column k = row's k-th legal action
             "scores_ragged": [scores[r, :int(n)] for r, n in enumerate(b.row_actions)],
@@ -388,6 +491,6 @@ class EpsilonPrism(torch.nn.Module):
             "transition_rows": b.index["transition_rows"],     # [T]     row of each transition
             "discard_value": values,                           # [T]     B(t)
             "action_repr": self.aggregate(z, values, b.aggs["all"]),   # [A, H] e_a for every legal action (batch order)
-            "action_rows": torch.as_tensor(b.action_columns[:, T.ACT_COL["ROW"]], device=scores.device),  # [A]
+            "action_rows": b.index["action_rows"],             # [A]
             "gate_delta": delta,                               # [G] or None; gate actions: b.index['gate_actions']
         }

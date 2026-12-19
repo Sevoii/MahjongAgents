@@ -125,6 +125,24 @@ struct PyEncoder {
 }
 
 impl PyEncoder {
+    /// `apply` without the GIL: the frame (if any) and whether the event was a history reset point.
+    fn apply_one(&mut self, ev: &Event) -> Result<(Option<PyFrame>, bool), String> {
+        let r = self.enc.apply_into(ev, &mut self.cells, &mut self.mask)?;
+        self.last_event_reset = r.reset_event;
+        if !r.frame {
+            return Ok((None, r.reset_event));
+        }
+        let frame = PyFrame {
+            cells: self.cells.clone(),
+            mask: self.mask.clone(),
+            held: self.enc.held(),
+            actions: self.enc.action_table(&self.mask),
+            reset: r.frame_reset,
+            acted: r.acted,
+        };
+        Ok((Some(frame), r.reset_event))
+    }
+
     fn check_usable(&self) -> PyResult<()> {
         match self.enc.broken() {
             Some(b) => Err(PyRuntimeError::new_err(format!(
@@ -177,22 +195,7 @@ impl PyEncoder {
     fn apply(&mut self, event: &Bound<'_, PyAny>) -> PyResult<Option<PyFrame>> {
         self.check_usable()?;
         let ev = event_from_py(event)?;
-        let r = self
-            .enc
-            .apply_into(&ev, &mut self.cells, &mut self.mask)
-            .map_err(enc_err)?;
-        self.last_event_reset = r.reset_event;
-        if !r.frame {
-            return Ok(None);
-        }
-        Ok(Some(PyFrame {
-            cells: self.cells.clone(),
-            mask: self.mask.clone(),
-            held: self.enc.held(),
-            actions: self.enc.action_table(&self.mask),
-            reset: r.frame_reset,
-            acted: r.acted,
-        }))
+        Ok(self.apply_one(&ev).map_err(enc_err)?.0)
     }
 
     /// Call before `apply` for every event: when a riichi discard was chosen and `event` is the viewer's own
@@ -387,10 +390,61 @@ fn private_distances_batch<'py>(
         PyArray1::from_vec(py, wt).reshape([n, 35])?,
     ))
 }
+/// `apply_batch(encoders, events)`: `encoders[i].apply(e)` for every event `e` of `events[i]` in order, in one call
+/// (one thread, GIL released). The encoders must be distinct objects. Returns, per encoder, a list of
+/// `(MikiriFrame or None, last_event_reset)` per event. On an error the first one is raised (that encoder is poisoned
+/// as with `apply`; the other encoders have applied their events).
+#[pyfunction]
+fn apply_batch<'py>(
+    py: Python<'py>,
+    encoders: Vec<Bound<'py, PyEncoder>>,
+    events: Vec<Vec<Bound<'py, PyAny>>>,
+) -> PyResult<Bound<'py, PyList>> {
+    if encoders.len() != events.len() {
+        return Err(PyValueError::new_err("encoders and events must have the same length"));
+    }
+    let evs: Vec<Vec<Event>> = events
+        .iter()
+        .map(|l| l.iter().map(event_from_py).collect::<PyResult<Vec<_>>>())
+        .collect::<PyResult<_>>()?;
+    // a repeated encoder fails its second borrow here
+    let mut guards: Vec<PyRefMut<'py, PyEncoder>> = encoders
+        .iter()
+        .map(|e| e.try_borrow_mut().map_err(|_| PyValueError::new_err("apply_batch: encoders must be distinct")))
+        .collect::<PyResult<_>>()?;
+    for g in &guards {
+        g.check_usable()?;
+    }
+    let mut encs: Vec<&mut PyEncoder> = guards.iter_mut().map(|g| &mut **g).collect();
+    type Out = Result<Vec<(Option<PyFrame>, bool)>, String>;
+    let results: Vec<Out> = py.detach(|| {
+        encs.iter_mut()
+            .zip(&evs)
+            .map(|(enc, es)| es.iter().map(|ev| enc.apply_one(ev)).collect())
+            .collect()
+    });
+    drop(encs);
+    drop(guards);
+    let out = PyList::empty(py);
+    for r in results {
+        let row = PyList::empty(py);
+        for (frame, reset) in r.map_err(enc_err)? {
+            let f = match frame {
+                Some(f) => Bound::new(py, f)?.into_any(),
+                None => py.None().into_bound(py),
+            };
+            row.append(PyTuple::new(py, [f, PyBool::new(py, reset).to_owned().into_any()])?)?;
+        }
+        out.append(row)?;
+    }
+    Ok(out)
+}
+
 #[pymodule]
 fn miai_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(private_distances, m)?)?;
     m.add_function(wrap_pyfunction!(private_distances_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_batch, m)?)?;
     m.add_class::<PyEncoder>()?;
     m.add_class::<PyFrame>()?;
     Ok(())

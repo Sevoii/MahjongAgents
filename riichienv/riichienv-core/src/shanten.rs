@@ -195,6 +195,62 @@ fn calc_normal(tiles: &[u8; TILE_MAX], len_div3: u8) -> i8 {
     (replacement as i8) - 1
 }
 
+/// Standard-form (sets + pair) shanten alone, `len_div3` = sets still to complete (4 - melds). Unlike
+/// `calc_shanten_from_counts` it never takes the minimum with chiitoitsu / kokushi.
+pub fn calc_normal_shanten(tiles: &[u8; TILE_MAX], len_div3: u8) -> i8 {
+    calc_normal(tiles, len_div3)
+}
+
+/// The nyanten keys of a hand's four suits, for re-evaluating the standard-form shanten after changing the counts of
+/// one suit without rehashing the other three (ukeire / improving-tile loops: one suit hash + up to three table reads
+/// per candidate tile instead of four hashes).
+#[derive(Clone, Copy, Debug)]
+pub struct NormalKeys {
+    m: usize,
+    p: usize,
+    s: usize,
+    z: usize,
+    k1: usize,
+    k2: usize,
+}
+
+impl NormalKeys {
+    pub fn new(tiles: &[u8; TILE_MAX]) -> Self {
+        let m = SHUPAI_KEYS[hash_shupai(&tiles[0..9])] as usize;
+        let p = SHUPAI_KEYS[hash_shupai(&tiles[9..18])] as usize;
+        let s = SHUPAI_KEYS[hash_shupai(&tiles[18..27])] as usize;
+        let z = ZIPAI_KEYS[hash_zipai(&tiles[27..34])] as usize;
+        let k1 = KEYS1[m * 126 + p] as usize;
+        let k2 = KEYS2[k1 * 126 + s] as usize;
+        NormalKeys { m, p, s, z, k1, k2 }
+    }
+
+    /// `calc_normal_shanten` of the hand these keys were built from.
+    pub fn shanten(&self, len_div3: u8) -> i8 {
+        (KEYS3[(self.k2 * 55 + self.z) * 5 + len_div3 as usize] as i8) - 1
+    }
+
+    /// `calc_normal_shanten(tiles, len_div3)` where `tiles` differs from the keys' hand only in the suit of tile type
+    /// `changed` (0..34).
+    pub fn shanten_changed(&self, tiles: &[u8; TILE_MAX], changed: usize, len_div3: u8) -> i8 {
+        let (k2, z) = match changed / 9 {
+            0 => {
+                let m = SHUPAI_KEYS[hash_shupai(&tiles[0..9])] as usize;
+                let k1 = KEYS1[m * 126 + self.p] as usize;
+                (KEYS2[k1 * 126 + self.s] as usize, self.z)
+            }
+            1 => {
+                let p = SHUPAI_KEYS[hash_shupai(&tiles[9..18])] as usize;
+                let k1 = KEYS1[self.m * 126 + p] as usize;
+                (KEYS2[k1 * 126 + self.s] as usize, self.z)
+            }
+            2 => (KEYS2[self.k1 * 126 + SHUPAI_KEYS[hash_shupai(&tiles[18..27])] as usize] as usize, self.z),
+            _ => (self.k2, ZIPAI_KEYS[hash_zipai(&tiles[27..34])] as usize),
+        };
+        (KEYS3[(k2 * 55 + z) * 5 + len_div3 as usize] as i8) - 1
+    }
+}
+
 fn calc_chitoi(tiles: &[u8; TILE_MAX]) -> i8 {
     let mut pairs = 0u8;
     let mut kinds = 0u8;

@@ -71,6 +71,8 @@ class Reply:
     legal: list = field(default_factory=list)
     decision: Decision | None = None
     block: bytes | None = None      # the raw view block of a decision
+    view: object = None             # step(merged=True): the step's multi-decision View (shared by its decisions) ...
+    row: int = -1                   # ... and this decision's row in it
     reach_followup: bool = False    # kind == none: our own reach was just echoed, the pending riichi discard is due
     error: str | None = None
     consumed: int = 0               # events of the item that were applied; the caller must resend events[consumed:]
@@ -264,11 +266,16 @@ class EpsilonService:
     def close_stream(self, stream):
         self._call({"op": "close", "stream": str(stream)})
 
-    def step(self, items, decode=True):
+    def step(self, items, decode=True, merged=False):
         """One BATCH step: items = [StepItem]; returns one Reply per item, same order.  A stream whose events raise
         is marked broken (kind "error"); the other streams are unaffected.  If an item's events cross a decision window
         with events left over, the window is answered and `Reply.consumed < len(events)`: the rest has NOT been applied
-        and must be resent (BatchedAgent does this; `step_all` does it for plain service users)."""
+        and must be resent (BatchedAgent does this; `step_all` does it for plain service users).
+
+        merged=True (rust backend): the service returns every decision of the step in one multi-decision block, parsed
+        once into a View; each decision Reply gets `view` and `row` instead of `block` / `decision` (``collate_view``
+        builds the batch from it)."""
+        merged = merged and self.backend == "rust"
         t0 = time.perf_counter()
         req_items = []
         for i in items:
@@ -280,11 +287,12 @@ class EpsilonService:
             if i.assume_reach_accepted:
                 d["assume_reach_accepted"] = True
             req_items.append(d)
-        reply, payload = self._call({"op": "step", "items": req_items})
+        reply, payload = self._call({"op": "step", "items": req_items, **({"merged": True} if merged else {})})
         t1 = time.perf_counter()
         self.roundtrip_seconds += t1 - t0
         self.service_seconds += reply.get("service_ns", reply.get("java_ns", 0)) / 1e9
         out = []
+        view = View(self._shard, None, payload, raw=True) if merged and len(payload) else None
         for it, r in zip(items, reply["results"]):
             if r["stream"] != str(it.stream):
                 raise ServiceError("reply order mismatch")
@@ -294,7 +302,11 @@ class EpsilonService:
                         legal=[Legal(x["code"], x["mjai"], x.get("followup")) for x in r.get("legal", [])],
                         reach_followup=r.get("reach_followup", False), error=r.get("error"),
                         consumed=r.get("consumed", 0), repairs=r.get("repairs", 0), possible_mismatch=r.get("possible_mismatch"))
-            if r["kind"] == "decision":
+            if r["kind"] == "decision" and merged:
+                rep.view, rep.row = view, int(r["row"])
+                if view.legal_codes(rep.row).tolist() != [x.code for x in rep.legal]:
+                    raise ServiceError("block action codes differ from the legal list")
+            elif r["kind"] == "decision":
                 rep.block = bytes(payload[r["block_offset"]:r["block_offset"] + r["block_length"]])
                 if decode:
                     rep.decision = self.decode(rep.block)

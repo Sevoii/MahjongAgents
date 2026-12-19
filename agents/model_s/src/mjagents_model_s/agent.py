@@ -186,6 +186,22 @@ class LiveFeed:
             self._open = False
 
 
+class _Precision:
+    def __init__(self, device_type, dtype, tf32):
+        self.ac = torch.autocast(device_type, dtype=dtype, enabled=dtype is not None)
+        self.tf32 = tf32
+
+    def __enter__(self):
+        self.prev = torch.backends.cuda.matmul.allow_tf32
+        if self.tf32:
+            torch.backends.cuda.matmul.allow_tf32 = True
+        return self.ac.__enter__()
+
+    def __exit__(self, *exc):
+        torch.backends.cuda.matmul.allow_tf32 = self.prev
+        return self.ac.__exit__(*exc)
+
+
 class ModelAgent:
     """Our policy head as an arena agent. See the module docstring for the protocol.
 
@@ -194,7 +210,9 @@ class ModelAgent:
     greedy       argmax of the masked logits; otherwise sample from softmax(logits / (temperature or 1)).
                  A ``temperature`` given with ``greedy=True`` is ignored (greedy wins).
     batch_size   max sequences per forward pass (uncached: length-sorted, so padding stays small).
-    amp          "bf16" | "fp16" | None (fp32) autocast for the forward pass.
+    amp          "fp16" (default on CUDA: autocast, fp16 matrix math) | "tf32" (fp32 activations, TF32 tensor-core
+                 GEMMs) | None (fp32) | "bf16" (kept for training tools; flips ~0.25% of greedy discards against fp32,
+                 against ~0.04% for fp16: ``mjagents/bench/agree.py``).
     controlled   None | bool[n_games, 4] | callable(poll) -> bool[n_games, 4].
     max_len      token cap of the exported prefix (earliest rounds are dropped); default: the training ``data.max_len``.
                  Only the reference paths (fast=False, game format, no kv cache) use it: the fast path exports the current
@@ -217,7 +235,7 @@ class ModelAgent:
     loader = staticmethod(lambda checkpoint, device: load_model(checkpoint, device))
 
     def __init__(self, checkpoint, device: Optional[str] = None, greedy: bool = True, temperature: Optional[float] = None,
-                 batch_size: int = 64, amp: Optional[str] = "bf16", controlled=None, seed: int = 0,
+                 batch_size: int = 64, amp: Optional[str] = "fp16", controlled=None, seed: int = 0,
                  max_len: Optional[int] = None, compile: bool = False, skip_forced: bool = True, name: str = "ours",
                  kv_cache: bool = False, max_tokens: Optional[int] = None, fast: bool = True,
                  graphs: Optional[str] = "auto", cache_len: int = 192, graph_rows: int = 8):
@@ -230,12 +248,15 @@ class ModelAgent:
         if temperature is not None and temperature <= 0:
             raise ValueError("temperature must be > 0")
         self.batch_size = int(batch_size)
-        if amp in (None, "none", "fp32"):
+        self.tf32 = amp == "tf32"
+        if amp in (None, "none", "fp32", "tf32"):
             self.amp_dtype = None
         elif amp in ("bf16", "fp16"):
             self.amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}[amp]
         else:
-            raise ValueError(f"amp must be None, 'bf16' or 'fp16', got {amp!r}")
+            raise ValueError(f"amp must be None, 'tf32', 'fp16' or 'bf16', got {amp!r}")
+        if self.device.type != "cuda" and amp in ("fp16", "tf32"):   # CPU: no fp16 / TF32 tensor cores
+            self.amp_dtype, self.tf32 = None, False
         self.controlled = controlled
         self.skip_forced = skip_forced
         self.max_len = int(max_len or self.raw_config.get("data", {}).get("max_len", DEFAULT_MAX_LEN))
@@ -275,6 +296,10 @@ class ModelAgent:
         self._want_logp = False   # subclasses: ``_store_logp`` wants behaviour log-probs of the picked rows
         self.stats = {"decisions": 0, "forced": 0, "model_rows": 0, "forward_batches": 0, "kan_select": 0,
                       "t_tokens": 0.0, "t_model": 0.0, "t_total": 0.0}
+
+    def precision(self):
+        """Context for a forward pass: the autocast dtype, or TF32 matmuls (restored on exit)."""
+        return _Precision(self.device.type, self.amp_dtype, self.tf32)
 
     # -- protocol ----------------------------------------------------------------------------------------------
     def reset(self) -> None:
@@ -425,7 +450,7 @@ class ModelAgent:
             chunk = [chunk[i] for i in plan.order]  # the plan lays the rows out by suffix length
             batch = collate_packed([samples[job[3]] for job in chunk], [job[:2] for job in chunk])
             batch = {k: v.to(self.device) for k, v in batch.items()}
-            with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp_dtype is not None):
+            with self.precision():
                 parts.append(self.model.decide_packed(batch, self._kv_cache, plan))
             ran += [job[3] for job in chunk]
             for _, stop, shift, j in chunk:  # a kan-select row ends with a tentative token: do not keep it
@@ -595,7 +620,7 @@ class ModelAgent:
                      dec_batch=dv[5])
         if u is not None:
             batch["dec_u"] = st.dev_view(o_u, torch.float32, (Bc, 5))
-        with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp_dtype is not None):
+        with self.precision():
             out = self.infer_model.decide_packed(batch, state.cache, plan)
         r = self._pick_round(out, batch).cpu().numpy()
         res = np.empty_like(r)
@@ -610,7 +635,7 @@ class ModelAgent:
             idx = order[a:a + self.batch_size]
             batch = collate_pretrain([samples[j] for j in idx], pad_to_multiple=64)
             batch = {k: v.to(self.device, non_blocking=True) for k, v in batch.items()}
-            with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp_dtype is not None):
+            with self.precision():
                 o = self._fwd(batch, next_token=False, with_q=False)
             res[idx] = self._pick_actions(o, batch)
             self.stats["forward_batches"] += 1

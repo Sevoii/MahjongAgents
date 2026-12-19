@@ -14,6 +14,7 @@ pub mod engine;
 pub mod hand;
 pub mod input;
 pub mod meld;
+pub mod native;
 pub mod observe;
 pub mod protocol;
 pub mod round;

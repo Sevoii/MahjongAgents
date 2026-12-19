@@ -10,6 +10,10 @@
 Ported via EpsilonPrismPort so this package can drive a ``VecEnv`` on its own. It plays Epsilon's exact move instead of a Mortal-46 id (needs a riichienv_ext
 whose poll has the ``leg_*`` legal lists).
 
+With the Rust backend (the default) the whole poll -> decision path runs in Rust (``epsilon_rs.NativeAgent``, a port
+of this module's Python path, which is kept for ``native=False`` and the Java backend): the poll's arrays go in as
+bytes, the requests' view blocks come out merged, and only the network runs in Python.
+
 How a poll becomes Epsilon decisions:
 
 * The engine streams of a poll are converted back to the mjai events each seat sees (others' draws hidden as "?"), with
@@ -271,17 +275,25 @@ class EpsilonVecEnvAgent:
     name = "epsilon"
 
     def __init__(self, device="cpu", batch_size: int = 256, controlled=None, strict: bool = False, backend=None,
-                 agent=None):
+                 agent=None, graphs: bool = True, native: Optional[bool] = None, amp=None):
         from .agent import BatchedAgent
         from .service import EpsilonService
         self.controlled = controlled
         self.strict = strict
         if agent is None:
-            agent = BatchedAgent(device=str(device or "cpu"), max_batch=batch_size, service=EpsilonService(backend=backend))
+            agent = BatchedAgent(device=str(device or "cpu"), max_batch=batch_size, service=EpsilonService(backend=backend),
+                                 graphs=graphs, amp=amp)
             self._own_agent = True
         else:
             self._own_agent = False
         self.agent = agent
+        self.native = None
+        if (native is None or native) and agent.service.backend == "rust":
+            import epsilon_rs
+            self.native = epsilon_rs.NativeAgent(strict)
+            self._fields = epsilon_rs.NativeAgent.poll_fields()
+        elif native:
+            raise ValueError("native=True needs the rust backend")
         self.exact = np.zeros(0, np.int32)
         self._streams: Dict[tuple, _Stream] = {}
         self._scores: Dict[tuple, ScoreTracker] = {}
@@ -329,6 +341,34 @@ class EpsilonVecEnvAgent:
 
     # -- protocol
     def act(self, poll) -> np.ndarray:
+        if self.native is not None:
+            return self._act_native(poll)
+        return self._act_python(poll)
+
+    def _act_native(self, poll) -> np.ndarray:
+        """``act`` with the poll handled in Rust: events, forced rows, the service steps and the exact moves."""
+        if "leg_offsets" not in poll:
+            raise RuntimeError("this riichienv_ext has no legal lists in its poll (leg_offsets): rebuild it")
+        n_games = len(poll["new_game"])
+        ctrl = self.controlled(poll) if callable(self.controlled) else self.controlled
+        ctrl = np.ones((n_games, 4), bool) if ctrl is None else np.asarray(ctrl, bool)
+        t0 = time.perf_counter()
+        arrays = [np.ascontiguousarray(ctrl if name == "controlled" else poll[name], np.dtype("<" + dt)).tobytes()
+                  for name, dt in self._fields]
+        n_req = self.native.observe(arrays)
+        self.stats["t_events"] += time.perf_counter() - t0
+        if n_req:
+            t0 = time.perf_counter()
+            picks = self.agent.decide_native(self.native, n_req)
+            self.native.finish(picks)
+            self.stats["t_decide"] += time.perf_counter() - t0
+        out = np.frombuffer(self.native.out(), "<i2").copy()
+        self.exact = np.frombuffer(self.native.exact(), "<i4").copy()
+        import json
+        self.stats.update(json.loads(self.native.stats()))
+        return out
+
+    def _act_python(self, poll) -> np.ndarray:
         """int16[n_decisions]: the Mortal-46 id of Epsilon's move (or a tile type on kan-select rows) per controlled row,
         -1 elsewhere; ``self.exact`` gets the exact legal-list index of each answered main-stage row (-1 elsewhere)."""
         if "leg_offsets" not in poll:
@@ -447,6 +487,8 @@ class EpsilonVecEnvAgent:
 
     def reset(self):
         """Close every stream (the next poll may come from a different VecEnv)."""
+        if self.native is not None:
+            self.native.reset()
         for st in self._streams.values():
             self.agent.close_stream(st.sid)
         self._streams.clear()

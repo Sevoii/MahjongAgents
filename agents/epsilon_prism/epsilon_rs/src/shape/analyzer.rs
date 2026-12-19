@@ -25,7 +25,7 @@ use super::state::HandShapeState;
 use super::view::HandShapeView;
 use crate::tile::{self, NUM_TILE_TYPES, TILES_PER_TYPE};
 use riichienv_core::agari;
-use riichienv_core::shanten::calc_shanten_from_counts;
+use riichienv_core::shanten::{calc_normal_shanten, calc_shanten_from_counts, NormalKeys};
 use riichienv_core::types::Hand as RiichiHand;
 
 type Counts = [u8; NUM_TILE_TYPES];
@@ -106,6 +106,11 @@ fn standard_of(counts: &Counts, melds: i32) -> i32 {
     // shanten whenever it is below both special forms.
     if r < chiitoitsu_of(counts).min(kokushi_of(counts)) {
         return r;
+    }
+    // Without a 4-copy type the table form equals the exhaustive search (tested); with one, the search's semantics
+    // (it may count on a 5th copy) differ, so only those hands take the slow path.
+    if !counts.iter().any(|&v| v == 4) {
+        return calc_normal_shanten(counts, 4) as i32;
     }
     standard_fallback(counts, melds)
 }
@@ -204,7 +209,58 @@ fn agari_mask_of(counts: &Counts) -> u64 {
 }
 
 /// Draws that bring the best form's shanten below `threshold` (never for 14 effective tiles).
+///
+/// Same answer as `minimum_of` after each draw, computed incrementally: the nyanten keys of the three untouched suits
+/// are reused (`NormalKeys`), and the chiitoitsu / kokushi counts change by at most one kind / pair. `minimum_of` is
+/// min(standard, chiitoitsu, kokushi) for a closed hand (riichienv's two special-form formulas are the ones here) and
+/// the standard form otherwise.
 fn improving_mask_of(counts: &Counts, melds: i32, effective: i32, threshold: i32) -> u64 {
+    if effective == 14 {
+        return 0;
+    }
+    let sets = (4 - melds) as u8;
+    let keys = NormalKeys::new(counts);
+    let closed = melds == 0;
+    let (mut distinct, mut pairs, mut orphans, mut orphan_pair) = (0, 0, 0, false);
+    if closed {
+        for t in 0..NUM_TILE_TYPES {
+            let v = counts[t];
+            distinct += (v > 0) as i32;
+            pairs += (v >= 2) as i32;
+            if tile::TERMINAL_OR_HONOR_TYPE_MASK >> t & 1 == 1 {
+                orphans += (v > 0) as i32;
+                orphan_pair |= v >= 2;
+            }
+        }
+    }
+    let mut mask = 0u64;
+    let mut c = *counts;
+    for t in 0..NUM_TILE_TYPES {
+        let before = c[t];
+        if (before as usize) < TILES_PER_TYPE {
+            c[t] += 1;
+            let mut shanten = keys.shanten_changed(&c, t, sets) as i32;
+            if closed {
+                shanten = shanten.min(seven_pairs(distinct + (before == 0) as i32, pairs + (before == 1) as i32));
+                let (o, op) = if tile::TERMINAL_OR_HONOR_TYPE_MASK >> t & 1 == 1 {
+                    (orphans + (before == 0) as i32, orphan_pair || before == 1)
+                } else {
+                    (orphans, orphan_pair)
+                };
+                shanten = shanten.min(thirteen_orphans(o, op));
+            }
+            if shanten < threshold {
+                mask |= 1 << t;
+            }
+            c[t] -= 1;
+        }
+    }
+    mask
+}
+
+/// The loop form of `improving_mask_of` (reference for its test).
+#[cfg(test)]
+fn improving_mask_reference(counts: &Counts, melds: i32, effective: i32, threshold: i32) -> u64 {
     if effective == 14 {
         return 0;
     }
@@ -493,5 +549,113 @@ impl HandShapeAnalyzer {
             total += c;
         }
         Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod nyanten_equivalence {
+    use super::*;
+
+    /// xorshift64*: deterministic, no dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A random concealed hand of `size` tiles (at most 4 copies of a type), drawn from `kinds` tile types.
+    fn hand(rng: &mut Rng, size: usize, kinds: &[usize]) -> Counts {
+        let mut c = [0u8; NUM_TILE_TYPES];
+        let mut placed = 0;
+        while placed < size {
+            let t = kinds[rng.below(kinds.len())];
+            if c[t] < 4 {
+                c[t] += 1;
+                placed += 1;
+            }
+        }
+        c
+    }
+
+    /// The nyanten standard form equals the exhaustive `standard_fallback` (Epsilon's semantics) and the per-suit keys
+    /// re-evaluate a one-suit change exactly, over random hands of every meld count, 3k+1 and 3k+2 sizes, half of them
+    /// concentrated on few types (quads, 4-copy limits).
+    #[test]
+    fn standard_form_and_suit_keys_match() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let all: Vec<usize> = (0..NUM_TILE_TYPES).collect();
+        let (mut tested, mut quads, mut quad_diff) = (0u32, 0u32, 0u32);
+        for i in 0..3_000_000u32 {
+            let melds = (i % 5) as i32;
+            let size = (13 - 3 * melds) as usize + (i / 5 % 2) as usize;
+            let kinds: Vec<usize> = if i % 2 == 0 {
+                all.clone()
+            } else {
+                let n = 2 + rng.below(9);
+                let base = rng.below(NUM_TILE_TYPES);
+                let mut v: Vec<usize> = (0..n).map(|k| (base + k * (1 + rng.below(3))) % NUM_TILE_TYPES).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            if kinds.len() * 4 < size {
+                continue;
+            }
+            let mut c = hand(&mut rng, size, &kinds);
+            let want = standard_fallback(&c, melds);
+            let got = calc_normal_shanten(&c, (4 - melds) as u8) as i32;
+            let quad = c.iter().any(|&v| v == 4);
+            if quad {
+                quads += 1;
+                quad_diff += (got != want) as u32;
+            } else {
+                tested += 1;
+                assert_eq!(got, want, "standard form differs for {c:?} with {melds} melds");
+            }
+            let keys = NormalKeys::new(&c);
+            assert_eq!(keys.shanten((4 - melds) as u8) as i32, got);
+            if size % 3 == 1 {
+                let t = rng.below(NUM_TILE_TYPES);
+                if c[t] < 4 {
+                    c[t] += 1;
+                    assert_eq!(keys.shanten_changed(&c, t, (4 - melds) as u8), calc_normal_shanten(&c, (4 - melds) as u8));
+                }
+            }
+        }
+        eprintln!("no-quad hands equal: {tested}; quad hands {quads}, differing {quad_diff}");
+    }
+
+    /// The incremental improving mask equals the loop over `minimum_of` for every threshold the analyzer uses.
+    #[test]
+    fn improving_mask_matches_reference() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let all: Vec<usize> = (0..NUM_TILE_TYPES).collect();
+        for i in 0..2_000_000u32 {
+            let melds = (i % 5) as i32;
+            let size = (13 - 3 * melds) as usize;
+            let kinds: Vec<usize> = if i % 2 == 0 {
+                all.clone()
+            } else {
+                let n = 4 + rng.below(9);
+                let base = rng.below(NUM_TILE_TYPES);
+                let mut v: Vec<usize> = (0..n).map(|k| (base + k * (1 + rng.below(3))) % NUM_TILE_TYPES).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            if kinds.len() * 4 < size {
+                continue;
+            }
+            let c = hand(&mut rng, size, &kinds);
+            let threshold = minimum_of(&c, melds);
+            assert_eq!(improving_mask_of(&c, melds, size as i32, threshold), improving_mask_reference(&c, melds, size as i32, threshold), "{c:?} melds {melds}");
+        }
     }
 }
