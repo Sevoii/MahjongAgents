@@ -1,10 +1,10 @@
 """Cluster worker: takes problems one at a time, simulates all of a problem's discards with Epsilon Prism and writes
-<results_dir>/problems/<source>.json as soon as that problem is done. Any number of workers (CPU and GPU jobs mixed)
-can run at once and be restarted at any time: finished problems are skipped, a problem is claimed by an atomic mkdir,
-and a claim whose worker died (no heartbeat for `stale_claim_minutes`) is taken over.
+<results_dir>/problems/<source>.json as soon as that problem is done. Any number of workers can run at once and be
+restarted at any time: finished problems are skipped, a problem is claimed by an atomic mkdir, and a claim whose worker
+died (no heartbeat for `stale_claim_minutes`) is taken over.
 
-    python worker.py cpu|gpu [--minutes N]   # started by run_worker.sbatch
-    python worker.py selftest                # a few seconds on the login node: checks the install
+    python worker.py gpu [--minutes N]   # started by run_worker.sbatch (cpu also works, about 20x slower)
+    python worker.py selftest            # a few seconds on the login node: checks the install
 """
 import argparse
 import hashlib
@@ -28,8 +28,15 @@ def load_config():
     return cfg
 
 
-def problem_seed(p):
-    return int.from_bytes(hashlib.sha256(f"wwyd:{p['source']}".encode()).digest()[:8], "little")
+def problems_dir(cfg) -> Path:
+    """Batch 0 (the first n_sims walls of every problem) goes to problems/, batch b > 0 (new walls) to problems-b<b>/."""
+    b = int(cfg.get("batch", 0))
+    return cfg["results_dir"] / ("problems" if b == 0 else f"problems-b{b}")
+
+
+def problem_seed(p, batch=0):
+    key = f"wwyd:{p['source']}" if batch == 0 else f"wwyd:{p['source']}:{batch}"
+    return int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "little")
 
 
 def claim(claims: Path, name: str, stale_s: float) -> bool:
@@ -91,23 +98,28 @@ def make_agent(kind):
     return load_agent("epsilon_prism", device="cpu")
 
 
+def bits(row):
+    return "".join("1" if x else "0" for x in row)
+
+
 def simulate(agent, p, n_sims, slots, threads, seed):
-    from mjsim import run_discard_simulation
+    from wwydsim import simulate as run
 
     before = dict(getattr(agent, "stats", {}) or {})
-    r = run_discard_simulation(hand=p["hand"], draw=p["draw"], discards=p["discards"], seat=p["seat"],
-                               round=p["round"], dora_indicators=p["dora_indicator"], n_sims=n_sims, model=agent,
-                               seed=seed, common_walls=True, slots=slots, threads=threads)
+    r = run(p["hand"], p["draw"], p["discards"], p["seat"], p["round"], p["dora_indicator"], n_sims, agent,
+            seed=seed, slots=slots, threads=threads)
     stats = r.agent_stats or {}
     raw = {
         "tiles": p["discards"],
-        # per discard, per simulation; simulation j of every discard used the same wall
+        # per discard, per wall; wall j is the same for every discard. Only walls with status 0 for every discard
+        # count (status: 0 played through, 1 ended before our turn, 2 abortive draw, 3 not played: wall dropped)
+        "status": ["".join(str(int(x)) for x in row) for row in r.status],
         "deltas": r.deltas.tolist(),
-        "won": ["".join("1" if x else "0" for x in row) for row in r.won],
-        "dealt_in": ["".join("1" if x else "0" for x in row) for row in r.dealt_in],
-        "draw": ["".join("1" if x else "0" for x in row) for row in r.exhaustive],
+        "won": [bits(row) for row in r.won],
+        "dealt_in": [bits(row) for row in r.dealt_in],
+        "draw": [bits(row) for row in r.exhaustive],
     }
-    meta = {"rerolls": r.rerolls, "seconds": round(r.seconds, 1),
+    meta = {"seconds": round(r.seconds, 1),
             # the agent's counters are cumulative: this problem's share. move_mismatch is expected (our forced
             # discard differs from Epsilon's own pick), so it is not recorded; fallback / errors should stay 0
             "agent_problems": {k: stats.get(k, 0) - before.get(k, 0) for k in ("fallback", "errors")}}
@@ -122,11 +134,11 @@ def selftest():
         "this riichienv is the PyPI one, not the fork: rerun setup.sh"
     cfg = load_config()
     p = json.load(open(HERE / "problems.json", encoding="utf-8"))[0]
-    raw, meta = simulate(make_agent("cpu"), p, 8, 16, 2, 1)
+    raw, meta = simulate(make_agent("cpu"), p, 8, 16, 1, 1)
     s = summarize(p, raw)
     for d in s["data"]:
         print(f"  {d['tile']}: mean {d['mean']:+.0f}, win {100 * d['win']:.0f}% ({d['num_sims']} sims)")
-    print(f"selftest ok ({meta['seconds']} s): riichienv {riichienv.__file__}; results go to {cfg['results_dir']}")
+    print(f"selftest ok ({meta['seconds']} s): riichienv {riichienv.__file__}; results go to {problems_dir(cfg)}")
 
 
 def main():
@@ -140,20 +152,21 @@ def main():
 
     t_start = time.time()
     cfg = load_config()
-    res = cfg["results_dir"]
-    out_dir, claims, err_dir = res / "problems", res / "claims", res / "errors"
+    batch = int(cfg.get("batch", 0))
+    out_dir = problems_dir(cfg)
+    claims, err_dir = cfg["results_dir"] / f"claims{batch or ''}", cfg["results_dir"] / "errors"
     for d in (out_dir, claims, err_dir):
         d.mkdir(parents=True, exist_ok=True)
     problems = json.load(open(HERE / "problems.json", encoding="utf-8"))
-    threads = int(os.environ.get("SLURM_CPUS_PER_TASK", "2"))
-    if a.kind == "cpu":
-        import torch
-        torch.set_num_threads(threads)
+    threads = int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))
+    import torch
+    torch.set_num_threads(threads)
     agent = make_agent(a.kind)
     slots = cfg["slots_gpu"] if a.kind == "gpu" else cfg["slots_cpu"]
     tag = f"{a.kind} {os.environ.get('SLURM_ARRAY_JOB_ID', os.environ.get('SLURM_JOB_ID', '-'))}" \
           f"_{os.environ.get('SLURM_ARRAY_TASK_ID', '-')} {socket.gethostname()}"
-    print(f"[{tag}] {len(problems)} problems x {cfg['n_sims']} sims per discard, threads={threads}", flush=True)
+    print(f"[{tag}] {len(problems)} problems x {cfg['n_sims']} walls per discard, batch {batch}, threads={threads}",
+          flush=True)
 
     stale_s = 60 * cfg["stale_claim_minutes"]
     deadline = t_start + 60 * a.minutes if a.minutes else None
@@ -174,16 +187,18 @@ def main():
             if (out_dir / f"{name}.json").exists():   # finished between the check and the claim
                 continue
             t0 = time.time()
-            raw, meta = simulate(agent, p, cfg["n_sims"], slots, threads, problem_seed(p))
+            seed = problem_seed(p, batch)
+            raw, meta = simulate(agent, p, cfg["n_sims"], slots, threads, seed)
             result = summarize(p, raw)
-            result.update(meta, worker=a.kind, host=socket.gethostname(), seed=problem_seed(p),
+            result.update(meta, worker=a.kind, host=socket.gethostname(), seed=seed, batch=batch,
                           finished_at=time.strftime("%Y-%m-%dT%H:%M:%S"), raw=raw)
             write_json(out_dir / f"{name}.json", result)
             dt = time.time() - t0
             slowest = max(slowest, dt)
             n_done += 1
             rounds = len(p["discards"]) * cfg["n_sims"]
-            print(f"[{tag}] {name}: {rounds} rounds in {dt:.0f} s ({rounds / dt:.1f}/s)", flush=True)
+            print(f"[{tag}] {name}: {rounds} rounds in {dt:.0f} s ({rounds / dt:.1f}/s), "
+                  f"{result['n_kept']} walls kept", flush=True)
         except Exception:
             msg = traceback.format_exc()
             print(f"[{tag}] {name} FAILED\n{msg}", flush=True)

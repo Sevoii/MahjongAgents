@@ -50,7 +50,7 @@ class RssSampler(threading.Thread):
 
 class ProgressTap:
     """Passes stdout through and keeps mjsim's progress lines (done simulations, seconds) for a steady-state rate."""
-    PAT = re.compile(r"\[mjsim\] (\d+)/(\d+) simulations, (\d+) s")
+    PAT = re.compile(r"\[(?:mjsim|wwydsim)\] (\d+)/(\d+) simulations, (\d+) s")
 
     def __init__(self, stream):
         self.stream, self.points = stream, []
@@ -117,17 +117,17 @@ def main():
         info.update(gpu=torch.cuda.get_device_name(0), gpu_mem_gb=gb(props.total_memory))
     print("[bench]", json.dumps(info), flush=True)
 
-    from mjsim import run_discard_simulation
+    from wwydsim import simulate as wwyd_simulate
     problems = json.load(open(ROOT / "problems.json", encoding="utf-8"))
     p = problems[a.problem]
     tap = ProgressTap(sys.stdout)
     sampler = RssSampler()
 
     def run(n_sims, slots):
-        return run_discard_simulation(hand=p["hand"], draw=p["draw"], discards=p["discards"], seat=p["seat"],
-                                      round=p["round"], dora_indicators=p["dora_indicator"], n_sims=n_sims,
-                                      model=agent, seed=worker.problem_seed(p), common_walls=True, slots=slots,
-                                      threads=cores, progress=True)
+        r = wwyd_simulate(p["hand"], p["draw"], p["discards"], p["seat"], p["round"], p["dora_indicator"], n_sims,
+                          agent, seed=worker.problem_seed(p), slots=slots, threads=cores, progress=True)
+        r.rerolls = int((~r.kept).sum())    # walls dropped (reported under the old name)
+        return r
 
     # warm-up: loads everything and (GPU) captures the CUDA graphs for the small row buckets
     t0 = time.time()

@@ -1,0 +1,5 @@
+# weights and built wheels are never committed (their READMEs list the files and sha256s)
+weights/*
+!weights/README.md
+wheels/*
+!wheels/README.md

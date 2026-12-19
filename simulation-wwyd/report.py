@@ -1,82 +1,133 @@
 """Progress so far, safe to run at any time (also while jobs run): `python report.py`.
 
-Every finished problem is its own file, <results_dir>/problems/<source>.json. This also collects them into
-<results_dir>/summary.json (source -> result, without the raw per-simulation data).
+Every finished problem is its own file, <results_dir>/problems/<source>.json (with the per-simulation data in `raw`).
+This collects them into <results_dir>/summary.json:
 
-Result format, as wwyd-bot's naga data: `data` (tile, mean, var, win, num_sims per discard) and `t_test` (Welch test,
-first answer vs the alternative), plus deal_in / draw rates, `paired` (each answer vs the alternative on the same walls)
-and `raw` (per-simulation results) in the problem files.
+    {source: {"data": [{tile, mean, var, win, num_sims, epsilon_ev, deal_in, draw, answer}, ...],   # best mean first
+              "paired": {tiles, mean_diff, stderr, n, p},     # the two best means, compared on the same walls
+              "answers", "picks", "n_walls", "n_kept", "dropped": {"early", "abortive"}}}
+
+Only walls that every discard played through count (a round that ended before our turn, or in an abortive draw, drops
+that wall for every discard). `var` is the population variance; `epsilon_ev` is Epsilon's own score of the discard at
+our decision (expected final utility, 1 unit = 135 Tenhou rank points; from problems.json). Extra batches
+(problems-b<k>/, new walls) are added to the same problem's walls when they simulated the same tiles.
 """
 import json
 import math
 import os
 from pathlib import Path
 
+import numpy as np
+
 HERE = Path(__file__).resolve().parent
 
 
 def p_two_sided(z):
-    return math.erfc(abs(z) / math.sqrt(2))   # normal approximation (thousands of sims per discard)
+    return math.erfc(abs(z) / math.sqrt(2))   # normal approximation (thousands of walls)
 
 
-def mean_var(xs):
-    n = len(xs)
-    m = sum(xs) / n
-    return m, sum((x - m) ** 2 for x in xs) / n      # population variance, as in the naga data
+def _bits(s):
+    return np.frombuffer(s.encode(), np.uint8) == ord("1")
+
+
+def _status(s):
+    return np.frombuffer(s.encode(), np.uint8) - ord("0")
+
+
+def combine(raws):
+    """Join several batches' raw data (same tiles) wall by wall."""
+    raws = [r for r in raws if r]
+    tiles = raws[0]["tiles"]
+    assert all(r["tiles"] == tiles for r in raws), "batches simulated different tiles"
+    out = {"tiles": tiles}
+    for k in ("status", "won", "dealt_in", "draw"):
+        out[k] = ["".join(r[k][i] for r in raws) for i in range(len(tiles))]
+    out["deltas"] = [sum((r["deltas"][i] for r in raws), []) for i in range(len(tiles))]
+    return out
 
 
 def summarize(problem, raw):
     tiles = raw["tiles"]
-    deltas = raw["deltas"]
-    n = len(deltas[0])
+    status = np.array([_status(s) for s in raw["status"]])
+    kept = (status == 0).all(axis=0)
+    walls_dropped = ~kept
+    early = int((walls_dropped & (status == 1).any(axis=0)).sum())
+    n = int(kept.sum())
+    deltas = np.array(raw["deltas"], np.float64)[:, kept]
+    ev = problem.get("epsilon_ev") or {}
     data = []
     for i, t in enumerate(tiles):
-        m, v = mean_var(deltas[i])
-        data.append({"tile": t, "mean": m, "var": v, "win": raw["won"][i].count("1") / n, "num_sims": n,
-                     "deal_in": raw["dealt_in"][i].count("1") / n, "draw": raw["draw"][i].count("1") / n})
+        x = deltas[i]
+        e = ev.get(t) or {}
+        data.append({"tile": t, "mean": float(x.mean()) if n else None, "var": float(x.var()) if n else None,
+                     "win": float(_bits(raw["won"][i])[kept].mean()) if n else None, "num_sims": n,
+                     "epsilon_ev": e.get("ev"),
+                     "deal_in": float(_bits(raw["dealt_in"][i])[kept].mean()) if n else None,
+                     "draw": float(_bits(raw["draw"][i])[kept].mean()) if n else None,
+                     "answer": t in problem["answers"]})
+        if "ev_riichi" in e:
+            data[-1]["epsilon_ev_riichi"] = e["ev_riichi"]
+    order = sorted(range(len(tiles)), key=lambda i: -(data[i]["mean"] if n else 0))
     out = {"source": problem["source"], "index": problem["index"], "answers": problem["answers"],
-           "alt": problem["alt"], "alt_by": problem["alt_by"], "alt_rank": problem["alt_rank"],
-           "model": "epsilon_prism v760", "data": data}
-    j = tiles.index(problem["alt"])
-    b = data[j]
-    a = data[tiles.index(problem["answers"][0])]
-    v1, v2 = a["var"] / (n - 1), b["var"] / (n - 1)
-    se = math.sqrt(v1 + v2)
-    t = (a["mean"] - b["mean"]) / se if se else 0.0
-    df = (v1 + v2) ** 2 / (v1 ** 2 / (n - 1) + v2 ** 2 / (n - 1)) if se else float(n - 1)
-    out["t_test"] = {"tiles": [a["tile"], b["tile"]], "t": abs(t), "df": df, "p": p_two_sided(t)}
-    out["paired"] = []
-    for ans in problem["answers"]:
-        i = tiles.index(ans)
-        md, vd = mean_var([x - y for x, y in zip(deltas[i], deltas[j])])
-        sed = math.sqrt(vd / (n - 1))
-        out["paired"].append({"tiles": [ans, b["tile"]], "mean_diff": md, "stderr": sed,
-                              "p": p_two_sided(md / sed) if sed else 1.0})
+           "picks": problem.get("picks", []), "model": "epsilon_prism v760",
+           "data": [data[i] for i in order], "n_walls": int(status.shape[1]), "n_kept": n,
+           "dropped": {"early": early, "abortive": int(walls_dropped.sum()) - early}}
+    out["paired"] = paired(tiles, deltas, order[0], order[1]) if len(tiles) > 1 and n > 1 else None
+    out["paired_all"] = [paired(tiles, deltas, a, b) for k, a in enumerate(order) for b in order[k + 1:]] \
+        if n > 1 else []
     return out
+
+
+def paired(tiles, deltas, a, b):
+    """Discard a minus discard b on the same walls."""
+    d = deltas[a] - deltas[b]
+    n = len(d)
+    se = float(d.std() / math.sqrt(n - 1))
+    md = float(d.mean())
+    return {"tiles": [tiles[a], tiles[b]], "mean_diff": md, "stderr": se, "n": n,
+            "p": p_two_sided(md / se) if se else 1.0}
+
+
+def collect(res: Path, problems):
+    """source -> summary (batches joined), from every problems*/ folder of the results."""
+    by_src = {p["source"]: p for p in problems}
+    raws = {}
+    dirs = sorted(d for d in res.glob("problems*") if d.is_dir())
+    meta = {}
+    for d in dirs:
+        for f in sorted(d.glob("*.json")):
+            r = json.loads(f.read_text(encoding="utf-8"))
+            raws.setdefault(r["source"], []).append(r["raw"])
+            m = meta.setdefault(r["source"], {"seconds": 0.0, "agent_problems": 0})
+            m["seconds"] += r.get("seconds", 0.0)
+            m["agent_problems"] += sum(r.get("agent_problems", {}).values())
+    summary = {}
+    for src, rs in raws.items():
+        if src in by_src:
+            summary[src] = summarize(by_src[src], combine(rs) if len(rs) > 1 else rs[0])
+    return summary, meta
 
 
 def main():
     cfg = json.load(open(os.environ.get("WWYD_CONFIG", HERE / "config.json"), encoding="utf-8"))
     res = Path(cfg["results_dir"].format(netid=cfg["netid"]))
     problems = json.load(open(HERE / "problems.json", encoding="utf-8"))
-    files = sorted((res / "problems").glob("*.json"))
-    summary = {}
-    for f in files:
-        r = json.loads(f.read_text(encoding="utf-8"))
-        r.pop("raw", None)
-        summary[r["source"]] = r
+    summary, meta = collect(res, problems)
+    slim = {src: {k: v for k, v in s.items() if k not in ("source",)} for src, s in summary.items()}
     tmp = res / ".summary.json.tmp"
-    tmp.write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    tmp.write_text(json.dumps(slim, indent=1), encoding="utf-8")
     os.replace(tmp, res / "summary.json")
 
-    running = [d for d in (res / "claims").glob("*") if ".stale." not in d.name] if (res / "claims").exists() else []
+    claims = [d for c in res.glob("claims*") for d in c.glob("*") if ".stale." not in d.name]
     errors = len(list((res / "errors").glob("*.txt"))) if (res / "errors").exists() else 0
-    bad = sum(sum(r.get("agent_problems", {}).values()) for r in summary.values())
-    secs = sorted(r["seconds"] for r in summary.values())
+    bad = sum(m["agent_problems"] for m in meta.values())
+    secs = sorted(m["seconds"] for m in meta.values())
     print(f"problems done: {len(summary)}/{len(problems)} ({100 * len(summary) / len(problems):.1f}%), "
-          f"running now: {len(running)}, failed attempts: {errors}")
+          f"running now: {len(claims)}, failed attempts: {errors}")
     if secs:
         print(f"time per problem: median {secs[len(secs) // 2]:.0f} s")
+        kept = sum(s["n_kept"] for s in summary.values()) / max(1, sum(s["n_walls"] for s in summary.values()))
+        print(f"walls kept: {100 * kept:.1f}%")
     if bad:
         print(f"WARNING: {bad} agent fallbacks / errors recorded (see agent_problems in the problem files)")
     print(f"wrote {res / 'summary.json'}")

@@ -7,7 +7,8 @@ KIND=$1
 shift
 cd "$SLURM_SUBMIT_DIR"
 module purge >/dev/null 2>&1 || true
-if [ -s "$WWYD_VENV/.module" ]; then module load "$(cat "$WWYD_VENV/.module")"; fi
+MOD=$(cat "$WWYD_VENV/.module" 2>/dev/null || true)
+if [ -n "$MOD" ]; then module load "$MOD"; fi
 source "$WWYD_VENV/bin/activate"
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
 # keep every cache off /home (about 10 GB on Adroit)

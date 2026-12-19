@@ -3,6 +3,7 @@
   "results_dir": "/scratch/network/{netid}/wwyd-results",
   "venv_dir": "/scratch/network/{netid}/wwyd-venv",
   "n_sims": 2500,
+  "batch": 0,
   "cpu_workers": 8,
   "cpu_cores_per_worker": 2,
   "cpu_mem": "2400M",

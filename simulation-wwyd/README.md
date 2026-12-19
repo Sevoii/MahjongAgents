@@ -1,8 +1,10 @@
 # wwyd discard simulations (internal, do not share further)
 
 Simulates 1,113 "what would you discard" problems with the Epsilon Prism mahjong AI: for each problem, the accepted
-answer and one alternative discard, 2,500 simulated rounds each (about 5.7 million rounds in all). Everything is
-prebuilt; you only need to set it up once and submit. Written for Princeton's Adroit cluster (Slurm).
+answer and 1-2 alternative discards, 2,500 simulated rounds each (about 10 million rounds in all). Every discard of a
+problem plays the same 2,500 walls; a wall whose round ends before our turn, or in an abortive draw, is dropped for all
+of them. Everything is prebuilt; you only need to set it up once and submit. Written for Princeton's Adroit cluster
+(Slurm).
 
 ## What you do
 
@@ -41,13 +43,19 @@ prebuilt; you only need to set it up once and submit. Written for Princeton's Ad
 6. Send back the finished problems, whenever you like (partial is fine, send again later for the rest):
 
    ```
-   cd /scratch/network/<netid> && tar czf wwyd-results.tar.gz wwyd-results/problems
+   cd /scratch/network/<netid> && tar czf wwyd-results.tar.gz wwyd-results/problems* wwyd-results/summary.json
    ```
 
 ## Expected time
 
-Roughly 3 to 6 hours of running jobs, depending on how busy the queue is (Adroit allows each user 4 GPUs and 80 CPU
+Roughly 4 to 8 hours of running jobs, depending on how busy the queue is (Adroit allows each user 4 GPUs and 80 CPU
 cores at once for jobs up to 4 hours).
+
+## More rounds later (only if asked)
+
+Set `"batch": 1` in `config.json` (then 2, 3, ...) and run `bash submit.sh` again: each batch plays new walls for the
+same discards and is saved in `wwyd-results/problems-b1/` etc.; `report.py` adds the batches together. Send back the
+whole `wwyd-results/problems*` folders.
 
 ## If something goes wrong
 

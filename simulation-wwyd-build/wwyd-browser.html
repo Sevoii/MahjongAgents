@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WWYD Browser</title>
+<style>
+  :root {
+    --bg: #f4f2ee; --panel: #ffffff; --ink: #1d1d1f; --muted: #6b6b70; --line: #e3e0da;
+    --felt: #1f5a43; --felt-ink: #f3efe2; --accent: #2f6fd6; --good: #2e8b57; --bad: #c4433a;
+    --good-bg: #e6f4ec; --bad-bg: #fbe9e7; --hl: #fff6d6; --bar: #c9d7f2;
+    --tw: clamp(17px, calc((100vw - 84px) / 14.6), 58px);   /* 14 tiles + the draw gap always fit */
+  }
+  @media (max-width: 560px) {
+    .wrap { padding: 10px; } .table { padding: 12px 12px 14px; } .meta { font-size: 15px; }
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141416; --panel: #1d1d20; --ink: #ececef; --muted: #9a9aa2; --line: #2e2e33;
+      --felt: #183f31; --felt-ink: #efe9d6; --accent: #7aa7ff; --good: #5cc78a; --bad: #ff7b70;
+      --good-bg: #183324; --bad-bg: #3a1f1c; --hl: #3a3520; --bar: #2c3f66;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 16px; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 14px; }
+  header h1 { font-size: 18px; margin: 0 8px 0 0; letter-spacing: .02em; }
+  .ctrl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, select, input[type=text] {
+    font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 10px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  input[type=text] { width: 9.5em; }
+  .count { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .spacer { flex: 1; }
+
+  .table { background: var(--felt); color: var(--felt-ink); border-radius: 14px; padding: 16px 18px 20px; }
+  .info { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+          margin-bottom: 14px; }
+  .meta { font-weight: 700; font-size: 17px; letter-spacing: .03em; }
+  .meta span { margin-right: 14px; white-space: nowrap; }
+  .meta .kanji { font-weight: 800; }
+  .src { font-size: 13px; opacity: .8; font-weight: 500; }
+  .dora { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .wall { display: flex; gap: 1px; }
+  .wall img, .wall .back { width: calc(var(--tw) * .5); aspect-ratio: 66 / 90; display: block; }
+  .wall .back { border-radius: 3px; background: linear-gradient(160deg, #e8a33d, #c77a17);
+                box-shadow: inset 0 0 0 1.5px rgba(255,255,255,.35), 0 1px 0 rgba(0,0,0,.25); }
+  .tile { aspect-ratio: 66 / 90; }
+  .loading { padding: 40px 0; text-align: center; opacity: .85; }
+  .hand { display: flex; align-items: flex-end; flex-wrap: nowrap; }
+  .hand .gap { width: calc(var(--tw) * .28); }
+  .tile { width: var(--tw); display: block; border-radius: 4px; cursor: pointer; transition: transform .08s; }
+  .tile:hover { transform: translateY(-4px); }
+  .tile.pick { transform: translateY(-10px); outline: 3px solid #ffd76a; outline-offset: -1px; }
+  .tile.ans { outline: 3px solid #6fe3a0; outline-offset: -1px; }
+  .tile.pick.wrong { outline-color: #ff8a80; }
+  .hint { font-size: 12px; opacity: .7; margin-top: 10px; }
+
+  .toggles { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 14px 2px; }
+  .toggles label { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px;
+          margin-bottom: 12px; }
+  .card h2 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .card h2 small { font-weight: 400; color: var(--muted); font-size: 12.5px; }
+  .card h2 a { font-weight: 400; font-size: 12.5px; color: var(--accent); }
+  .answer-line { display: flex; align-items: center; gap: 8px; font-weight: 700; margin-bottom: 8px; flex-wrap: wrap; }
+  .verdict { font-weight: 600; padding: 2px 8px; border-radius: 999px; font-size: 13px; }
+  .verdict.good { background: var(--good-bg); color: var(--good); }
+  .verdict.bad { background: var(--bad-bg); color: var(--bad); }
+  .comment { line-height: 1.9; }
+  .it { height: 1.55em; vertical-align: -0.38em; margin: 0 1px; border-radius: 2px; }
+  .it.sm { height: 1.35em; vertical-align: -0.33em; }
+  table.data .it { height: 34px; vertical-align: middle; }
+  table.data .it.sm { height: 26px; margin: 1px 0; }
+  .tests .it { height: 26px; vertical-align: middle; }
+
+  .scroll { overflow-x: auto; }
+  table.data { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 14px; }
+  table.data th, table.data td { padding: 5px 8px; text-align: right; border-bottom: 1px solid var(--line);
+                                 white-space: nowrap; }
+  table.data th { color: var(--muted); font-weight: 600; font-size: 12.5px; }
+  table.data th:first-child, table.data td:first-child { text-align: left; }
+  table.data td.waits { text-align: left; white-space: normal; min-width: 9em; }
+  table.data tr.is-ans td { background: var(--hl); }
+  .evcell { position: relative; min-width: 6.5em; }
+  .evbar { position: absolute; left: 0; top: 18%; bottom: 18%; background: var(--bar); border-radius: 3px;
+           z-index: 0; opacity: .8; }
+  .evcell span { position: relative; z-index: 1; }
+  .tag { font-size: 11px; color: var(--muted); margin-left: 4px; }
+  .tests { margin-top: 10px; font-size: 13.5px; display: grid; gap: 4px; }
+  .test { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .sig { font-size: 12px; padding: 1px 7px; border-radius: 999px; background: var(--line); color: var(--muted); }
+  .sig.yes { background: var(--good-bg); color: var(--good); }
+  .note { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+  .empty { color: var(--muted); font-style: italic; }
+  .hidden { display: none !important; }
+  kbd { font: 12px ui-monospace, monospace; border: 1px solid var(--line); border-bottom-width: 2px;
+        border-radius: 4px; padding: 0 4px; }
+  footer { color: var(--muted); font-size: 12.5px; margin: 18px 2px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>WWYD</h1>
+    <div class="ctrl">
+      <button id="prev" title="Previous (←)">← Prev</button>
+      <button id="rand" title="Random (R)">Random</button>
+      <button id="next" title="Next (→)">Next →</button>
+      <span class="count" id="count"></span>
+    </div>
+    <div class="spacer"></div>
+    <div class="ctrl">
+      <select id="set" aria-label="Problem set">
+        <option value="">All sets</option>
+      </select>
+      <select id="filter" aria-label="Filter">
+        <option value="">All problems</option>
+        <option value="naga">Has NAGA analysis</option>
+        <option value="epsdis">Epsilon prefers another tile (p &lt; 0.1)</option>
+        <option value="dealer">Dealer seat only</option>
+      </select>
+      <input type="text" id="jump" placeholder="Go to (e.g. 300-116)" aria-label="Go to problem">
+    </div>
+  </header>
+
+  <section class="table" aria-label="Problem">
+    <div class="info">
+      <div class="meta" id="meta"></div>
+      <div class="dora"><span>Dora indicator</span><div class="wall" id="wall"></div></div>
+    </div>
+    <div class="hand" id="hand"></div>
+    <div class="hint">Click a tile to lock in your discard.</div>
+  </section>
+
+  <div class="toggles">
+    <label><input type="checkbox" id="showAnswer"> Show answer</label>
+    <label><input type="checkbox" id="showOther"> Show analysis (pystyle, NAGA, Epsilon Prism)</label>
+  </div>
+
+  <div id="answer" class="card hidden"></div>
+  <div id="other" class="hidden">
+    <div id="eps" class="card"></div>
+    <div id="naga" class="card"></div>
+    <div id="pys" class="card"></div>
+  </div>
+
+  <footer>
+    Keys: <kbd>←</kbd> <kbd>→</kbd> browse · <kbd>R</kbd> random · <kbd>A</kbd> answer · <kbd>S</kbd> analysis.
+    Links to a problem use the address bar (#source). Problems and tiles load from the <a href="https://github.com/Sevoii/wwyd-bot" target="_blank" rel="noopener">wwyd-bot</a> repository.
+  </footer>
+</div>
+
+<script>
+(async () => {
+  // Problems and tile art come straight from the wwyd-bot repository, so this page always shows the latest data.
+  const REPO = "https://raw.githubusercontent.com/Sevoii/wwyd-bot/refs/heads/master/src/assets";
+  const TILE_RE = /^([0-9][mps]|[1-7]z)$/;
+  const tileUrl = (n) => `${REPO}/naga/${n}.png`;
+  const KANJI = { E: "東", S: "南", W: "西", N: "北" };
+  const WIND = { E: "East", S: "South", W: "West", N: "North" };
+  const HONOR = { E: "1z", S: "2z", W: "3z", N: "4z", P: "5z", F: "6z", C: "7z" };
+  const SUIT = { m: 0, p: 1, s: 2, z: 3 };
+  const $ = (id) => document.getElementById(id);
+
+  // ---- helpers -------------------------------------------------------------------------------------------------
+  const norm = (t) => { const base = String(t).replace("(r)", ""); return HONOR[base] || base; };
+  const isRiichi = (t) => String(t).includes("(r)");
+  const img = (t, cls = "it") => {
+    const n = norm(t);
+    return TILE_RE.test(n) ? `<img class="${cls}" src="${tileUrl(n)}" alt="${n}" title="${n}">` : `<b>${n}</b>`;
+  };
+  const tileLabel = (t) => img(t) + (isRiichi(t) ? '<span class="tag">riichi</span>' : "");
+  const answers = (w) => (Array.isArray(w.answer) ? w.answer : [w.answer]).map(norm);
+  const fmt = (x, dp = 0) => Number(x).toLocaleString("en-US", { minimumFractionDigits: dp, maximumFractionDigits: dp });
+  const signed = (x) => (x >= 0 ? "+" : "−") + fmt(Math.abs(x));
+  const pct = (x, dp = 1) => (x * 100).toFixed(dp) + "%";
+  const pText = (p) => (p < 0.001 ? "p < 0.001" : `p = ${p.toFixed(3)}`);
+  const se = (d) => Math.sqrt(d.var / d.num_sims);
+  const sortTiles = (a) => a.slice().sort((x, y) => (SUIT[x[1]] - SUIT[y[1]]) || ((+x[0] || 5) - (+y[0] || 5)));
+  const compress = (tiles) => {   // pystyle wait list as tile images
+    return sortTiles(tiles.map(norm)).map((t) => img(t, "it sm")).join("");
+  };
+
+  const epsDisagrees = (w) => {
+    const e = w.epsilon_prism; if (!e || !e.paired) return false;
+    const ans = answers(w);
+    const top = e.data.reduce((a, b) => (b.mean > a.mean ? b : a));
+    if (ans.includes(norm(top.tile))) return false;
+    return e.paired.some((t) => t.mean_diff < 0 && t.p < 0.1 && ans.includes(norm(t.tiles[0])));
+  };
+
+  // ---- data ----------------------------------------------------------------------------------------------------
+  $("meta").textContent = "Loading problems…";
+  let ALL;
+  try {
+    const r = await fetch(`${REPO}/wwyd.json`, { cache: "no-cache" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    ALL = await r.json();
+  } catch (err) {
+    $("meta").innerHTML = `Could not load the problems from GitHub (${escapeHtml(err.message)}). ` +
+      "This page needs an internet connection.";
+    return;
+  }
+
+  // ---- state ---------------------------------------------------------------------------------------------------
+  let list = ALL.map((_, i) => i);
+  let pos = 0;
+  let pick = null;
+  let shown = null;   // source on screen: a pick belongs to one problem
+  const sets = [...new Set(ALL.map((w) => w.source.replace(/-\d+$/, "")))];
+  for (const s of sets) $("set").insertAdjacentHTML("beforeend", `<option value="${s}">${s}</option>`);
+
+  const saved = JSON.parse(localStorage.getItem("wwyd-browser") || "{}");
+  $("showAnswer").checked = !!saved.answer;
+  $("showOther").checked = !!saved.other;
+  const save = () => localStorage.setItem("wwyd-browser",
+    JSON.stringify({ answer: $("showAnswer").checked, other: $("showOther").checked }));
+
+  function applyFilter(keepSource) {
+    const set = $("set").value, f = $("filter").value;
+    const cur = keepSource ?? ALL[list[pos]]?.source;
+    list = ALL.map((w, i) => [w, i]).filter(([w]) =>
+      (!set || w.source.startsWith(set + "-")) &&
+      (f !== "naga" || w.naga) &&
+      (f !== "dealer" || w.seat === "E") &&
+      (f !== "epsdis" || epsDisagrees(w))).map(([, i]) => i);
+    const k = list.findIndex((i) => ALL[i].source === cur);
+    pos = k >= 0 ? k : 0;
+    render();
+  }
+
+  // ---- rendering -----------------------------------------------------------------------------------------------
+  function render() {
+    if (!list.length) {
+      $("meta").innerHTML = "No problems match this filter."; $("hand").innerHTML = ""; $("wall").innerHTML = "";
+      $("count").textContent = "0 / 0"; $("answer").classList.add("hidden"); $("other").classList.add("hidden");
+      return;
+    }
+    const w = ALL[list[pos]];
+    if (shown !== w.source) { pick = null; shown = w.source; }
+    if (location.hash.slice(1) !== encodeURIComponent(w.source)) history.replaceState(null, "", "#" + encodeURIComponent(w.source));
+    $("count").textContent = `${pos + 1} / ${list.length}`;
+    $("meta").innerHTML =
+      `<span>Round <span class="kanji">${KANJI[w.round]}</span></span>` +
+      `<span>Seat <span class="kanji">${KANJI[w.seat]}</span>${w.seat === "E" ? " (dealer)" : ""}</span>` +
+      `<span>Turn ${w.turn}</span><span class="src">${w.source}</span>`;
+    const back = '<div class="back"></div>';
+    $("wall").innerHTML = back + back + img(w.indicator, "") + back + back + back + back;
+
+    const ans = answers(w);
+    const showA = $("showAnswer").checked;
+    const hand = w.hand.map((t, i) => ({ t, i })).concat([{ t: w.draw, i: 13 }]);
+    $("hand").innerHTML = hand.map(({ t, i }) => {
+      const cls = ["tile"];
+      if (pick === i) cls.push("pick");
+      if (showA && ans.includes(norm(t))) cls.push("ans");
+      if (showA && pick === i && !ans.includes(norm(t))) cls.push("wrong");
+      return (i === 13 ? '<div class="gap"></div>' : "") +
+        `<img class="${cls.join(" ")}" data-i="${i}" src="${tileUrl(norm(t))}" alt="${norm(t)}" title="${norm(t)}">`;
+    }).join("");
+
+    // answer
+    const A = $("answer");
+    A.classList.toggle("hidden", !showA);
+    if (showA) {
+      let verdict = "";
+      if (pick !== null) {
+        const mine = norm(pick === 13 ? w.draw : w.hand[pick]);
+        verdict = ans.includes(mine) ? '<span class="verdict good">Your pick matches</span>'
+                                     : `<span class="verdict bad">You picked ${img(mine)}</span>`;
+      }
+      const comment = (w.comment || []).map((x) => Array.isArray(x) ? x.map((t) => img(t)).join("") : escapeHtml(x)).join("");
+      A.innerHTML = `<div class="answer-line">Answer: ${ans.map((t) => img(t)).join(" ")} ${verdict}</div>` +
+        `<div class="comment">${comment || '<span class="empty">No explanation.</span>'}</div>`;
+    }
+
+    // analysis
+    const showO = $("showOther").checked;
+    $("other").classList.toggle("hidden", !showO);
+    if (showO) { renderEps(w, ans); renderNaga(w, ans); renderPys(w, ans); }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  // bars run from a bit below the lowest EV shown to the highest, so close values are still told apart
+  const barRange = (vals) => {
+    const mn = Math.min(...vals), mx = Math.max(...vals), pad = (mx - mn) * 0.35 || Math.abs(mx) * 0.1 || 1;
+    return [mn - pad, mx];
+  };
+  function evCell(mean, lo, hi) {
+    const span = hi - lo || 1;
+    const w = Math.min(100, Math.max(4, ((mean - lo) / span) * 100));
+    return `<td class="evcell"><div class="evbar" style="width:${w}%"></div><span>${signed(mean)}</span></td>`;
+  }
+
+  function simTable(rows, ans, extra) {
+    const [lo, hi] = barRange(rows.map((d) => d.mean));
+    const sorted = rows.slice().sort((a, b) => b.mean - a.mean);
+    return `<div class="scroll"><table class="data"><thead><tr><th>Tile</th><th>EV</th><th>SE</th><th>95% CI</th>` +
+      `<th>Win</th>${extra ? "<th>Deal-in</th><th>Draw</th>" : ""}<th>Sims</th></tr></thead><tbody>` +
+      sorted.map((d) => {
+        const s = se(d);
+        return `<tr class="${ans.includes(norm(d.tile)) ? "is-ans" : ""}"><td>${tileLabel(d.tile)}</td>` +
+          evCell(d.mean, lo, hi) + `<td>${fmt(s)}</td><td>${fmt(d.mean - 1.96 * s)} … ${fmt(d.mean + 1.96 * s)}</td>` +
+          `<td>${pct(d.win)}</td>` + (extra ? `<td>${d.deal_in != null ? pct(d.deal_in) : "–"}</td><td>${d.draw != null ? pct(d.draw) : "–"}</td>` : "") +
+          `<td>${fmt(d.num_sims)}</td></tr>`;
+      }).join("") + "</tbody></table></div>";
+  }
+
+  function testLine(label, a, b, diff, s, p, df) {
+    return `<div class="test">${label}: ${img(a)} − ${img(b)} = <b>${signed(diff)}</b> ± ${fmt(s)}` +
+      ` <span class="sig ${p < 0.1 ? "yes" : ""}">${pText(p)}${df ? "" : ""}</span></div>`;
+  }
+
+  function renderEps(w, ans) {
+    const C = $("eps"), e = w.epsilon_prism;
+    if (!e) { C.innerHTML = "<h2>Epsilon Prism v760</h2><div class='empty'>No simulation.</div>"; return; }
+    let tests = "";
+    for (const t of e.paired || []) tests += testLine("Paired", t.tiles[0], t.tiles[1], t.mean_diff, t.stderr, t.p);
+    const alt = e.alt ? ` · compared against ${e.alt_by === "model_s" ? "Model S" : "pystyle"}'s pick ${img(e.alt)}` : "";
+    C.innerHTML = `<h2>Epsilon Prism v760 <small>${fmt(e.data[0].num_sims)} rounds per discard${alt}</small></h2>` +
+      simTable(e.data, ans, true) + (tests ? `<div class="tests">${tests}</div>` : "") +
+      `<div class="note">Points over the round from this seat (East 1, even scores, from the first turn). ` +
+      `Every discard is played on the same random deals, so the paired test is the one to trust.</div>`;
+  }
+
+  function renderNaga(w, ans) {
+    const C = $("naga"), n = w.naga;
+    if (!n) { C.classList.add("hidden"); return; }
+    C.classList.remove("hidden");
+    const t = n.t_test;
+    const tests = t ? testLine("Welch", t.tiles[0], t.tiles[1],
+      n.data.find((d) => d.tile === t.tiles[0]).mean - n.data.find((d) => d.tile === t.tiles[1]).mean,
+      Math.sqrt(se(n.data.find((d) => d.tile === t.tiles[0])) ** 2 + se(n.data.find((d) => d.tile === t.tiles[1])) ** 2), t.p) : "";
+    C.innerHTML = `<h2>NAGA <small>always simulated as dealer, East 1</small>` +
+      (n.url ? `<a href="${n.url}" target="_blank" rel="noopener">open viewer ↗</a>` : "") + `</h2>` +
+      simTable(n.data, ans, false) + (tests ? `<div class="tests">${tests}</div>` : "");
+  }
+
+  function renderPys(w, ans) {
+    const C = $("pys"), rows = (w.pystyle || []).slice().sort((a, b) => b.value - a.value);
+    if (!rows.length) { C.innerHTML = "<h2>pystyle</h2><div class='empty'>No pystyle analysis.</div>"; return; }
+    const [lo, hi] = barRange(rows.map((r) => r.value));
+    C.innerHTML = `<h2>pystyle <small>expected value by tile efficiency (mahjong-cpp)</small></h2>` +
+      `<div class="scroll"><table class="data"><thead><tr><th>Tile</th><th>Shanten</th><th>Waits</th>` +
+      `<th style="text-align:left">Wait tiles</th><th>EV</th><th>Win</th><th>Tenpai</th></tr></thead><tbody>` +
+      rows.map((r) => `<tr class="${ans.includes(norm(r.tile)) ? "is-ans" : ""}"><td>${img(r.tile)}` +
+        `${r.back ? '<span class="tag">backward</span>' : ""}</td><td>${r.shanten}</td>` +
+        `<td>${r.wait_count} (${r.wait_unique})</td><td class="waits">${compress(r.wait_types)}</td>` +
+        evCell(r.value, lo, hi).replace(signed(r.value), fmt(r.value)) +
+        `<td>${pct(r.winning)}</td><td>${pct(r.tenpai)}</td></tr>`).join("") +
+      "</tbody></table></div>";
+  }
+
+  // ---- navigation ----------------------------------------------------------------------------------------------
+  const go = (k) => { if (!list.length) return; pos = (k + list.length) % list.length; pick = null; render(); };
+  $("prev").onclick = () => go(pos - 1);
+  $("next").onclick = () => go(pos + 1);
+  $("rand").onclick = () => go(Math.floor(Math.random() * list.length));
+  $("set").onchange = () => applyFilter();
+  $("filter").onchange = () => applyFilter();
+  $("showAnswer").onchange = () => { save(); render(); };
+  $("showOther").onchange = () => { save(); render(); };
+  $("hand").onclick = (ev) => {
+    const i = ev.target.dataset && ev.target.dataset.i;
+    if (i === undefined) return;
+    pick = pick === +i ? null : +i;
+    render();
+  };
+  $("jump").onkeydown = (ev) => {
+    if (ev.key !== "Enter") return;
+    const q = ev.target.value.trim();
+    if (!q) return;
+    let i = ALL.findIndex((w) => w.source.toLowerCase() === q.toLowerCase());
+    if (i < 0 && /^\d+$/.test(q)) i = +q - 1 < ALL.length ? +q - 1 : -1;
+    if (i < 0) i = ALL.findIndex((w) => w.source.toLowerCase().includes(q.toLowerCase()));
+    if (i < 0) { ev.target.style.borderColor = "var(--bad)"; return; }
+    ev.target.style.borderColor = "";
+    $("set").value = ""; $("filter").value = "";
+    applyFilter(ALL[i].source);
+    ev.target.blur();
+  };
+  document.addEventListener("keydown", (ev) => {
+    if (ev.target.tagName === "INPUT" && ev.target.type === "text" || ev.target.tagName === "SELECT") return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.key === "ArrowLeft") go(pos - 1);
+    else if (ev.key === "ArrowRight") go(pos + 1);
+    else if (ev.key === "r" || ev.key === "R") go(Math.floor(Math.random() * list.length));
+    else if (ev.key === "a" || ev.key === "A") { $("showAnswer").click(); }
+    else if (ev.key === "s" || ev.key === "S") { $("showOther").click(); }
+  });
+  window.addEventListener("hashchange", () => {
+    const s = decodeURIComponent(location.hash.slice(1));
+    if (s && ALL[list[pos]]?.source !== s) { $("set").value = ""; $("filter").value = ""; applyFilter(s); }
+  });
+
+  applyFilter(decodeURIComponent(location.hash.slice(1)) || ALL[0].source);
+})();
+</script>
+</body>
+</html>
