@@ -133,14 +133,14 @@ class MiaiVecEnvAgent:
     name = "miai"
 
     def __init__(self, device=None, bot=None, weights=None, controlled=None, strict: bool = False, name: str = "miai",
-                 fast: Optional[bool] = None, precision: str = "tf32"):
+                 fast: Optional[bool] = None, precision: str = "fp16"):
         path, default_bot = resolve_weights(weights)
         self.name = name
         self.bot = bot or default_bot
         self.device = torch.device(device) if device is not None else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
         self.net = MikiriNet.from_safetensors(path, self.device)
-        # fast: bf16 + CUDA graphs (fast.py), default on CUDA; the fp32 reference step otherwise
+        # fast: the GPU fast path with CUDA graphs (fast.py), default on CUDA; the fp32 reference step otherwise
         self.fast = (self.device.type == "cuda") if fast is None else bool(fast)
         self._fast = None
         self.precision = precision
