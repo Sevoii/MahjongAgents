@@ -10,14 +10,18 @@ the same network with
   are rounded to bf16 as the model itself does (the C++ engine and ``MikiriNet.step``); the ring stores them as bf16
   (tf32) or as fp16 (fp16: every bf16-rounded value is exact in fp16, and attention then reads it without a cast);
 * the cell embedding as one ``embedding_bag`` (sum) instead of materializing ``[B, keys, slots, width]``;
-* a ring of ``window`` slots: the fresh k / v are written first and attention reads the ring in place through
-  ``scaled_dot_product_attention`` (GQA), so the history is never concatenated or converted to fp32;
+* a ring of ``window`` slots: the fresh k / v are written first, then each stream's history is gathered and attended
+  with two batched matmuls (GQA), so it is never concatenated or converted to fp32;
+* residual linears as one in-place ``addmm`` into the fp32 residual (accumulated in fp32, no separate cast and add);
+  the FFN's relu^2 stays in the GEMM dtype (on the fp16 path the down projection reads fp16 anyway, and the square of
+  an fp16 value rounds the same either way);
 * no host synchronization inside ``step`` (resets via ``torch.where``), so it can be captured;
+* ``step(..., n_out=n)`` returns logits for the first ``n`` rows only: the other rows (frames whose logits nobody
+  reads) stop after the last layer has written its k / v, skipping the rest of that layer and the readout;
 * ``FastMikiri.step`` replays a CUDA graph captured for the smallest bucket ``>= B`` (padding rows step private dummy
   streams), so a step costs a few kernel launches instead of ~900.
 
-``tests/test_fast.py`` measures the greedy agreement with the oracle on its decision frames (tf32: 11,720 / 11,722,
-both flips near-ties, max logit difference 0.032).
+``tests/test_fast.py`` measures the greedy agreement with the oracle on its decision frames.
 """
 from __future__ import annotations
 
@@ -47,7 +51,9 @@ class _tf32:
         torch.backends.cuda.matmul.allow_tf32 = self.prev
 
 
-BUCKETS = (1, 2, 4, 8, 16, 32, 64, 96, 128, 192, 256)   # larger steps run in chunks (compute bound from ~16 rows)
+# larger steps run in chunks; compute bound from ~16 rows, so the steps above that are spaced to keep padding low
+BUCKETS = (1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256)
+OUT_BUCKETS = (0, 1, 2, 4, 8, 16, 32, 64, 128, 256)   # rows that need logits, capped at the batch bucket
 
 
 class FastMikiri:
@@ -69,8 +75,15 @@ class FastMikiri:
         self.wb = {k: v.to(mdt).contiguous() for k, v in net.w.items() if v.dim() == 2 and not k.startswith("actor.embed")}
         self.w = net.w
         V, D = a["cell_vocab"], a["width"]
-        # embedding table with a zero padding row at index V (absent cells)
-        self.table = torch.cat((net.w["actor.embed.cell"], torch.zeros(1, D, device=self.dev)), 0).contiguous()
+        # embedding table with a zero padding row at index V (absent cells). The fixed entry rotation is linear, so it
+        # is applied to the table and the key embedding once here instead of to every frame
+        ec, es = net.entry_cos, net.entry_sin
+        self.table = _rotate(torch.cat((net.w["actor.embed.cell"], torch.zeros(1, D, device=self.dev)), 0),
+                             ec, es).contiguous()
+        self.key_emb = _rotate(net.w["actor.embed.key"], ec, es).contiguous()
+        # per-head q / k norm gains in the GEMM dtype (fused into F.rms_norm)
+        self.gain = {k: v.to(mdt) for k, v in net.w.items() if k.endswith("_norm") and v.dim() == 1
+                     and k != "actor.output_norm"}
         self.cap = a["window"]
         self.n_streams = 0
         self.kv = None
@@ -107,76 +120,126 @@ class FastMikiri:
     def _lin(self, x, name):
         return (x.to(self.mdt) @ self.wb[name].t()).float()
 
+    def _norm(self, x):
+        """Pre-norm (no gain) as the GEMM input dtype."""
+        return _rms(x, self.a["rms_eps"]).to(self.mdt)
+
+    def _res(self, x, h, name):
+        """x += h @ W^T in place: fp32 residual, fp32 accumulation and output (fp16 inputs on the fp16 path)."""
+        x2 = x.view(-1, x.shape[-1])
+        h2 = h.to(self.mdt).reshape(-1, h.shape[-1])
+        if self.mdt != torch.float32:
+            torch.addmm(x2, h2, self.wb[name].t(), out_dtype=torch.float32, out=x2)
+        else:
+            x2.addmm_(h2, self.wb[name].t())
+        return x
+
     def _spatial(self, x, p):
         a, w = self.a, self.w
         B, K, D = x.shape
         H, d = a["spatial_heads"], a["spatial_head_dim"]
-        q, k, v = self._lin(_rms(x, a["rms_eps"]), p + ".qkv.weight").split(H * d, dim=-1)
-        q = _rms(q.reshape(B, K, H, d), a["rms_eps"], w[p + ".q_norm"]).transpose(1, 2)
-        k = _rms(k.reshape(B, K, H, d), a["rms_eps"], w[p + ".k_norm"]).transpose(1, 2)
-        v = v.reshape(B, K, H, d).transpose(1, 2)
-        bf = self.mdt
-        o = F.scaled_dot_product_attention(q.to(bf), k.to(bf), v.to(bf))
-        return x + self._lin(o.transpose(1, 2).reshape(B, K, H * d), p + ".output.weight")
+        g = self.gain
+        q, k, v = (self._norm(x) @ self.wb[p + ".qkv.weight"].t()).unflatten(-1, (3, H, d)).unbind(2)
+        q = _rms(q, a["rms_eps"], g[p + ".q_norm"]).transpose(1, 2)      # [B, H, K, d]
+        k = _rms(k, a["rms_eps"], g[p + ".k_norm"]).transpose(1, 2)
+        o = F.scaled_dot_product_attention(q, k, v.transpose(1, 2))
+        return self._res(x, o.transpose(1, 2).reshape(B, K, H * d), p + ".output.weight")
 
     def _ffn(self, x, p):
-        h = torch.relu(self._lin(_rms(x, self.a["rms_eps"]), p + ".up.weight"))
-        return x + self._lin(h * h, p + ".down.weight")
+        h = torch.relu_(self._norm(x) @ self.wb[p + ".up.weight"].t())
+        return self._res(x, h.mul_(h), p + ".down.weight")
 
-    def _temporal(self, x, p, layer, idx, slot, cos, sin, valid):
-        a, w = self.a, self.w
+    def _temporal(self, x, p, layer, idx, slot, rope, valid, n=None):
+        a, g = self.a, self.gain
         B, K, D = x.shape
         Hq, Hk, d = a["temporal_heads"], a["temporal_kv_heads"], a["temporal_head_dim"]
-        q, k, v = self._lin(_rms(x, a["rms_eps"]), p + ".qkv.weight").split([Hq * d, Hk * d, Hk * d], dim=-1)
-        q = _rms(q.reshape(B, K, Hq, d), a["rms_eps"], w[p + ".q_norm"])
-        k = _rms(k.reshape(B, K, Hk, d), a["rms_eps"], w[p + ".k_norm"])
-        c, s = cos[:, None, None, :], sin[:, None, None, :]
-        q, k = _rotate(q, c, s), _rotate(k, c, s)
-        bf = torch.bfloat16
+        G = Hq // Hk                                                      # q head h uses kv head h // G
+        qkv = self._norm(x) @ self.wb[p + ".qkv.weight"].t()
+        q = _rms(qkv[..., :Hq * d].unflatten(-1, (Hq, d)), a["rms_eps"], g[p + ".q_norm"])
+        k = _rms(qkv[..., Hq * d:(Hq + Hk) * d].unflatten(-1, (Hk, d)), a["rms_eps"], g[p + ".k_norm"])
+        v = qkv[..., (Hq + Hk) * d:]
+        k = self._rotate_heads(k.view(B, K * Hk, d), rope)                # temporal RoPE
         ring_k, ring_v = self.kv[layer, 0], self.kv[layer, 1]          # [rows, K*Hk, cap, d]
         heads = torch.arange(K * Hk, device=x.device)
-        rdt = ring_k.dtype
-        ring_k[idx[:, None], heads[None], slot[:, None]] = k.reshape(B, K * Hk, d).to(bf).to(rdt)   # bf16-rounded
+        rdt, bf = ring_k.dtype, torch.bfloat16
+        ring_k[idx[:, None], heads[None], slot[:, None]] = k.to(bf).to(rdt)                         # bf16-rounded
         ring_v[idx[:, None], heads[None], slot[:, None]] = v.reshape(B, K * Hk, d).to(bf).to(rdt)
+        if n is not None:   # only the first n rows go on (their leading slice is a view): the others stop here
+            x, q, idx, valid, B = x[:n], q[:n], idx[:n], valid[:n], n
+            rope = tuple(r[:n] for r in rope)
+        q = self._rotate_heads(q.view(B, K * Hq, d), rope).view(B, K * Hk, G, d)
         hk, hv = ring_k[idx], ring_v[idx]                                 # [B, K*Hk, cap, d]
-        G = Hq // Hk                                                      # q head h uses kv head h // G
         md = self.mdt
         if hk.dtype != md:
             hk, hv = hk.to(md), hv.to(md)                                 # tf32: the bf16 ring widened (as the reference)
-        qg = q.reshape(B, K * Hk, G, d).to(md)
-        sc = torch.matmul(qg, hk.transpose(-1, -2)).float() * (1.0 / math.sqrt(d))   # [B, K*Hk, G, cap]
-        sc = sc.masked_fill(~valid[:, None, None, :], float("-inf"))
-        o = torch.matmul(torch.softmax(sc, dim=-1).to(md), hv).float()   # [B, K*Hk, G, d]
-        return x + self._lin(o.reshape(B, K, Hq * d), p + ".output.weight")
+        if md == torch.float16:
+            # the G query heads of a kv head are the query length: one fused attention per (row, key, kv head)
+            o = F.scaled_dot_product_attention(q, hk, hv, attn_mask=valid[:, None, None, :])   # [B, K*Hk, G, d]
+        else:   # fp32 SDPA has no tensor-core kernel: TF32 matmuls are faster here
+            sc = torch.matmul(q, hk.transpose(-1, -2)) * (1.0 / math.sqrt(d))                    # [B, K*Hk, G, cap]
+            sc = sc.masked_fill(~valid[:, None, None, :], float("-inf"))
+            o = torch.matmul(torch.softmax(sc, dim=-1), hv)
+        return self._res(x, o.reshape(B, K, Hq * d), p + ".output.weight")
 
-    def _forward(self, cells, idx, reset, mask):
-        """Graph-safe step: cells [B, K, S] long, idx [B] long, reset [B] bool, mask [B, A] bool -> logits [B, A]."""
+    def _rope(self, pos):
+        """Temporal RoPE at ``pos`` for ``_rotate_heads``. fp16: ``([B, d, d],)`` rotation matrices, so ``x @ R``
+        rotates the half-split pairs ``(x[j], x[j + d/2])`` by ``pos * inv_freq[j]`` in one batched GEMM. tf32:
+        ``(cos, sin)`` ``[B, d/2]`` for the exact fp32 elementwise rotation (a TF32 GEMM would round q / k to 10 bits,
+        past the reference's tolerance)."""
+        ang = pos.float()[:, None] * self.net.t_inv[None]                  # [B, d/2]
+        c, s = torch.cos(ang), torch.sin(ang)
+        if self.mdt != torch.float16:
+            return c, s
+        h = c.shape[1]
+        r = torch.zeros(pos.shape[0], 2 * h, 2 * h, device=pos.device)
+        j = torch.arange(h, device=pos.device)
+        r[:, j, j] = c
+        r[:, j + h, j + h] = c
+        r[:, j + h, j] = -s
+        r[:, j, j + h] = s
+        return (r.to(self.mdt),)
+
+    @staticmethod
+    def _rotate_heads(xh, rope):
+        """xh [B, n, d] rotated per row by ``rope`` (see ``_rope``)."""
+        if len(rope) == 1:
+            return torch.bmm(xh, rope[0])
+        c, s = rope
+        return _rotate(xh, c[:, None, :], s[:, None, :])
+
+    def _forward(self, cells, idx, reset, mask, n_out=None):
+        """Graph-safe step: cells [B, K, S] long, idx [B] long, reset [B] bool, mask [B, A] bool -> logits [n_out, A]
+        of the first ``n_out`` rows (default all); every row's k / v is committed either way."""
         a, w = self.a, self.w
         B, K, S = cells.shape
         V = a["cell_vocab"]
         pos = torch.where(reset, torch.zeros_like(idx), self.pos[idx])
         flat = torch.where(cells >= 0, cells, torch.full_like(cells, V)).view(B * K, S)
-        x = F.embedding_bag(flat, self.table, mode="sum", padding_idx=V).view(B, K, -1)
-        x = _rotate(x + w["actor.embed.key"][None], self.net.entry_cos, self.net.entry_sin)
-        ang = pos.float()[:, None] * self.net.t_inv[None]
-        cos, sin = torch.cos(ang), torch.sin(ang)
+        x = F.embedding_bag(flat, self.table, mode="sum", padding_idx=V).view(B, K, -1) + self.key_emb[None]
+        rope = self._rope(pos)
         slot = pos % self.cap
         valid = torch.arange(self.cap, device=self.dev)[None] <= torch.clamp(pos, max=self.cap - 1)[:, None]
-        for i in range(a["layers"]):
+        L = a["layers"]
+        n = B if n_out is None else n_out
+        for i in range(L):
             p = f"actor.blocks.{i}"
             x = self._spatial(x, p + ".pre_spatial")
             x = self._ffn(x, p + ".pre_ffn")
-            x = self._temporal(x, p + ".temporal", i, idx, slot, cos, sin, valid)
+            x = self._temporal(x, p + ".temporal", i, idx, slot, rope, valid, n if i == L - 1 else None)
+            if n == 0:
+                break
             x = self._ffn(x, p + ".mid_ffn")
             x = self._spatial(x, p + ".post_spatial")
             x = self._ffn(x, p + ".post_ffn")
         self.pos[idx] = pos + 1
+        if n == 0:
+            return torch.empty(0, a["actions"], device=self.dev)
         y = _rms(x, a["rms_eps"], w["actor.output_norm"])
         tk, tf = a["tile_keys"], a["tile_families"]
-        tile = (self._lin(y[:, :tk], "actor.readout.tile.weight") + w["actor.readout.tile.bias"]).reshape(B, tk * tf)
+        tile = (self._lin(y[:, :tk], "actor.readout.tile.weight") + w["actor.readout.tile.bias"]).reshape(n, tk * tf)
         glob = self._lin(y[:, K - 1], "actor.readout.global.weight") + w["actor.readout.global.bias"]
         raw = torch.cat((tile, glob), dim=1)
-        return torch.where(mask, raw, torch.full_like(raw, MASKED_LOGIT))
+        return torch.where(mask[:n], raw, torch.full_like(raw, MASKED_LOGIT))
 
     # -- graphs ---------------------------------------------------------------------------------------------------
     def _bucket(self, B: int) -> int:
@@ -185,8 +248,12 @@ class FastMikiri:
                 return b
         raise ValueError(f"batch {B} is larger than the largest bucket {self.buckets[-1]}")
 
-    def _graph(self, Bb: int):
-        g = self._graphs.get(Bb)
+    @staticmethod
+    def _out_bucket(n: int, Bb: int) -> int:
+        return min(next(b for b in OUT_BUCKETS + (Bb,) if b >= n), Bb)
+
+    def _graph(self, Bb: int, Nb: int):
+        g = self._graphs.get((Bb, Nb))
         if g is not None:
             return g
         a = self.a
@@ -204,21 +271,22 @@ class FastMikiri:
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s), torch.no_grad(), _tf32(self.precision == "tf32"):
             for _ in range(2):
-                self._forward(cells, idx, reset, mask)
+                self._forward(cells, idx, reset, mask, Nb)
         torch.cuda.current_stream().wait_stream(s)
         graph = torch.cuda.CUDAGraph()
         if self._pool is None:
             self._pool = torch.cuda.graph_pool_handle()
         with torch.no_grad(), _tf32(self.precision == "tf32"), torch.cuda.graph(graph, pool=self._pool, stream=s):
-            out = self._forward(cells, idx, reset, mask)
+            out = self._forward(cells, idx, reset, mask, Nb)
         self.pos.copy_(saved)
-        g = self._graphs[Bb] = (graph, cells, idx, reset, mask, out)
+        g = self._graphs[(Bb, Nb)] = (graph, cells, idx, reset, mask, out)
         return g
 
     @torch.no_grad()
-    def step(self, cells, stream_idx, reset=None, mask=None) -> torch.Tensor:
-        """Advance ``B`` distinct streams one frame each; returns masked logits ``[B, actions]`` on the device (only
-        valid until the next ``step`` when graphs are used: copy or consume it first)."""
+    def step(self, cells, stream_idx, reset=None, mask=None, n_out: Optional[int] = None) -> torch.Tensor:
+        """Advance ``B`` distinct streams one frame each; returns masked logits ``[n_out, actions]`` of the first
+        ``n_out`` rows (default all ``B``) on the device (only valid until the next ``step`` when graphs are used: copy
+        or consume it first). Put the rows whose logits you need first."""
         dev = self.dev
         cells = torch.as_tensor(cells).to(dev, non_blocking=True).long()
         idx = torch.as_tensor(stream_idx).to(dev, non_blocking=True).long()
@@ -226,15 +294,16 @@ class FastMikiri:
         reset = (torch.zeros(B, dtype=torch.bool) if reset is None else torch.as_tensor(reset)).to(dev).bool()
         mask = (torch.ones(B, self.a["actions"], dtype=torch.bool) if mask is None
                 else torch.as_tensor(mask)).to(dev, non_blocking=True).bool()
+        n_out = B if n_out is None else min(int(n_out), B)
         if not self.graphs:
             with _tf32(self.precision == "tf32"):
-                return self._forward(cells, idx, reset, mask)
+                return self._forward(cells, idx, reset, mask, n_out)
         top = self.buckets[-1]
         if B > top:   # larger than the biggest graph: consecutive chunks (distinct streams, so the order is free)
-            return torch.cat([self.step(cells[i:i + top], idx[i:i + top], reset[i:i + top], mask[i:i + top]).clone()
-                              for i in range(0, B, top)])
-        graph, g_cells, g_idx, g_reset, g_mask, out = self._graph(self._bucket(B))
-        Bb = g_cells.shape[0]
+            return torch.cat([self.step(cells[i:i + top], idx[i:i + top], reset[i:i + top], mask[i:i + top],
+                                        max(0, min(n_out - i, top))).clone() for i in range(0, B, top)])
+        Bb = self._bucket(B)
+        graph, g_cells, g_idx, g_reset, g_mask, out = self._graph(Bb, self._out_bucket(n_out, Bb))
         g_cells[:B].copy_(cells)
         g_idx[:B].copy_(idx)
         g_reset[:B].copy_(reset)
@@ -244,4 +313,4 @@ class FastMikiri:
             g_idx[B:].fill_(self.n_streams)
             g_reset[B:].fill_(True)
         graph.replay()
-        return out[:B]
+        return out[:n_out]

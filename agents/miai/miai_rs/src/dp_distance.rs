@@ -33,6 +33,73 @@ pub struct PrivateDistanceResult {
     pub waits_current: u64,
 }
 
+/// The per-suit DPs of suits without the seat's own melds (capacity 4 everywhere) depend only on the suit's 9 tile
+/// counts, so they are tabulated per suit state like tomohxx's shanten tables (index = base-5 counts, 5^9 states).
+/// Each entry is filled by the DP itself the first time that state is needed, so the table is exact by construction
+/// and needs no generator or data file; pages that are never touched are never committed. An entry packs the 10 costs
+/// of [`Rows`] (each clamped to [0, INF = 32] by the DPs) in 6 bits each, bit 63 = filled; concurrent fills of one
+/// entry store the same value.
+mod suit_table {
+    use super::{Rows, INF};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+
+    pub const NORMAL: usize = 0;
+    pub const SEQ_ONLY: usize = 1;
+    pub const DUP: usize = 2;
+    pub const TANYAO: usize = 3;
+    const KINDS: usize = 4;
+    const STATES: usize = 1_953_125; // 5^9
+
+    static TABLE: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+    fn table() -> &'static [AtomicU64] {
+        TABLE.get_or_init(|| (0..KINDS * STATES).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    #[inline]
+    fn pack(r: &Rows) -> u64 {
+        let mut w = 1u64 << 63;
+        for k in 0..5 {
+            for p in 0..2 {
+                w |= (r.cost[k][p] as u64 & 63) << (6 * (2 * k + p));
+            }
+        }
+        w
+    }
+
+    #[inline]
+    fn unpack(w: u64) -> Rows {
+        let mut r = Rows { cost: [[INF, INF]; 5] };
+        for k in 0..5 {
+            for p in 0..2 {
+                r.cost[k][p] = ((w >> (6 * (2 * k + p))) & 63) as i32;
+            }
+        }
+        r
+    }
+
+    /// `dp(hand)` for a suit `hand` (9 counts), from the table when possible.
+    #[inline]
+    pub fn get(kind: usize, hand: &[i32], dp: impl FnOnce() -> Rows) -> Rows {
+        let mut idx = 0usize;
+        for &c in hand[..9].iter().rev() {
+            if !(0..=4).contains(&c) {
+                return dp();
+            }
+            idx = idx * 5 + c as usize;
+        }
+        let slot = &table()[kind * STATES + idx];
+        let w = slot.load(Ordering::Relaxed);
+        if w >> 63 != 0 {
+            return unpack(w);
+        }
+        let r = dp();
+        slot.store(pack(&r), Ordering::Relaxed);
+        r
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Rows {
     cost: [[i32; 2]; 5],
@@ -212,6 +279,17 @@ fn capped_suit_01_triple(h: &[i32], c: &[i32]) -> [i32; 3] {
         INF
     };
 
+    // pair potential of each rank (-1: no pair possible), and its prefix / suffix maxima, so the best pair outside
+    // a run is O(1) per run
+    let pair_of = |hr: i32, cr: i32| -> i32 { if cr >= 2 { hr.min(2) } else { -1 } };
+    let mut pre = [-1i32; 10];
+    let mut suf = [-1i32; 10];
+    for r in 0..9usize {
+        pre[r + 1] = pre[r].max(pair_of(h[r], c[r]));
+    }
+    for r in (0..9usize).rev() {
+        suf[r] = suf[r + 1].max(pair_of(h[r], c[r]));
+    }
     let mut run_s1p0 = INF;
     let mut run_s1p1 = INF;
     for start in 0..7usize {
@@ -220,14 +298,9 @@ fn capped_suit_01_triple(h: &[i32], c: &[i32]) -> [i32; 3] {
         }
         let miss = b(h[start] == 0) + b(h[start + 1] == 0) + b(h[start + 2] == 0);
         run_s1p0 = run_s1p0.min(miss);
-        let mut rem_pair = -1;
-        for r in 0..9usize {
-            let in_run = b(r >= start && r < start + 3);
-            let rc = c[r] - in_run;
-            if rc >= 2 {
-                let rh = (h[r] - in_run).max(0);
-                rem_pair = rem_pair.max(rh.min(2));
-            }
+        let mut rem_pair = pre[start].max(suf[start + 3]);
+        for r in start..start + 3 {
+            rem_pair = rem_pair.max(pair_of((h[r] - 1).max(0), c[r] - 1));
         }
         if rem_pair >= 0 {
             run_s1p1 = run_s1p1.min(miss + 2 - rem_pair);
@@ -576,12 +649,12 @@ pub fn compute_wait_mask(hand34: &[i32; 34]) -> u64 {
             let mut tmp = [0i32; 9];
             tmp.copy_from_slice(&hand34[9 * s..9 * s + 9]);
             tmp[t % 9] += 1;
-            normal = is_complete_suit(&tmp)
-                && valid[(s + 1) % 3]
+            // cheap conditions first: the suit check only runs when the rest of the hand already fits
+            normal = valid[(s + 1) % 3]
                 && valid[(s + 2) % 3]
                 && honor_bad == 0
-                && suit_heads - b(sizes[s] % 3 == 2) + b((sizes[s] + 1) % 3 == 2) + honor_pairs
-                    == 1;
+                && suit_heads - b(sizes[s] % 3 == 2) + b((sizes[s] + 1) % 3 == 2) + honor_pairs == 1
+                && is_complete_suit(&tmp);
         } else {
             let next = hand34[t] + 1;
             normal = valid[0]
@@ -769,7 +842,7 @@ pub fn compute_private_distances(
         if suit_blocked[s] {
             return physical_suit_dp(sh, &capacity[9 * s..9 * s + 9], true, 3);
         }
-        physical_suit_dp(sh, &CAP4, true, 4)
+        suit_table::get(suit_table::NORMAL, sh, || physical_suit_dp(sh, &CAP4, true, 4))
     };
 
     let suit_tanyao_dp = |sh: &[i32], s: usize| -> Rows {
@@ -778,10 +851,12 @@ pub fn compute_private_distances(
             let tcap = [0, c[1], c[2], c[3], c[4], c[5], c[6], c[7], 0];
             return physical_suit_dp(sh, &tcap, true, 3);
         }
-        unrestricted_tanyao_suit_dp(sh)
+        suit_table::get(suit_table::TANYAO, sh, || unrestricted_tanyao_suit_dp(sh))
     };
 
-    let suit_seq_only_dp = |sh: &[i32]| -> Rows { physical_suit_dp(sh, &CAP4, false, 4) };
+    let suit_seq_only_dp = |sh: &[i32]| -> Rows {
+        suit_table::get(suit_table::SEQ_ONLY, sh, || physical_suit_dp(sh, &CAP4, false, 4))
+    };
 
     let suit_dup_dp = |sh: &[i32], s: usize| -> Rows {
         if suit_blocked[s] {
@@ -791,7 +866,7 @@ pub fn compute_private_distances(
             }
             return physical_duplicate_dp(sh, &dcap, 3);
         }
-        physical_duplicate_dp(sh, &CAP4, 4)
+        suit_table::get(suit_table::DUP, sh, || physical_duplicate_dp(sh, &CAP4, 4))
     };
 
     // Base rows across all 4 groups (3 suits + honors).
@@ -1164,7 +1239,9 @@ pub fn compute_private_distances(
             if delta != 0 {
                 let need = rt.need[tile];
                 missing += (need - h[tile]).max(0) - (need - hand34[tile]).max(0);
-                if g < 3 {
+                if (h[tile] - need).max(0) == rt.rem_hand[tile] {
+                    // the route's leftover hand is unchanged by this edit: keep the base triple
+                } else if g < 3 {
                     let mut rh = [0i32; 9];
                     rh.copy_from_slice(&rt.rem_hand[9 * g..9 * g + 9]);
                     rh[tile - 9 * g] = (h[tile] - need).max(0);
@@ -1211,6 +1288,29 @@ pub fn compute_private_distances(
             }
             if closed && num_sets >= 1 && (num_sets - 1 + closed_kan_count) >= 3 {
                 let k_rem = num_sets - 1;
+                // `pung_stats` of (h, capacity) over all 34 tiles, adjusted per run below for its 3 tiles (as
+                // `pung_pair_cost_masked` over the hand without the run); best_cap2 from prefix / suffix maxima
+                let add = |st: &mut [i32; 5], hh: i32, cc: i32, sign: i32| {
+                    if cc >= 3 {
+                        st[0] += sign;
+                        st[2] += sign * b(hh >= 1);
+                        st[3] += sign * b(hh >= 2);
+                        st[4] += sign * b(hh >= 3);
+                    } else if cc == 2 {
+                        st[1] += sign;
+                    }
+                };
+                let cap2 = |hh: i32, cc: i32| -> i32 { if cc == 2 { hh.min(2) } else { -1 } };
+                let mut tot = [0i32; 5]; // n3, n2_only, c1, c2, c3
+                let mut pre = [-1i32; 35];
+                let mut suf = [-1i32; 35];
+                for t in 0..34usize {
+                    add(&mut tot, h[t], capacity[t], 1);
+                    pre[t + 1] = pre[t].max(cap2(h[t], capacity[t]));
+                }
+                for t in (0..34usize).rev() {
+                    suf[t] = suf[t + 1].max(cap2(h[t], capacity[t]));
+                }
                 for s in 0..3usize {
                     for start in 0..7usize {
                         let t0 = 9 * s + start;
@@ -1218,13 +1318,16 @@ pub fn compute_private_distances(
                             continue;
                         }
                         let miss = b(h[t0] == 0) + b(h[t0 + 1] == 0) + b(h[t0 + 2] == 0);
-                        let mut rem_h = h;
-                        let mut rem_c = capacity;
-                        for off in 0..3usize {
-                            rem_h[t0 + off] = (rem_h[t0 + off] - 1).max(0);
-                            rem_c[t0 + off] -= 1;
+                        let mut st = tot;
+                        let mut best_cap2 = pre[t0].max(suf[t0 + 3]);
+                        for t in t0..t0 + 3 {
+                            let (nh, nc) = ((h[t] - 1).max(0), capacity[t] - 1);
+                            add(&mut st, h[t], capacity[t], -1);
+                            add(&mut st, nh, nc, 1);
+                            best_cap2 = best_cap2.max(cap2(nh, nc));
                         }
-                        let rem_cost = pung_pair_cost_masked(&rem_h, &rem_c, &mask_all, k_rem);
+                        let rem_cost =
+                            pung_pair_cost_core((st[0], st[1], st[2], st[3], st[4], best_cap2), k_rem);
                         best_sa = best_sa.min((miss + rem_cost).min(INF));
                     }
                 }

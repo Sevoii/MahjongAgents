@@ -193,19 +193,23 @@ class MiaiVecEnvAgent:
                 raise RuntimeError(f"miai: the engine played {own} after we sent {sent}")
 
     @staticmethod
-    def _feed(st: _Stream, evs: List[dict]):
-        """Apply MJAI events to the stream's encoder and queue the frames they produce. Our own ``reach`` after a riichi
-        choice releases the stored discard."""
-        enc = st.enc
-        for ev in evs:
-            if st.pending is not None and ev["type"] == "reach" and ev["actor"] == st.seat:
-                st.riichi, st.pending = st.pending, None
-            fr = enc.apply(ev)
-            if enc.last_event_reset:
-                st.pending = None
-            if fr is not None:
-                st.pending = None    # the seat moved on without our riichi (it would have shown up as its own reach)
-                st.frames.append((fr.cells, fr.mask, fr.reset, fr.acted, dict(fr.actions) if fr.acted else None))
+    def _feed_all(batch: List[tuple]):
+        """Apply each stream's MJAI events to its encoder (all streams in one Rust call, see
+        ``miai_rs.apply_batch``) and queue the frames they produce. Our own ``reach`` after a riichi choice releases the
+        stored discard."""
+        import miai_rs
+        if not batch:
+            return
+        res = miai_rs.apply_batch([st.enc for st, _ in batch], [evs for _, evs in batch])
+        for (st, evs), out in zip(batch, res):
+            for ev, (fr, reset) in zip(evs, out):
+                if st.pending is not None and ev["type"] == "reach" and ev["actor"] == st.seat:
+                    st.riichi, st.pending = st.pending, None
+                if reset:
+                    st.pending = None
+                if fr is not None:
+                    st.pending = None    # the seat moved on without our riichi (it would have shown up as its own reach)
+                    st.frames.append((fr.cells, fr.mask, fr.reset, fr.acted, dict(fr.actions) if fr.acted else None))
 
     @staticmethod
     def _pick(st: _Stream) -> Optional[dict]:
@@ -241,7 +245,7 @@ class MiaiVecEnvAgent:
         fresh = poll["new_game"].tolist()
         t0 = time.perf_counter()
         lists = poll_lists(poll)
-        touched: List[_Stream] = []
+        batch: List[tuple] = []
         for g, s in zip(*np.nonzero(ctrl)):
             g, s = int(g), int(s)
             st = self._streams.get((g, s))
@@ -252,9 +256,9 @@ class MiaiVecEnvAgent:
             evs = poll_events(poll, 4 * g + s, lists, st.tracker)
             if evs:
                 self._verify_sent(st, evs)
-                self._feed(st, evs)
-                if st.frames:
-                    touched.append(st)
+                batch.append((st, evs))
+        self._feed_all(batch)
+        touched = [st for st, _ in batch if st.frames]
         stats["t_events"] += time.perf_counter() - t0
 
         t0 = time.perf_counter()
@@ -301,19 +305,19 @@ class MiaiVecEnvAgent:
         keep = []    # (streams, frames, logits rows on the device)
         for t in range(depth):
             grp = [st for st in touched if len(st.frames) > t]
+            grp.sort(key=lambda st: not st.frames[t][3])   # decision frames first: only those rows get logits
             frames = [st.frames[t] for st in grp]
+            n_acted = sum(1 for f in frames if f[3])
             cells = torch.from_numpy(np.stack([f[0] for f in frames]).astype(np.int16))   # ids < 1451: int16 is exact
             mask = torch.from_numpy(np.stack([f[1] for f in frames]))
             reset = torch.tensor([f[2] for f in frames])
             idx = torch.tensor([st.slot for st in grp], dtype=torch.int32)
             cells, idx, reset, mask = to_device_packed([cells, idx, reset, mask], fm.dev)   # one copy
-            lg = fm.step(cells, idx, reset, mask)
+            lg = fm.step(cells, idx, reset, mask, n_out=n_acted)
             self.stats["forwards"] += 1
             self.stats["frames"] += len(grp)
-            acted = [j for j, f in enumerate(frames) if f[3]]
-            if acted:
-                keep.append(([grp[j] for j in acted], [frames[j] for j in acted],
-                             lg[torch.tensor(acted, device=lg.device)].clone()))
+            if n_acted:
+                keep.append((grp[:n_acted], frames[:n_acted], lg.clone()))
         if keep:
             rows = torch.cat([k[2] for k in keep]).cpu().numpy()
             r = 0
