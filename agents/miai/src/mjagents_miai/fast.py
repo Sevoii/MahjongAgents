@@ -72,6 +72,9 @@ class FastMikiri:
         self.buckets = tuple(buckets)
         mdt = torch.float16 if precision == "fp16" else torch.float32   # tf32: fp32 activations, TF32 tensor-core GEMMs
         self.mdt = mdt
+        # residual stream dtype: fp16 on the fp16 path (its largest value over the oracle streams is ~2.6e3, far below
+        # fp16's 65504; norms and GEMMs accumulate in fp32), fp32 on tf32
+        self.xdt = mdt
         self.wb = {k: v.to(mdt).contiguous() for k, v in net.w.items() if v.dim() == 2 and not k.startswith("actor.embed")}
         self.w = net.w
         V, D = a["cell_vocab"], a["width"]
@@ -121,17 +124,13 @@ class FastMikiri:
         return (x.to(self.mdt) @ self.wb[name].t()).float()
 
     def _norm(self, x):
-        """Pre-norm (no gain) as the GEMM input dtype."""
-        return _rms(x, self.a["rms_eps"]).to(self.mdt)
+        """Pre-norm (no gain), in the residual dtype (= the GEMM input dtype)."""
+        return _rms(x, self.a["rms_eps"])
 
     def _res(self, x, h, name):
-        """x += h @ W^T in place: fp32 residual, fp32 accumulation and output (fp16 inputs on the fp16 path)."""
+        """x += h @ W^T in place, one GEMM with fp32 accumulation (the sum is rounded to the residual dtype)."""
         x2 = x.view(-1, x.shape[-1])
-        h2 = h.to(self.mdt).reshape(-1, h.shape[-1])
-        if self.mdt != torch.float32:
-            torch.addmm(x2, h2, self.wb[name].t(), out_dtype=torch.float32, out=x2)
-        else:
-            x2.addmm_(h2, self.wb[name].t())
+        x2.addmm_(h.reshape(-1, h.shape[-1]), self.wb[name].t())
         return x
 
     def _spatial(self, x, p):
@@ -215,7 +214,8 @@ class FastMikiri:
         V = a["cell_vocab"]
         pos = torch.where(reset, torch.zeros_like(idx), self.pos[idx])
         flat = torch.where(cells >= 0, cells, torch.full_like(cells, V)).view(B * K, S)
-        x = F.embedding_bag(flat, self.table, mode="sum", padding_idx=V).view(B, K, -1) + self.key_emb[None]
+        x = (F.embedding_bag(flat, self.table, mode="sum", padding_idx=V).view(B, K, -1)
+             + self.key_emb[None]).to(self.xdt)
         rope = self._rope(pos)
         slot = pos % self.cap
         valid = torch.arange(self.cap, device=self.dev)[None] <= torch.clamp(pos, max=self.cap - 1)[:, None]
@@ -234,7 +234,7 @@ class FastMikiri:
         self.pos[idx] = pos + 1
         if n == 0:
             return torch.empty(0, a["actions"], device=self.dev)
-        y = _rms(x, a["rms_eps"], w["actor.output_norm"])
+        y = _rms(x.float(), a["rms_eps"], w["actor.output_norm"])
         tk, tf = a["tile_keys"], a["tile_families"]
         tile = (self._lin(y[:, :tk], "actor.readout.tile.weight") + w["actor.readout.tile.bias"]).reshape(n, tk * tf)
         glob = self._lin(y[:, K - 1], "actor.readout.global.weight") + w["actor.readout.global.bias"]
