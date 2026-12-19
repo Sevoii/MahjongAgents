@@ -19,6 +19,10 @@ Here every forward has one of a few *static* shapes ``(Bq, Np, W)`` instead:
 
 With ``cuda_graph=False`` the same static-shape computation runs eagerly (used on CPU and as the graph's reference).
 Captures happen lazily, one graph per shape, all in one memory pool; ``max_graphs`` bounds them (eager beyond that).
+
+The rounding is deliberately coarse (rows and widths to 64, tokens to 256): a 256-game run then needs ~30 shapes instead
+of ~105, and every forward replays a graph. Finer rounding pads less (~1.12x instead of ~1.27x) but overflowed the graph
+limit, ran a quarter of the forwards eagerly and spent ~6 s capturing: 8.3 -> 13 games/s on an RTX 3060.
 """
 from __future__ import annotations
 
@@ -64,8 +68,8 @@ class Entry:
 
 
 class GraphRunner:
-    def __init__(self, agent, stage, cache, S=8, row_mult=32, tok_mult=128, w_mult=32, groups=4, cuda_graph=True,
-                 max_graphs=64):
+    def __init__(self, agent, stage, cache, S=8, row_mult=64, tok_mult=256, w_mult=64, groups=4, cuda_graph=True,
+                 max_graphs=256):
         self.agent, self.stage, self.cache = agent, stage, cache
         self.S, self.row_mult, self.tok_mult, self.w_mult, self.G = S, row_mult, tok_mult, w_mult, groups
         if row_mult % groups:

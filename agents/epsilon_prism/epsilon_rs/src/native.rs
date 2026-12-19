@@ -205,7 +205,6 @@ pub struct NativeAgent {
     seats: Vec<Option<Seat>>,
     gen: u64,
     ws: Workspace,
-    pool: Vec<Workspace>,
     reqs: Vec<Request>,
     net: Vec<usize>, // requests waiting for a network pick, in block-row order
     leg_idx: Vec<u8>,
@@ -546,7 +545,7 @@ impl NativeAgent {
         Ok(self.reqs.len())
     }
 
-    /// Step requests `i0 .. i1` (disjoint streams, on up to `available_parallelism` threads). Resolves the ones that need
+    /// Step requests `i0 .. i1` (disjoint streams, one thread: single-core work is made faster, not spread). Resolves the ones that need
     /// no network; returns the merged block of the others (empty: none) and their count.
     pub fn encode(&mut self, i0: usize, i1: usize) -> Res<(Vec<u8>, usize)> {
         let i1 = i1.min(self.reqs.len());
@@ -554,25 +553,7 @@ impl NativeAgent {
             return Ok((Vec::new(), 0));
         }
         let mut work: Vec<(usize, Seat)> = (i0..i1).map(|r| (r, self.seats[self.reqs[r].key].take().expect("requested stream"))).collect();
-        let n = work.len();
-        let threads = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1).min(n / 8).max(1);
-        while self.pool.len() < threads.saturating_sub(1) {
-            self.pool.push(Workspace::default());
-        }
-        let results: Vec<(Reply, Option<Vec<u8>>, u64)> = if threads == 1 {
-            work.iter_mut().map(|(_, seat)| step_seat(&mut self.ws, seat)).collect()
-        } else {
-            let per = n.div_ceil(threads);
-            let (ws, pool) = (&mut self.ws, &mut self.pool);
-            std::thread::scope(|sc| {
-                let hs: Vec<_> = work
-                    .chunks_mut(per)
-                    .zip(std::iter::once(ws).chain(pool.iter_mut()))
-                    .map(|(chunk, w)| sc.spawn(move || chunk.iter_mut().map(|(_, seat)| step_seat(w, seat)).collect::<Vec<_>>()))
-                    .collect();
-                hs.into_iter().flat_map(|h| h.join().expect("step thread")).collect()
-            })
-        };
+        let results: Vec<(Reply, Option<Vec<u8>>, u64)> = work.iter_mut().map(|(_, seat)| step_seat(&mut self.ws, seat)).collect();
         for ((r, seat), res) in work.into_iter().zip(results) {
             let key = self.reqs[r].key;
             self.seats[key] = Some(seat);
