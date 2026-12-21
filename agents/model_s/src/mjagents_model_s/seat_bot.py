@@ -22,12 +22,17 @@ KAN, RON, PASS = 42, 43, 45
 CALLS = {"chi", "pon", "daiminkan"}
 
 
+def _is_sanchaho(ev):
+    """Abortive draw by triple ron (RiichiEnv spells the reason "sanchaho", others "sanchahou")."""
+    return ev["type"] == "ryukyoku" and str(ev.get("reason", "")).lower().startswith("sancha")
+
+
 class _Seat:
     """Token stream of one seat plus a log of everything pushed into it (to replay for a tentative kan)."""
 
     def __init__(self, seat):
         self.seat = seat
-        self.log = []    # ("ev", json) | ("act", (action, mask, kan_select))
+        self.log = []    # ("ev", json) | ("act", (action, mask, kan_select)) | ("ron", opponent seat)
         self.held = []   # response answers not yet pushed: [(action, mask, kan_select)]
         self.tk = self._fresh()
 
@@ -35,6 +40,8 @@ class _Seat:
         return X.Tokenizer(seat=self.seat, format="round")
 
     def push_event(self, ev):
+        if _is_sanchaho(ev) and not self._push_opponent_rons():
+            return
         self.tk.push_mjai(ev)
         self.log.append(("ev", ev))
 
@@ -42,12 +49,31 @@ class _Seat:
         self.tk.push_action(self.seat, int(action), int(mask), kan_select)
         self.log.append(("act", (int(action), int(mask), kan_select)))
 
+    def _push_opponent_rons(self):
+        """Prepare the tokenizer for a triple-ron draw; False if it cannot take the ``ryukyoku`` event at all.
+
+        It ignores ``ryukyoku.reason`` and only knows a triple ron from the three ron choices. It cannot see the other
+        hands, so tell it that every opponent but the discarder chose ron (our own ron is a held answer). It has no
+        triple ron on anything but a discard (chankan): that event is dropped, which loses nothing (no points move and
+        the round format has no round-end token).
+        """
+        last = next(x for kind, x in reversed(self.log) if kind == "ev" and x["type"] != "reach_accepted")
+        if last["type"] != "dahai":
+            return False
+        for s in range(4):
+            if s not in (self.seat, last["actor"]):
+                self.tk.push_action(s, RON, None, False)
+                self.log.append(("ron", s))
+        return True
+
     def tentative(self, held):
         """A copy of the stream with `held` actions pushed (the stream itself is unchanged)."""
         t = self._fresh()
         for kind, x in self.log:
             if kind == "ev":
                 t.push_mjai(x)
+            elif kind == "ron":
+                t.push_action(x, RON, None, False)
             else:
                 t.push_action(self.seat, x[0], x[1], x[2])
         for a, m, ks in held:
@@ -63,7 +89,9 @@ class _Seat:
         if 38 <= action <= KAN or action == RON:
             first = next((e for e in events if e["type"] in CALLS | {"hora", "ryukyoku"}), None)
             if action == RON:
-                keep = first is not None and first["type"] == "hora" and first.get("actor") == self.seat
+                # a triple ron aborts the round without hora events: our ron was still declared
+                keep = first is not None and (_is_sanchaho(first) or (
+                    first["type"] == "hora" and first.get("actor") == self.seat))
             else:
                 keep = first is not None and first["type"] in CALLS and first.get("actor") == self.seat
         if keep:
