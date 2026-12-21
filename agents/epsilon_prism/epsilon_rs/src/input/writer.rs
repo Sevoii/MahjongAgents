@@ -492,71 +492,86 @@ pub fn view_block(
 /// first event, every tensor region concatenated over the decisions (RELATION: all fixed tokens, then all event
 /// tokens), then all codes, all prior_shanten, all prior_ukeire. The per-decision crc32 is unchanged (it does not
 /// cover event_start).
-pub fn merge_blocks(blocks: &[Vec<u8>]) -> Res<Vec<u8>> {
+struct BlockParts<'a> {
+    t: usize,
+    a: usize,
+    e: usize,
+    meta: &'a [u8],
+    regions: [(&'a [u8], &'a [u8]); TENSORS.len()], // (main part, RELATION event part)
+    tail: [&'a [u8]; 3],                            // codes, prior_shanten, prior_ukeire
+}
+
+fn parse_one_block<'a>(b: &'a [u8], caller: &str) -> Res<BlockParts<'a>> {
     use super::schema::{tensor_width, Axis, FIXED_TOKENS, SEATS, TENSORS, TILES};
-    struct Parts<'a> {
-        meta: &'a [u8],
-        regions: Vec<(&'a [u8], &'a [u8])>, // (main part, RELATION event part)
-        tail: [&'a [u8]; 3],                // codes, prior_shanten, prior_ukeire
-    }
-    let rd = |b: &[u8], o: usize| -> Res<usize> {
+    let rd = |o: usize| -> Res<usize> {
         let v = i32::from_le_bytes(b.get(o..o + 4).ok_or("short block")?.try_into().unwrap());
         usize::try_from(v).map_err(|_| format!("negative count {v} in a view block"))
     };
+    if rd(0)? != 1 {
+        return Err(format!("{caller} needs one-decision blocks"));
+    }
+    let (t, a, e) = (rd(4)?, rd(8)?, rd(12)?);
+    let mut pos: usize = 16;
+    let mut take = |n: usize| -> Res<&'a [u8]> {
+        let end = pos.checked_add(n).ok_or("block length overflow")?;
+        let r = b.get(pos..end).ok_or("short block")?;
+        pos = end;
+        Ok(r)
+    };
+    let meta = take(4 * META_COLUMNS)?;
+    let mut regions = [(&[][..], &[][..]); TENSORS.len()];
+    for (i, &(_, axis, bytes)) in TENSORS.iter().enumerate() {
+        let row = tensor_width(i) * bytes;
+        let count = match axis {
+            Axis::Row => 1,
+            Axis::Seat => SEATS,
+            Axis::Tile => TILES,
+            Axis::Event => e,
+            Axis::Token => FIXED_TOKENS,
+            Axis::Transition => t,
+            Axis::Action => a,
+        };
+        let main = take(count.checked_mul(row).ok_or("block region overflow")?)?;
+        let extra = if axis == Axis::Token {
+            take(e.checked_mul(row).ok_or("block region overflow")?)?
+        } else {
+            &[][..]
+        };
+        regions[i] = (main, extra);
+    }
+    let tail = [take(4 * a)?, take(4 * a)?, take(4 * a)?];
+    if pos != b.len() {
+        return Err(format!("view block has {} trailing bytes", b.len() - pos));
+    }
+    Ok(BlockParts { t, a, e, meta, regions, tail })
+}
+
+pub fn merge_blocks(blocks: &[Vec<u8>]) -> Res<Vec<u8>> {
+    use super::schema::{Axis, TENSORS};
     let (mut st, mut sa, mut se) = (0usize, 0usize, 0usize);
     let mut parts = Vec::with_capacity(blocks.len());
     for b in blocks {
-        if rd(b, 0)? != 1 {
-            return Err("merge_blocks needs one-decision blocks".into());
-        }
-        let (t, a, e) = (rd(b, 4)?, rd(b, 8)?, rd(b, 12)?);
-        let mut pos = 16;
-        let mut take = |n: usize| -> Res<&[u8]> {
-            let r = b.get(pos..pos + n).ok_or("short block")?;
-            pos += n;
-            Ok(r)
-        };
-        let meta = take(4 * META_COLUMNS)?;
-        let mut regions = Vec::with_capacity(TENSORS.len());
-        for (i, &(_, axis, bytes)) in TENSORS.iter().enumerate() {
-            let row = tensor_width(i) * bytes;
-            let count = match axis {
-                Axis::Row => 1,
-                Axis::Seat => SEATS,
-                Axis::Tile => TILES,
-                Axis::Event => e,
-                Axis::Token => FIXED_TOKENS,
-                Axis::Transition => t,
-                Axis::Action => a,
-            };
-            let main = take(count * row)?;
-            let extra = if axis == Axis::Token { take(e * row)? } else { &[][..] };
-            regions.push((main, extra));
-        }
-        let tail = [take(4 * a)?, take(4 * a)?, take(4 * a)?];
-        if pos != b.len() {
-            return Err(format!("view block has {} trailing bytes", b.len() - pos));
-        }
-        parts.push(Parts { meta, regions, tail });
-        st += t;
-        sa += a;
-        se += e;
+        let p = parse_one_block(b, "merge_blocks")?;
+        st += p.t;
+        sa += p.a;
+        se += p.e;
+        parts.push(p);
     }
     let total: usize = blocks.iter().map(|b| b.len()).sum::<usize>() - 16 * blocks.len() + 16;
     let mut out = Vec::with_capacity(total);
     put_i32(&mut out, &[blocks.len() as i32, st as i32, sa as i32, se as i32]);
     let mut first_event = 0usize;
-    for (p, b) in parts.iter().zip(blocks) {
+    for p in &parts {
         let start = out.len();
         out.extend_from_slice(p.meta);
         out[start + 4 * META_EVENT_START..start + 4 * META_EVENT_START + 4].copy_from_slice(&(first_event as i32).to_le_bytes());
-        first_event += rd(b, 12)?;
+        first_event += p.e;
     }
-    for i in 0..TENSORS.len() {
+    for (i, &(_, axis, _)) in TENSORS.iter().enumerate() {
         for p in &parts {
             out.extend_from_slice(p.regions[i].0);
         }
-        if TENSORS[i].1 == Axis::Token {
+        if axis == Axis::Token {
             for p in &parts {
                 out.extend_from_slice(p.regions[i].1);
             }
@@ -569,6 +584,161 @@ pub fn merge_blocks(blocks: &[Vec<u8>]) -> Res<Vec<u8>> {
     }
     debug_assert_eq!(out.len(), total);
     Ok(out)
+}
+
+/// Metadata for a batch written directly into a native `BatchPlan`-aligned buffer.
+pub struct PackedBatchInfo {
+    pub rows: usize,
+    pub events: usize,
+    pub transitions: usize,
+    pub actions: usize,
+    pub bytes: usize,
+    pub sections: [usize; TENSORS.len()],
+    pub row_first_action: Vec<i32>,
+    pub row_actions: Vec<i32>,
+}
+
+/// Packs 1-row view blocks directly into a 256-byte-aligned native `BatchPlan` host buffer (`dst[..cap]`).
+/// `RELATION` is laid out as `[round R | seats 4R | tiles 34R | events E]`; `ROW_COLUMN` and `ACTION_COLUMN` are rebased.
+///
+/// # Safety
+/// `dst` must be valid for writes of `cap` bytes and must not alias any block in `blocks`.
+pub unsafe fn pack_blocks_into(blocks: &[Vec<u8>], dst: *mut u8, cap: usize) -> Res<PackedBatchInfo> {
+    use super::schema::{tensor_width, Axis, ACTION_COLUMNS, FIXED_TOKENS, SEATS, TENSORS, TILES};
+    const ALIGN: usize = 256;
+    const RELATION_IDX: usize = 7;
+    const ACTION_COL_IDX: usize = 12;
+    const ROW_COL_IDX: usize = 14;
+    const AC_ROW: usize = 0;
+    const AC_FIRST_TRANSITION: usize = 1;
+    const AC_BASE: usize = 4;
+    const AC_REPRESENTATIVE: usize = 5;
+    const RC_FIRST_EVENT: usize = 0;
+    const RC_FIRST_ACTION: usize = 2;
+    const RC_FIRST_TRANSITION: usize = 4;
+    debug_assert_eq!(TENSORS[RELATION_IDX].0, "RELATION");
+    debug_assert_eq!(TENSORS[ACTION_COL_IDX].0, "ACTION_COLUMN");
+    debug_assert_eq!(TENSORS[ROW_COL_IDX].0, "ROW_COLUMN");
+
+    let align_up = |x: usize| (x + ALIGN - 1) & !(ALIGN - 1);
+    let n_rows = blocks.len();
+    if n_rows == 0 {
+        return Err("cannot pack empty block list".into());
+    }
+    if dst.is_null() {
+        return Err("null destination buffer".into());
+    }
+    let mut parts = Vec::with_capacity(n_rows);
+    let (mut sum_t, mut sum_a, mut sum_e) = (0usize, 0usize, 0usize);
+    for b in blocks {
+        let p = parse_one_block(b, "pack_blocks_into")?;
+        sum_t = sum_t.checked_add(p.t).ok_or("transition count overflow")?;
+        sum_a = sum_a.checked_add(p.a).ok_or("action count overflow")?;
+        sum_e = sum_e.checked_add(p.e).ok_or("event count overflow")?;
+        parts.push(p);
+    }
+
+    let mut row_bytes = [0usize; TENSORS.len()];
+    let mut sections = [0usize; TENSORS.len()];
+    let mut cursor = 0usize;
+    for (i, &(_, axis, bytes)) in TENSORS.iter().enumerate() {
+        row_bytes[i] = tensor_width(i) * bytes;
+        cursor = align_up(cursor);
+        sections[i] = cursor;
+        let count = match axis {
+            Axis::Row => n_rows,
+            Axis::Seat => SEATS * n_rows,
+            Axis::Tile => TILES * n_rows,
+            Axis::Event => sum_e,
+            Axis::Token => FIXED_TOKENS * n_rows + sum_e,
+            Axis::Transition => sum_t,
+            Axis::Action => sum_a,
+        };
+        let sec_bytes = count.checked_mul(row_bytes[i]).ok_or("packed batch size overflow")?;
+        cursor = cursor.checked_add(sec_bytes).ok_or("packed batch size overflow")?;
+    }
+    if cursor > cap {
+        return Err(format!("packed batch needs {cursor} bytes, buffer holds {cap}"));
+    }
+
+    let rel_rb = row_bytes[RELATION_IDX];
+    let rel_round_off = sections[RELATION_IDX];
+    let rel_seat_off = rel_round_off + n_rows * rel_rb;
+    let rel_tile_off = rel_seat_off + SEATS * n_rows * rel_rb;
+    let rel_ev_off = rel_tile_off + TILES * n_rows * rel_rb;
+
+    let mut wr_off = sections;
+    let (mut ev_cur, mut tr_cur, mut ac_cur) = (0usize, 0usize, 0usize);
+    let mut row_first_action = Vec::with_capacity(n_rows);
+    let mut row_actions = Vec::with_capacity(n_rows);
+
+    for (r, p) in parts.iter().enumerate() {
+        for i in 0..TENSORS.len() {
+            if i == RELATION_IDX {
+                // RELATION fixed block is [1 round | 4 seats | 34 tiles], followed by p.e events.
+                let fixed = p.regions[RELATION_IDX].0;
+                std::ptr::copy_nonoverlapping(fixed.as_ptr(), dst.add(rel_round_off + r * rel_rb), rel_rb);
+                std::ptr::copy_nonoverlapping(
+                    fixed.as_ptr().add(rel_rb),
+                    dst.add(rel_seat_off + r * SEATS * rel_rb),
+                    SEATS * rel_rb,
+                );
+                std::ptr::copy_nonoverlapping(
+                    fixed.as_ptr().add((1 + SEATS) * rel_rb),
+                    dst.add(rel_tile_off + r * TILES * rel_rb),
+                    TILES * rel_rb,
+                );
+                if p.e > 0 {
+                    let extra = p.regions[RELATION_IDX].1;
+                    std::ptr::copy_nonoverlapping(extra.as_ptr(), dst.add(rel_ev_off + ev_cur * rel_rb), p.e * rel_rb);
+                }
+            } else {
+                let src = p.regions[i].0;
+                if !src.is_empty() {
+                    let off = wr_off[i];
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(off), src.len());
+                    if i == ACTION_COL_IDX {
+                        let cols = dst.add(off) as *mut i32;
+                        for j in 0..p.a {
+                            let row_p = cols.add(j * ACTION_COLUMNS);
+                            let row_v = std::ptr::read_unaligned(row_p.add(AC_ROW)) + r as i32;
+                            std::ptr::write_unaligned(row_p.add(AC_ROW), row_v);
+                            let ft = std::ptr::read_unaligned(row_p.add(AC_FIRST_TRANSITION)) + tr_cur as i32;
+                            std::ptr::write_unaligned(row_p.add(AC_FIRST_TRANSITION), ft);
+                            let base = std::ptr::read_unaligned(row_p.add(AC_BASE));
+                            if base != -1 {
+                                std::ptr::write_unaligned(row_p.add(AC_BASE), base + ac_cur as i32);
+                            }
+                            let rep = std::ptr::read_unaligned(row_p.add(AC_REPRESENTATIVE)) + ac_cur as i32;
+                            std::ptr::write_unaligned(row_p.add(AC_REPRESENTATIVE), rep);
+                        }
+                    } else if i == ROW_COL_IDX {
+                        let rc_p = dst.add(off) as *mut i32;
+                        std::ptr::write_unaligned(rc_p.add(RC_FIRST_EVENT), ev_cur as i32);
+                        std::ptr::write_unaligned(rc_p.add(RC_FIRST_ACTION), ac_cur as i32);
+                        std::ptr::write_unaligned(rc_p.add(RC_FIRST_TRANSITION), tr_cur as i32);
+                    }
+                    wr_off[i] = off + src.len();
+                }
+            }
+        }
+        row_first_action.push(ac_cur as i32);
+        row_actions.push(p.a as i32);
+        ev_cur += p.e;
+        tr_cur += p.t;
+        ac_cur += p.a;
+    }
+
+    Ok(PackedBatchInfo {
+        rows: n_rows,
+        events: sum_e,
+        transitions: sum_t,
+        actions: sum_a,
+        bytes: cursor,
+        sections,
+        row_first_action,
+        row_actions,
+    })
 }
 
 #[cfg(test)]

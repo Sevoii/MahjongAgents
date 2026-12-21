@@ -62,6 +62,94 @@ fn le<T, const N: usize>(b: &[u8], f: fn([u8; N]) -> T) -> Vec<T> {
     b.chunks_exact(N).map(|c| f(c.try_into().unwrap())).collect()
 }
 
+/// RAII guard for a C-contiguous Python buffer view used while the GIL is released.
+/// Safety contract: callers must ensure no Python thread mutates `obj` during `observe_bufs`.
+struct RoBufView {
+    view: pyo3::ffi::Py_buffer,
+}
+
+impl RoBufView {
+    fn acquire(obj: &Bound<'_, PyAny>, elem_bytes: usize) -> PyResult<Self> {
+        let mut view = std::mem::MaybeUninit::<pyo3::ffi::Py_buffer>::zeroed();
+        let rc = unsafe { pyo3::ffi::PyObject_GetBuffer(obj.as_ptr(), view.as_mut_ptr(), pyo3::ffi::PyBUF_C_CONTIGUOUS) };
+        if rc != 0 {
+            return Err(PyErr::fetch(obj.py()));
+        }
+        let view = unsafe { view.assume_init() };
+        if view.len < 0 || (view.len > 0 && view.buf.is_null()) {
+            let mut v = view;
+            unsafe { pyo3::ffi::PyBuffer_Release(&mut v) };
+            return Err(PyValueError::new_err("invalid buffer view"));
+        }
+        if (view.len as usize) % elem_bytes != 0 || (view.itemsize > 1 && view.itemsize as usize != elem_bytes) {
+            let mut v = view;
+            unsafe { pyo3::ffi::PyBuffer_Release(&mut v) };
+            return Err(PyValueError::new_err(format!("buffer size/itemsize mismatch for {elem_bytes}-byte field")));
+        }
+        Ok(Self { view })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        if self.view.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.view.buf as *const u8, self.view.len as usize) }
+        }
+    }
+}
+
+impl Drop for RoBufView {
+    fn drop(&mut self) {
+        unsafe { pyo3::ffi::PyBuffer_Release(&mut self.view) };
+    }
+}
+
+/// RAII guard for a writable C-contiguous Python buffer (e.g. a ctypes array backed by pinned host memory).
+struct RwBufView {
+    view: pyo3::ffi::Py_buffer,
+}
+
+impl RwBufView {
+    fn acquire(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let mut view = std::mem::MaybeUninit::<pyo3::ffi::Py_buffer>::zeroed();
+        let flags = pyo3::ffi::PyBUF_WRITABLE | pyo3::ffi::PyBUF_C_CONTIGUOUS;
+        let rc = unsafe { pyo3::ffi::PyObject_GetBuffer(obj.as_ptr(), view.as_mut_ptr(), flags) };
+        if rc != 0 {
+            return Err(PyErr::fetch(obj.py()));
+        }
+        let view = unsafe { view.assume_init() };
+        if view.readonly != 0 || view.len < 0 || (view.len > 0 && view.buf.is_null()) {
+            let mut v = view;
+            unsafe { pyo3::ffi::PyBuffer_Release(&mut v) };
+            return Err(PyValueError::new_err("destination buffer must be writable and valid"));
+        }
+        Ok(Self { view })
+    }
+
+    fn as_mut_bytes(&mut self) -> &mut [u8] {
+        if self.view.len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.view.buf as *mut u8, self.view.len as usize) }
+        }
+    }
+}
+
+impl Drop for RwBufView {
+    fn drop(&mut self) {
+        unsafe { pyo3::ffi::PyBuffer_Release(&mut self.view) };
+    }
+}
+
+fn field_elem_bytes(dtype: &str) -> usize {
+    match dtype {
+        "u1" => 1,
+        "i4" => 4,
+        "i8" | "u8" => 8,
+        _ => unreachable!("unknown poll dtype"),
+    }
+}
+
 /// Epsilon straight from VecEnv polls (`crate::native`): `observe(arrays)` -> requests, `encode(i0, i1)` -> (merged
 /// view block, rows), `finish(picks)`; then `out()` / `exact()`. The GIL is released while it works.
 #[pyclass]
@@ -72,10 +160,11 @@ struct NativeAgent {
 #[pymethods]
 impl NativeAgent {
     #[new]
-    #[pyo3(signature = (strict=false))]
-    fn new(strict: bool) -> Self {
+    #[pyo3(signature = (strict=false, encode_threads=1))]
+    fn new(strict: bool, encode_threads: usize) -> Self {
         let mut inner = crate::native::NativeAgent::new();
         inner.strict = strict;
+        inner.encode_threads = encode_threads;
         NativeAgent { inner }
     }
 
@@ -90,25 +179,57 @@ impl NativeAgent {
             return Err(PyValueError::new_err(format!("{} arrays, expected {}", arrays.len(), POLL_FIELDS.len())));
         }
         let b: Vec<&[u8]> = arrays.iter().map(|x| x.as_bytes()).collect();
-        let u = |i: usize| b[i].to_vec();
-        let i4 = |i: usize| le(b[i], i32::from_le_bytes);
-        let i8_ = |i: usize| le(b[i], i64::from_le_bytes);
-        let p = crate::native::Poll {
-            ev_offsets: i8_(0), ev_type: u(1), ev_actor: u(2), ev_target: u(3), ev_pai: u(4), ev_flags: u(5), ev_consumed: u(6),
-            ky_offsets: i8_(7), ky_bakaze: u(8), ky_kyoku: u(9), ky_honba: u(10), ky_kyotaku: u(11), ky_oya: u(12),
-            ky_dora_marker: u(13), ky_scores: i4(14), ky_tehais: u(15), oc_offsets: i8_(16), oc_deltas: i4(17),
-            oc_ura_markers: u(18), new_game: u(19), game_idx: i4(20), seat: u(21), mask: le(b[22], u64::from_le_bytes),
-            kan_select: u(23), leg_offsets: i4(24), leg_type: u(25), leg_tile: u(26), leg_consumed: u(27),
-            leg_tsumogiri: u(28), leg_idx: u(29), leg_kan_tile: u(30), controlled: u(31),
-        };
-        let inner = &mut self.inner;
-        py.detach(|| inner.observe(&p)).map_err(PyValueError::new_err)
+        self.observe_slices(py, &b)
+    }
+
+    /// Zero-copy buffer-protocol variant of `observe` (caller must not mutate `arrays` concurrently).
+    fn observe_bufs(&mut self, py: Python<'_>, arrays: Vec<Bound<'_, PyAny>>) -> PyResult<usize> {
+        if arrays.len() != POLL_FIELDS.len() {
+            return Err(PyValueError::new_err(format!("{} arrays, expected {}", arrays.len(), POLL_FIELDS.len())));
+        }
+        let views: Vec<RoBufView> = arrays
+            .iter()
+            .zip(POLL_FIELDS.iter())
+            .map(|(obj, &(_, dt))| RoBufView::acquire(obj, field_elem_bytes(dt)))
+            .collect::<PyResult<_>>()?;
+        let b: Vec<&[u8]> = views.iter().map(RoBufView::as_bytes).collect();
+        self.observe_slices(py, &b)
     }
 
     fn encode<'py>(&mut self, py: Python<'py>, i0: usize, i1: usize) -> PyResult<(Bound<'py, PyBytes>, usize)> {
         let inner = &mut self.inner;
         let (block, n) = py.detach(|| inner.encode(i0, i1)).map_err(PyValueError::new_err)?;
         Ok((PyBytes::new(py, &block), n))
+    }
+
+    /// Encode requests `i0..i1` directly into a writable C-contiguous destination buffer `dst`.
+    /// Returns `None` if no network rows remain, else `(rows, events, transitions, actions, bytes, sections, row_first_action, row_actions)`.
+    #[allow(clippy::type_complexity)]
+    fn encode_packed(
+        &mut self,
+        py: Python<'_>,
+        i0: usize,
+        i1: usize,
+        dst: Bound<'_, PyAny>,
+    ) -> PyResult<Option<(usize, usize, usize, usize, usize, Vec<usize>, Vec<i32>, Vec<i32>)>> {
+        let mut view = RwBufView::acquire(&dst)?;
+        let dst_buf = view.as_mut_bytes();
+        let inner = &mut self.inner;
+        let res = py
+            .detach(|| unsafe { inner.encode_packed(i0, i1, dst_buf.as_mut_ptr(), dst_buf.len()) })
+            .map_err(PyValueError::new_err)?;
+        Ok(res.map(|info| {
+            (
+                info.rows,
+                info.events,
+                info.transitions,
+                info.actions,
+                info.bytes,
+                info.sections.to_vec(),
+                info.row_first_action,
+                info.row_actions,
+            )
+        }))
     }
 
     /// Poll rows of the merged block rows encoded so far, in block-row order.
@@ -134,8 +255,52 @@ impl NativeAgent {
         self.inner.stats_json().to_string()
     }
 
+    fn stats_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let d = pyo3::types::PyDict::new(py);
+        let s = &self.inner.stats;
+        for (k, v) in [
+            ("decisions", s.decisions), ("forced", s.forced), ("asked", s.asked), ("fallback", s.fallback), ("events", s.events),
+            ("new_games", s.new_games), ("errors", s.errors), ("stale_windows", s.stale_windows), ("no_window", s.no_window),
+            ("kan_select", s.kan_select), ("inexact", s.inexact), ("moves_checked", s.moves_checked),
+            ("move_mismatch", s.move_mismatch), ("beyond_mortal", s.beyond_mortal),
+        ] {
+            d.set_item(k, v)?;
+        }
+        Ok(d)
+    }
+
     fn reset(&mut self) {
         self.inner.reset();
+    }
+}
+
+impl NativeAgent {
+    fn observe_slices(&mut self, py: Python<'_>, b: &[&[u8]]) -> PyResult<usize> {
+        for (i, &(_, dt)) in POLL_FIELDS.iter().enumerate() {
+            let elem = field_elem_bytes(dt);
+            if b[i].len() % elem != 0 {
+                return Err(PyValueError::new_err(format!("field {i} length {} not a multiple of {elem}", b[i].len())));
+            }
+        }
+        let ky_scores = le(b[14], i32::from_le_bytes);
+        let oc_deltas = le(b[17], i32::from_le_bytes);
+        let game_idx = le(b[20], i32::from_le_bytes);
+        let leg_offsets = le(b[24], i32::from_le_bytes);
+        let ev_offsets = le(b[0], i64::from_le_bytes);
+        let ky_offsets = le(b[7], i64::from_le_bytes);
+        let oc_offsets = le(b[16], i64::from_le_bytes);
+        let mask = le(b[22], u64::from_le_bytes);
+        let p = crate::native::PollRef {
+            ev_offsets: &ev_offsets, ev_type: b[1], ev_actor: b[2], ev_target: b[3], ev_pai: b[4], ev_flags: b[5],
+            ev_consumed: b[6], ky_offsets: &ky_offsets, ky_bakaze: b[8], ky_kyoku: b[9], ky_honba: b[10],
+            ky_kyotaku: b[11], ky_oya: b[12], ky_dora_marker: b[13], ky_scores: &ky_scores, ky_tehais: b[15],
+            oc_offsets: &oc_offsets, oc_deltas: &oc_deltas, oc_ura_markers: b[18], new_game: b[19],
+            game_idx: &game_idx, seat: b[21], mask: &mask, kan_select: b[23], leg_offsets: &leg_offsets,
+            leg_type: b[25], leg_tile: b[26], leg_consumed: b[27], leg_tsumogiri: b[28], leg_idx: b[29],
+            leg_kan_tile: b[30], controlled: b[31],
+        };
+        let inner = &mut self.inner;
+        py.detach(|| inner.observe_ref(&p)).map_err(PyValueError::new_err)
     }
 }
 

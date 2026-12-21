@@ -12,7 +12,7 @@
 //!   decision blocks merged into one multi-decision view block, rows sorted by event count (the order `finish` takes).
 //! * `finish(picks)`: the network's pick (an index into Epsilon's legal list) of every block row, in order, becomes the
 //!   engine's exact legal entry; `out` / `exact` then hold the poll's answers.
-use crate::input::merge_blocks;
+use crate::input::{merge_blocks, writer::{pack_blocks_into, PackedBatchInfo}};
 use crate::service::{Legal, StepOptions, StepResult, Stream, Workspace};
 use serde_json::{json, Map, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -116,6 +116,81 @@ pub struct Poll {
     pub controlled: Vec<u8>, // [games, 4]
 }
 
+/// Borrowed poll slices matching `Poll`, used by Python bindings to avoid copying u8 arrays.
+pub struct PollRef<'a> {
+    pub ev_offsets: &'a [i64],
+    pub ev_type: &'a [u8],
+    pub ev_actor: &'a [u8],
+    pub ev_target: &'a [u8],
+    pub ev_pai: &'a [u8],
+    pub ev_flags: &'a [u8],
+    pub ev_consumed: &'a [u8], // [rows, 4]
+    pub ky_offsets: &'a [i64],
+    pub ky_bakaze: &'a [u8],
+    pub ky_kyoku: &'a [u8],
+    pub ky_honba: &'a [u8],
+    pub ky_kyotaku: &'a [u8],
+    pub ky_oya: &'a [u8],
+    pub ky_dora_marker: &'a [u8],
+    pub ky_scores: &'a [i32], // [rows, 4]
+    pub ky_tehais: &'a [u8],  // [rows, 4, 13]
+    pub oc_offsets: &'a [i64],
+    pub oc_deltas: &'a [i32],     // [rows, 4]
+    pub oc_ura_markers: &'a [u8], // [rows, 5]
+    pub new_game: &'a [u8],
+    pub game_idx: &'a [i32],
+    pub seat: &'a [u8],
+    pub mask: &'a [u64],
+    pub kan_select: &'a [u8],
+    pub leg_offsets: &'a [i32],
+    pub leg_type: &'a [u8],
+    pub leg_tile: &'a [u8],
+    pub leg_consumed: &'a [u8], // [rows, 4]
+    pub leg_tsumogiri: &'a [u8],
+    pub leg_idx: &'a [u8],
+    pub leg_kan_tile: &'a [u8],
+    pub controlled: &'a [u8], // [games, 4]
+}
+
+impl Poll {
+    pub fn as_ref(&self) -> PollRef<'_> {
+        PollRef {
+            ev_offsets: &self.ev_offsets,
+            ev_type: &self.ev_type,
+            ev_actor: &self.ev_actor,
+            ev_target: &self.ev_target,
+            ev_pai: &self.ev_pai,
+            ev_flags: &self.ev_flags,
+            ev_consumed: &self.ev_consumed,
+            ky_offsets: &self.ky_offsets,
+            ky_bakaze: &self.ky_bakaze,
+            ky_kyoku: &self.ky_kyoku,
+            ky_honba: &self.ky_honba,
+            ky_kyotaku: &self.ky_kyotaku,
+            ky_oya: &self.ky_oya,
+            ky_dora_marker: &self.ky_dora_marker,
+            ky_scores: &self.ky_scores,
+            ky_tehais: &self.ky_tehais,
+            oc_offsets: &self.oc_offsets,
+            oc_deltas: &self.oc_deltas,
+            oc_ura_markers: &self.oc_ura_markers,
+            new_game: &self.new_game,
+            game_idx: &self.game_idx,
+            seat: &self.seat,
+            mask: &self.mask,
+            kan_select: &self.kan_select,
+            leg_offsets: &self.leg_offsets,
+            leg_type: &self.leg_type,
+            leg_tile: &self.leg_tile,
+            leg_consumed: &self.leg_consumed,
+            leg_tsumogiri: &self.leg_tsumogiri,
+            leg_idx: &self.leg_idx,
+            leg_kan_tile: &self.leg_kan_tile,
+            controlled: &self.controlled,
+        }
+    }
+}
+
 /// One engine legal action as `EpsilonVecEnvAgent._legal` sees it.
 #[derive(Clone, Debug, PartialEq)]
 struct EngineLegal {
@@ -200,11 +275,13 @@ pub struct Stats {
     pub beyond_mortal: u64,
 }
 
-#[derive(Default)]
 pub struct NativeAgent {
     seats: Vec<Option<Seat>>,
     gen: u64,
     ws: Workspace,
+    pool: Vec<Workspace>,
+    /// `1` (default) = single-threaded; `0` = auto `min(available_parallelism, 16)`; `>1` = explicit count.
+    pub encode_threads: usize,
     reqs: Vec<Request>,
     net: Vec<usize>, // requests waiting for a network pick, in block-row order
     leg_idx: Vec<u8>,
@@ -213,6 +290,26 @@ pub struct NativeAgent {
     pub exact: Vec<i32>,
     pub stats: Stats,
     pub strict: bool,
+}
+
+impl Default for NativeAgent {
+    fn default() -> Self {
+        Self {
+            seats: Vec::new(),
+            gen: 0,
+            ws: Workspace::default(),
+            pool: Vec::new(),
+            encode_threads: 1,
+            reqs: Vec::new(),
+            net: Vec::new(),
+            leg_idx: Vec::new(),
+            leg_kan: Vec::new(),
+            out: Vec::new(),
+            exact: Vec::new(),
+            stats: Stats::default(),
+            strict: false,
+        }
+    }
 }
 
 /// `fallback`: win > pass > lowest legal bit (kan-select rows: lowest bit).
@@ -322,7 +419,7 @@ fn names(xs: &[u8]) -> Value {
 }
 
 /// `poll_events`: the new rows of perspective stream `k` as the service's event objects.
-fn poll_events(p: &Poll, k: usize, sc: &mut Scores) -> Res<Vec<Value>> {
+fn poll_events(p: &PollRef<'_>, k: usize, sc: &mut Scores) -> Res<Vec<Value>> {
     let (r0, r1) = (p.ev_offsets[k] as usize, p.ev_offsets[k + 1] as usize);
     let (mut ki, mut oi) = (p.ky_offsets[k] as usize, p.oc_offsets[k] as usize);
     let mut out = Vec::with_capacity(r1 - r0);
@@ -476,6 +573,11 @@ impl NativeAgent {
     /// Events of every controlled stream, then the poll's rows: forced / kan-select rows answered, the rest requested.
     /// Returns the number of requests.
     pub fn observe(&mut self, p: &Poll) -> Res<usize> {
+        self.observe_ref(&p.as_ref())
+    }
+
+    /// Borrowed variant of `observe` (avoids cloning poll `u8` slices in Python bindings).
+    pub fn observe_ref(&mut self, p: &PollRef<'_>) -> Res<usize> {
         let games = p.new_game.len();
         if self.seats.len() < 4 * games {
             self.seats.resize_with(4 * games, || None);
@@ -505,8 +607,10 @@ impl NativeAgent {
         self.exact = vec![-1; n];
         self.reqs.clear();
         self.net.clear();
-        self.leg_idx = p.leg_idx.clone();
-        self.leg_kan = p.leg_kan_tile.clone();
+        self.leg_idx.clear();
+        self.leg_idx.extend_from_slice(p.leg_idx);
+        self.leg_kan.clear();
+        self.leg_kan.extend_from_slice(p.leg_kan_tile);
         for i in 0..n {
             let (g, st) = (p.game_idx[i] as usize, p.seat[i] as usize);
             let key = 4 * g + st;
@@ -551,15 +655,48 @@ impl NativeAgent {
         Ok(self.reqs.len())
     }
 
-    /// Step requests `i0 .. i1` (disjoint streams, one thread: single-core work is made faster, not spread). Resolves the ones that need
-    /// no network; returns the merged block of the others (empty: none) and their count.
-    pub fn encode(&mut self, i0: usize, i1: usize) -> Res<(Vec<u8>, usize)> {
+    fn step_range(&mut self, i0: usize, i1: usize) -> Res<Vec<Vec<u8>>> {
         let i1 = i1.min(self.reqs.len());
         if i0 >= i1 {
-            return Ok((Vec::new(), 0));
+            return Ok(Vec::new());
         }
         let mut work: Vec<(usize, Seat)> = (i0..i1).map(|r| (r, self.seats[self.reqs[r].key].take().expect("requested stream"))).collect();
-        let results: Vec<(Reply, Option<Vec<u8>>, u64)> = work.iter_mut().map(|(_, seat)| step_seat(&mut self.ws, seat)).collect();
+        let wanted = match self.encode_threads {
+            0 => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16),
+            t => t,
+        };
+        let n_threads = wanted.min(work.len() / 8).max(1);
+        let results: Vec<(Reply, Option<Vec<u8>>, u64)> = if n_threads <= 1 {
+            work.iter_mut().map(|(_, seat)| step_seat(&mut self.ws, seat)).collect()
+        } else {
+            let need_extra = n_threads - 1;
+            while self.pool.len() < need_extra {
+                self.pool.push(Workspace::default());
+            }
+            let chunk = work.len().div_ceil(n_threads);
+            let mut wss: Vec<&mut Workspace> = std::iter::once(&mut self.ws).chain(self.pool.iter_mut().take(need_extra)).collect();
+            let mut out: Vec<Option<(Reply, Option<Vec<u8>>, u64)>> = (0..work.len()).map(|_| None).collect();
+            std::thread::scope(|sc| {
+                let mut rest_work = work.as_mut_slice();
+                let mut rest_out = out.as_mut_slice();
+                for ws in wss.drain(..) {
+                    if rest_work.is_empty() {
+                        break;
+                    }
+                    let take = chunk.min(rest_work.len());
+                    let (w_chunk, w_tail) = rest_work.split_at_mut(take);
+                    let (o_chunk, o_tail) = rest_out.split_at_mut(take);
+                    rest_work = w_tail;
+                    rest_out = o_tail;
+                    sc.spawn(move || {
+                        for ((_, seat), slot) in w_chunk.iter_mut().zip(o_chunk.iter_mut()) {
+                            *slot = Some(step_seat(ws, seat));
+                        }
+                    });
+                }
+            });
+            out.into_iter().map(|x| x.expect("thread result")).collect()
+        };
         for ((r, seat), res) in work.into_iter().zip(results) {
             let key = self.reqs[r].key;
             self.seats[key] = Some(seat);
@@ -577,15 +714,36 @@ impl NativeAgent {
                 self.resolve(r, None)?;
             }
         }
-        // rows by event count (stable): the backbone replays group rows of similar length, so little is padded
+        // rows by event count (stable): groups similar lengths for better warp/tile efficiency
         net.sort_by_key(|x| x.0);
         let mut blocks = Vec::with_capacity(net.len());
         for (_, r, block) in net {
             self.net.push(r);
             blocks.push(block);
         }
+        Ok(blocks)
+    }
+
+    /// Step requests `i0 .. i1` (disjoint streams; spawns scoped worker threads across pooled `Workspace`s when
+    /// `encode_threads != 1` and the batch is large enough). Resolves the ones that need no network; returns the
+    /// merged block of the others (empty: none) and their count.
+    pub fn encode(&mut self, i0: usize, i1: usize) -> Res<(Vec<u8>, usize)> {
+        let blocks = self.step_range(i0, i1)?;
         let count = blocks.len();
         Ok((if count > 0 { merge_blocks(&blocks)? } else { Vec::new() }, count))
+    }
+
+    /// Step requests `i0 .. i1` and write surviving network blocks straight into a 256-byte-aligned native `BatchPlan`
+    /// buffer (`dst[..cap]`). Returns `Ok(None)` when every request resolved without the network.
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes of `cap` bytes for the duration of this call.
+    pub unsafe fn encode_packed(&mut self, i0: usize, i1: usize, dst: *mut u8, cap: usize) -> Res<Option<PackedBatchInfo>> {
+        let blocks = self.step_range(i0, i1)?;
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(pack_blocks_into(&blocks, dst, cap)?))
     }
 
     /// The poll row of every block row so far, in block-row order (the order `finish` takes picks in).
@@ -674,5 +832,201 @@ impl NativeAgent {
             m.insert(k.into(), json!(v));
         }
         Value::Object(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_synthetic_poll(n_games: usize) -> Poll {
+        let n_streams = n_games * 4;
+        let mut ev_offsets = vec![0i64];
+        let mut ev_type = Vec::new();
+        let mut ev_actor = Vec::new();
+        let mut ev_target = Vec::new();
+        let mut ev_pai = Vec::new();
+        let mut ev_flags = Vec::new();
+        let mut ev_consumed = Vec::new();
+        let mut ky_offsets = vec![0i64];
+        let mut ky_bakaze = Vec::new();
+        let mut ky_kyoku = Vec::new();
+        let mut ky_honba = Vec::new();
+        let mut ky_kyotaku = Vec::new();
+        let mut ky_oya = Vec::new();
+        let mut ky_dora_marker = Vec::new();
+        let mut ky_scores = Vec::new();
+        let mut ky_tehais = Vec::new();
+        let mut oc_offsets = vec![0i64];
+        let mut game_idx = Vec::new();
+        let mut seat = Vec::new();
+        let mut mask = Vec::new();
+        let mut kan_select = Vec::new();
+        let mut leg_offsets = vec![0i32];
+        let mut leg_type = Vec::new();
+        let mut leg_tile = Vec::new();
+        let mut leg_consumed = Vec::new();
+        let mut leg_tsumogiri = Vec::new();
+        let mut leg_idx = Vec::new();
+        let mut leg_kan_tile = Vec::new();
+
+        // Standard 13-tile hand: 1m 2m 3m 4m 5m 6m 7m 8m 9m 1p 2p 3p 4p, draw 5p (all dealer seat 0)
+        let hand13: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let draw_tile: u8 = 13;
+
+        for g in 0..n_games {
+            for s_ in 0..4 {
+                ev_type.push(T_START_GAME);
+                ev_actor.push(0);
+                ev_target.push(0);
+                ev_pai.push(HIDDEN);
+                ev_flags.push(0);
+                ev_consumed.extend_from_slice(&[HIDDEN; 4]);
+
+                ev_type.push(T_START_KYOKU);
+                ev_actor.push(0);
+                ev_target.push(0);
+                ev_pai.push(HIDDEN);
+                ev_flags.push(0);
+                ev_consumed.extend_from_slice(&[HIDDEN; 4]);
+                ky_bakaze.push(0);
+                ky_kyoku.push(1);
+                ky_honba.push(0);
+                ky_kyotaku.push(0);
+                ky_oya.push(0);
+                ky_dora_marker.push(31);
+                ky_scores.extend_from_slice(&[25000; 4]);
+                for h_s in 0..4 {
+                    if h_s == s_ {
+                        ky_tehais.extend_from_slice(&hand13);
+                    } else {
+                        ky_tehais.extend_from_slice(&[HIDDEN; 13]);
+                    }
+                }
+                ky_offsets.push(ky_bakaze.len() as i64);
+
+                ev_type.push(T_TSUMO);
+                ev_actor.push(0);
+                ev_target.push(0);
+                ev_pai.push(if s_ == 0 { draw_tile } else { HIDDEN });
+                ev_flags.push(0);
+                ev_consumed.extend_from_slice(&[HIDDEN; 4]);
+
+                ev_offsets.push(ev_type.len() as i64);
+                oc_offsets.push(0);
+            }
+            // Seat 0 decision row: 14 discard choices
+            game_idx.push(g as i32);
+            seat.push(0);
+            mask.push(0x3FFF);
+            kan_select.push(0);
+            let tile136 = |t: u8| if t == 4 || t == 13 || t == 22 { t * 4 + 1 } else { t * 4 };
+            for &t in hand13.iter() {
+                leg_type.push(L_DISCARD);
+                leg_tile.push(tile136(t));
+                leg_consumed.extend_from_slice(&[HIDDEN; 4]);
+                leg_tsumogiri.push(0);
+                leg_idx.push(t);
+                leg_kan_tile.push(HIDDEN);
+            }
+            leg_type.push(L_DISCARD);
+            leg_tile.push(tile136(draw_tile));
+            leg_consumed.extend_from_slice(&[HIDDEN; 4]);
+            leg_tsumogiri.push(1);
+            leg_idx.push(draw_tile);
+            leg_kan_tile.push(HIDDEN);
+            leg_offsets.push(leg_type.len() as i32);
+        }
+
+        Poll {
+            ev_offsets, ev_type, ev_actor, ev_target, ev_pai, ev_flags, ev_consumed,
+            ky_offsets, ky_bakaze, ky_kyoku, ky_honba, ky_kyotaku, ky_oya, ky_dora_marker, ky_scores, ky_tehais,
+            oc_offsets, oc_deltas: Vec::new(), oc_ura_markers: Vec::new(),
+            new_game: vec![1; n_games],
+            game_idx, seat, mask, kan_select,
+            leg_offsets, leg_type, leg_tile, leg_consumed, leg_tsumogiri, leg_idx, leg_kan_tile,
+            controlled: vec![1; n_streams],
+        }
+    }
+
+    #[test]
+    fn parallel_encode_matches_single_threaded() {
+        let poll = make_synthetic_poll(16);
+        let mut a1 = NativeAgent::new();
+        a1.encode_threads = 1;
+        let mut a4 = NativeAgent::new();
+        a4.encode_threads = 4;
+
+        let n1 = a1.observe_ref(&poll.as_ref()).expect("observe a1");
+        let n4 = a4.observe_ref(&poll.as_ref()).expect("observe a4");
+        assert_eq!(n1, 16);
+        assert_eq!(n4, 16);
+
+        let (blk1, rows1) = a1.encode(0, n1).expect("encode a1");
+        let (blk4, rows4) = a4.encode(0, n4).expect("encode a4");
+        assert_eq!(rows1, 16);
+        assert_eq!(rows4, 16);
+        assert_eq!(blk1, blk4, "parallel encode block bytes differ from single-threaded");
+        assert_eq!(a1.net_rows(), a4.net_rows());
+
+        let picks = vec![0i64; rows1];
+        a1.finish(&picks).expect("finish a1");
+        a4.finish(&picks).expect("finish a4");
+        assert_eq!(a1.out, a4.out);
+        assert_eq!(a1.exact, a4.exact);
+    }
+
+    #[test]
+    fn encode_packed_matches_layout_and_rebases() {
+        let poll = make_synthetic_poll(12);
+        let mut a = NativeAgent::new();
+        a.encode_threads = 4;
+        let n = a.observe_ref(&poll.as_ref()).expect("observe");
+        assert_eq!(n, 12);
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        let info = unsafe { a.encode_packed(0, n, buf.as_mut_ptr(), buf.len()) }
+            .expect("encode_packed")
+            .expect("non-empty batch");
+        assert_eq!(info.rows, 12);
+        assert_eq!(info.row_first_action.len(), 12);
+        assert_eq!(info.row_actions.len(), 12);
+        assert!(info.bytes <= buf.len());
+        for &off in &info.sections {
+            assert_eq!(off % 256, 0, "section offset {off} not 256-byte aligned");
+            assert!(off <= info.bytes);
+        }
+        // Check ROW_COLUMN (section 14) cumulative offsets match events/actions/transitions.
+        let rc_off = info.sections[14];
+        let (mut ev, mut ac, mut tr) = (0i32, 0i32, 0i32);
+        for r in 0..info.rows {
+            let base = rc_off + r * 7 * 4;
+            let rd = |c: usize| i32::from_le_bytes(buf[base + c * 4..base + (c + 1) * 4].try_into().unwrap());
+            assert_eq!(rd(0), ev);
+            assert_eq!(rd(2), ac);
+            assert_eq!(rd(4), tr);
+            assert_eq!(info.row_first_action[r], ac);
+            assert_eq!(info.row_actions[r], rd(3));
+            ev += rd(1);
+            ac += rd(3);
+            tr += rd(5);
+        }
+        assert_eq!(ev as usize, info.events);
+        assert_eq!(ac as usize, info.actions);
+        assert_eq!(tr as usize, info.transitions);
+        // Check ACTION_COLUMN (section 12) ROW field matches owning row and BASE stays -1 or in-range.
+        let ac_off = info.sections[12];
+        for r in 0..info.rows {
+            let a0 = info.row_first_action[r] as usize;
+            let na = info.row_actions[r] as usize;
+            for j in 0..na {
+                let off = ac_off + (a0 + j) * 6 * 4;
+                let rd = |c: usize| i32::from_le_bytes(buf[off + c * 4..off + (c + 1) * 4].try_into().unwrap());
+                assert_eq!(rd(0), r as i32);
+                let base_id = rd(4);
+                assert!(base_id == -1 || (base_id >= a0 as i32 && base_id < (a0 + na) as i32));
+                let rep = rd(5);
+                assert!(rep >= a0 as i32 && rep < (a0 + na) as i32);
+            }
+        }
     }
 }
