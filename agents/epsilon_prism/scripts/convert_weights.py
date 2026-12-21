@@ -19,7 +19,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from safetensors.numpy import save_file
 
 ROOT = Path(__file__).resolve().parent.parent
 ARCHITECTURE = "epsilon-prism-v2"
@@ -233,6 +232,7 @@ def main():
         old = json.loads(js_path.read_text(encoding="utf-8")).get("source", {}).get("sha256")
         if old != sha256_file(weights):
             sys.exit("%s was made from a different weights.bin (sha256 %s); pass --force to overwrite" % (js_path, old))
+    from safetensors.numpy import save_file
     save_file(tensors, str(st_path), metadata={
         "format": "epsilon-prism-v2 weights, DJL parameter names", "policyVersion": str(policy["version"]),
         "source_sha256": sha256_file(weights), "license": "MIT (weights, KoutaChan)"})
