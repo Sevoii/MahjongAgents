@@ -10,3 +10,6 @@ weights/epsilon-prism-v760.json          sha256 ba75ecf13edb232577835fb7401bdcd9
 
 The upstream weights are MIT (KoutaChan). Another location: set `EPSILON_WEIGHTS` to the prefix (path without
 `.safetensors`).
+
+For `backend="cuda-native"`, `scripts/build_prism_pack.py` also generates `epsilon-prism-v760.{prismpack,decl,pack.json}`
+here from `vendor/epsilon-prism-v760/m0/{model.json,weights.bin}` and `tables.json`.

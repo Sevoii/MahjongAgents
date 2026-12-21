@@ -263,10 +263,36 @@ class _Stream:
         self.last_detail = None
 
 
+def _parse_cuda_device(device) -> int:
+    if isinstance(device, bool):
+        raise ValueError(f"backend='cuda-native' requires a CUDA device, got {device!r}")
+    if isinstance(device, int):
+        if device < 0:
+            raise ValueError(f"CUDA device index must be >= 0, got {device}")
+        return device
+    if hasattr(device, "type") and hasattr(device, "index"):
+        if device.type != "cuda":
+            raise ValueError(f"backend='cuda-native' requires a CUDA device, got {device!r}")
+        idx = 0 if device.index is None else int(device.index)
+        if idx < 0:
+            raise ValueError(f"CUDA device index must be >= 0, got {device!r}")
+        return idx
+    if isinstance(device, str):
+        if device == "cuda":
+            return 0
+        if device.startswith("cuda:"):
+            idx = int(device.split(":", 1)[1])
+            if idx < 0:
+                raise ValueError(f"CUDA device index must be >= 0, got {device!r}")
+            return idx
+    raise ValueError(f"backend='cuda-native' requires a CUDA device (e.g. 'cuda' or 'cuda:0'), got {device!r}")
+
+
 class EpsilonVecEnvAgent:
     """Epsilon for the (game, seat) streams it controls. ``controlled``: bool[n_games, 4], a callable of the poll, or
-    None for every seat; the match runner may set it before every ``act``. ``backend``: the encoding service (None =
-    $EPSILON_BACKEND or "rust"; "java" only for parity checks). ``agent``: an existing ``BatchedAgent`` to share.
+    None for every seat; the match runner may set it before every ``act``. ``backend``: ``None`` ($EPSILON_BACKEND or
+    ``"rust"``), ``"java"`` (parity checks), or ``"cuda-native"`` (C-ABI CUDA kernels via ``cuda_native.py``).
+    ``encode_threads``: ``1`` (default, single-threaded), ``0`` (auto, up to 16), or explicit worker count.
 
     ``act(poll)`` returns Mortal-46 ids (for the runner's checks and other consumers) and sets ``self.exact``
     (int32[n_decisions]): for each of its rows the index of Epsilon's exact move in the row's legal list, which must be
@@ -275,25 +301,41 @@ class EpsilonVecEnvAgent:
     name = "epsilon"
 
     def __init__(self, device="cpu", batch_size: int = 256, controlled=None, strict: bool = False, backend=None,
-                 agent=None, graphs: bool = True, native: Optional[bool] = None, amp=None):
-        from .agent import BatchedAgent
-        from .service import EpsilonService
+                 agent=None, graphs: bool = True, native: Optional[bool] = None, amp=None,
+                 encode_threads: int = 1, cuda_lanes: int = 2):
         self.controlled = controlled
         self.strict = strict
-        if agent is None:
-            agent = BatchedAgent(device=str(device or "cpu"), max_batch=batch_size, service=EpsilonService(backend=backend),
-                                 graphs=graphs, amp=amp)
-            self._own_agent = True
-        else:
-            self._own_agent = False
-        self.agent = agent
-        self.native = None
-        if (native is None or native) and agent.service.backend == "rust":
+        if encode_threads < 0:
+            raise ValueError(f"encode_threads must be >= 0, got {encode_threads}")
+        if backend == "cuda-native":
+            if agent is not None:
+                raise ValueError("agent cannot be combined with backend='cuda-native'")
+            if native is False:
+                raise ValueError("backend='cuda-native' requires native=True")
             import epsilon_rs
-            self.native = epsilon_rs.NativeAgent(strict)
+            from .cuda_native import NativeCudaAgent
+            dev_idx = _parse_cuda_device(device)
+            self.agent = NativeCudaAgent(device=dev_idx, max_batch=batch_size, lanes=cuda_lanes)
+            self._own_agent = True
+            self.native = epsilon_rs.NativeAgent(strict, int(encode_threads))
             self._fields = epsilon_rs.NativeAgent.poll_fields()
-        elif native:
-            raise ValueError("native=True needs the rust backend")
+        else:
+            from .agent import BatchedAgent
+            from .service import EpsilonService
+            if agent is None:
+                agent = BatchedAgent(device=str(device or "cpu"), max_batch=batch_size, service=EpsilonService(backend=backend),
+                                     graphs=graphs, amp=amp)
+                self._own_agent = True
+            else:
+                self._own_agent = False
+            self.agent = agent
+            self.native = None
+            if (native is None or native) and agent.service.backend == "rust":
+                import epsilon_rs
+                self.native = epsilon_rs.NativeAgent(strict, int(encode_threads))
+                self._fields = epsilon_rs.NativeAgent.poll_fields()
+            elif native:
+                raise ValueError("native=True needs the rust backend")
         self.exact = np.zeros(0, np.int32)
         self._streams: Dict[tuple, _Stream] = {}
         self._scores: Dict[tuple, ScoreTracker] = {}
@@ -353,9 +395,9 @@ class EpsilonVecEnvAgent:
         ctrl = self.controlled(poll) if callable(self.controlled) else self.controlled
         ctrl = np.ones((n_games, 4), bool) if ctrl is None else np.asarray(ctrl, bool)
         t0 = time.perf_counter()
-        arrays = [np.ascontiguousarray(ctrl if name == "controlled" else poll[name], np.dtype("<" + dt)).tobytes()
+        arrays = [np.ascontiguousarray(ctrl if name == "controlled" else poll[name], np.dtype("<" + dt))
                   for name, dt in self._fields]
-        n_req = self.native.observe(arrays)
+        n_req = self.native.observe_bufs(arrays)
         self.stats["t_events"] += time.perf_counter() - t0
         if n_req:
             t0 = time.perf_counter()
@@ -364,8 +406,7 @@ class EpsilonVecEnvAgent:
             self.stats["t_decide"] += time.perf_counter() - t0
         out = np.frombuffer(self.native.out(), "<i2").copy()
         self.exact = np.frombuffer(self.native.exact(), "<i4").copy()
-        import json
-        self.stats.update(json.loads(self.native.stats()))
+        self.stats.update(self.native.stats_dict())
         return out
 
     def _act_python(self, poll) -> np.ndarray:

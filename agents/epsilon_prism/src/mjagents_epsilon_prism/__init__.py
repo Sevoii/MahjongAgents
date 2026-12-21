@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Epsilon-Prism v760 (KoutaChan/Epsilon) ported to Rust + PyTorch: VecEnv agent, seat bot and the network itself."""
-from .batch import Batch, collate
-from .model import EpsilonPrism, greedy_pick
+"""Epsilon-Prism v760 (KoutaChan/Epsilon) ported to Rust + PyTorch / native CUDA: VecEnv agent, seat bot and network."""
 
 __all__ = ["Batch", "collate", "EpsilonPrism", "greedy_pick", "make_agent", "make_seat_bot"]
+
+
+def __getattr__(name: str):
+    if name in ("Batch", "collate"):
+        from . import batch
+        return getattr(batch, name)
+    if name in ("EpsilonPrism", "greedy_pick"):
+        from . import model
+        return getattr(model, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def make_agent(device="cpu", batch_size: int = 256, **kw):

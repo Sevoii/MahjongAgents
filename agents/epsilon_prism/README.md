@@ -51,6 +51,24 @@ python -m riichilab epsilon_prism --mode validate        # token: EPSILON_PRISM_
 
 Lower level: `BatchedAgent` (many mjai streams, one forward pass per step) and `EpsilonBot` (one stream) in `agent.py`.
 
+## Native CUDA backend
+
+Optional C-ABI runner over [KoutaChan/Epsilon](https://github.com/KoutaChan/Epsilon)'s CUDA BF16 inference kernels
+(pinned at `107d297de749`), avoiding JNI and PyTorch at runtime (`__init__.py` imports `torch` lazily; `torch` remains a
+package dependency for the default PyTorch path). `epsilon_rs` still defaults to `encode_threads=1`; pass
+`encode_threads=0` (auto, up to 16) or an explicit count to step disjoint streams in parallel via `std::thread::scope`.
+
+```
+python agents/epsilon_prism/scripts/build_native_cuda.py   # -> native/build/{libprism_native.so,prism_native.dll} + weights/*.{prismpack,decl,pack.json}
+```
+
+```python
+eps = load_agent("epsilon_prism", device="cuda", backend="cuda-native", batch_size=256, cuda_lanes=2, encode_threads=16)
+```
+
+Overrides: `EPSILON_CUDA_LIB` (shared library path) and `EPSILON_WEIGHTS` (prefix; default `weights/epsilon-prism-v760`).
+Linux (`sm_86`) is tested end-to-end; building `prism_native.dll` on Windows has not yet been tested.
+
 ## Tests
 
 * `pytest agents/epsilon_prism/tests`: conformance vs random and self-play with exact moves (no fallbacks, inexact
