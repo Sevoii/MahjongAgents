@@ -270,12 +270,13 @@ class EpsilonVecEnvAgent:
 
     ``act(poll)`` returns Mortal-46 ids (for the runner's checks and other consumers) and sets ``self.exact``
     (int32[n_decisions]): for each of its rows the index of Epsilon's exact move in the row's legal list, which must be
-    passed on: ``env.step(actions, exact=agent.exact)``."""
+    passed on: ``env.step(actions, exact=agent.exact)``. ``encode_threads``: CPU threads encoding a poll's decisions (one is
+    the default; more is faster with many games at once)."""
 
     name = "epsilon"
 
     def __init__(self, device="cpu", batch_size: int = 256, controlled=None, strict: bool = False, backend=None,
-                 agent=None, graphs: bool = True, native: Optional[bool] = None, amp=None):
+                 agent=None, graphs: bool = True, native: Optional[bool] = None, amp="fp16", encode_threads: int = 1):
         from .agent import BatchedAgent
         from .service import EpsilonService
         self.controlled = controlled
@@ -283,6 +284,7 @@ class EpsilonVecEnvAgent:
         if agent is None:
             agent = BatchedAgent(device=str(device or "cpu"), max_batch=batch_size, service=EpsilonService(backend=backend),
                                  graphs=graphs, amp=amp)
+            agent.encode_threads = int(encode_threads)
             self._own_agent = True
         else:
             self._own_agent = False
@@ -298,6 +300,8 @@ class EpsilonVecEnvAgent:
         self._streams: Dict[tuple, _Stream] = {}
         self._scores: Dict[tuple, ScoreTracker] = {}
         self._gen = 0
+        self._lanes: List["EpsilonVecEnvAgent"] = []
+        self._submitted = None              # (poll, what is queued for it)
         self.stats = {"decisions": 0, "forced": 0, "asked": 0, "fallback": 0, "fallback_examples": [], "events": 0,
                       "new_games": 0, "t_decide": 0.0, "t_events": 0.0, "errors": 0, "error_examples": [],
                       "stale_windows": 0, "no_window": 0, "kan_select": 0, "inexact": 0, "moves_checked": 0,
@@ -340,12 +344,37 @@ class EpsilonVecEnvAgent:
                  tuple(sorted(name136(c) for c in lcons[i] if c != HIDDEN)), bool(lts[i])) for i in range(a, b)]
 
     # -- protocol
-    def act(self, poll) -> np.ndarray:
-        if self.native is not None:
-            return self._act_native(poll)
-        return self._act_python(poll)
+    def lane(self, k: int):
+        """The agent for another VecEnv (pool ``k`` >= 1 of games) that takes turns with this one on the same network;
+        lane 0 is this agent. Each has its own streams and ``stats`` (``total_stats``: of all of them)."""
+        while len(self._lanes) < k:
+            self._lanes.append(EpsilonVecEnvAgent(agent=self.agent, strict=self.strict, native=self.native is not None))
+        return self._lanes[k - 1] if k else self
 
-    def _act_native(self, poll) -> np.ndarray:
+    def total_stats(self) -> dict:
+        out = dict(self.stats)
+        for a in self._lanes:
+            for key, v in a.stats.items():
+                out[key] = out[key] + v if key in out else v
+        return out
+
+    def submit(self, poll):
+        """Start on a poll without waiting for the network; ``act`` with the same poll then finishes it. (The Python path
+        has nothing to overlap: it does everything in ``act``.)"""
+        if self.native is not None:
+            self._submitted = poll, self._submit_native(poll, groups=1)
+
+    def act(self, poll) -> np.ndarray:
+        if self.native is None:
+            return self._act_python(poll)
+        if self._submitted is None:
+            self._submitted = poll, self._submit_native(poll)
+        (submitted, job), self._submitted = self._submitted, None
+        if submitted is not poll:
+            raise RuntimeError("act() got another poll than submit()")
+        return self._collect_native(job)
+
+    def _submit_native(self, poll, groups=None):
         """``act`` with the poll handled in Rust: events, forced rows, the service steps and the exact moves."""
         if "leg_offsets" not in poll:
             raise RuntimeError("this riichienv_ext has no legal lists in its poll (leg_offsets): rebuild it")
@@ -357,10 +386,16 @@ class EpsilonVecEnvAgent:
                   for name, dt in self._fields]
         n_req = self.native.observe(arrays)
         self.stats["t_events"] += time.perf_counter() - t0
+        t0 = time.perf_counter()
+        job = self.agent.submit_native(self.native, n_req, groups) if n_req else None
+        self.stats["t_decide"] += time.perf_counter() - t0
+        return n_req, job
+
+    def _collect_native(self, submitted) -> np.ndarray:
+        n_req, job = submitted
         if n_req:
             t0 = time.perf_counter()
-            picks = self.agent.decide_native(self.native, n_req)
-            self.native.finish(picks)
+            self.native.finish(self.agent.collect_native(job))
             self.stats["t_decide"] += time.perf_counter() - t0
         out = np.frombuffer(self.native.out(), "<i2").copy()
         self.exact = np.frombuffer(self.native.exact(), "<i4").copy()
@@ -487,6 +522,7 @@ class EpsilonVecEnvAgent:
 
     def reset(self):
         """Close every stream (the next poll may come from a different VecEnv)."""
+        self._submitted = None
         if self.native is not None:
             self.native.reset()
         for st in self._streams.values():

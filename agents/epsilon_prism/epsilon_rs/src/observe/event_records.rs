@@ -11,31 +11,46 @@ type Res<T> = Result<T, String>;
 
 const NO_CALLER: i32 = -1;
 
-/// Writes every event of `log` at `at` (the EVENT section's start; the words start at 0).
-pub fn write_observation(log: &PublicEventLog, observer: i32, words: &mut [u64], at: usize) -> Res<()> {
-    let s = schema();
-    for e in 0..log.size() {
-        let author = relative(log.seat(e)?, observer);
-        let record = if log.is_discard(e)? {
-            let called_by = log.called_by(e)?;
-            let mut r = event_head(EventKind::Discard, author)?;
-            r = s.discard.with(r, discard::TILE, log.tile(e)?)?;
-            r = s.discard.with(r, discard::AKA, log.aka(e)? as i32)?;
-            r = s.discard.with(r, discard::TSUMOGIRI, log.tsumogiri(e)? as i32)?;
-            r = s.discard.with(r, discard::RIICHI, log.riichi(e)? as i32)?;
-            s.discard.with(
-                r,
-                discard::CALLED_BY,
-                if called_by == NOT_CALLED { NO_CALLER } else { relative(called_by, observer) },
-            )?
-        } else {
-            let m = log.meld(e)?.ok_or_else(|| format!("public event {e} has no meld"))?;
-            let r = event_head(EventKind::Meld, author)?;
-            s.meld.with(r, meld::MELD, m.canonical_id())?
-        };
-        s.event.put_record(words, at, e as usize, record)?;
+/// One seat's event records of the round so far. Kept with the stream: each decision encodes only the new events.
+#[derive(Clone, Debug, Default)]
+pub struct EventRecords {
+    words: Vec<u64>,
+    events: i32,
+    round: u64,
+}
+
+impl EventRecords {
+    /// Writes every event of `log` to `section` (the EVENT section, zeroed).
+    pub fn write(&mut self, log: &PublicEventLog, observer: i32, section: &mut [u64]) -> Res<()> {
+        if self.round != log.round() || self.events > log.size() {
+            *self = EventRecords { round: log.round(), ..Self::default() };
+        }
+        let s = schema();
+        self.words.resize(s.event.longs(log.size()), 0);
+        // (the last event read may have been called since)
+        for e in (self.events - 1).max(0)..log.size() {
+            s.event.put_record(&mut self.words, 0, e as usize, record(log, observer, e)?)?;
+        }
+        self.events = log.size();
+        section.get_mut(..self.words.len()).ok_or("the EVENT section is too short")?.copy_from_slice(&self.words);
+        Ok(())
     }
-    Ok(())
+}
+
+fn record(log: &PublicEventLog, observer: i32, e: i32) -> Res<u64> {
+    let s = schema();
+    let author = relative(log.seat(e)?, observer);
+    if !log.is_discard(e)? {
+        let m = log.meld(e)?.ok_or_else(|| format!("public event {e} has no meld"))?;
+        return s.meld.with(event_head(EventKind::Meld, author)?, meld::MELD, m.canonical_id());
+    }
+    let called_by = log.called_by(e)?;
+    let mut r = event_head(EventKind::Discard, author)?;
+    r = s.discard.with(r, discard::TILE, log.tile(e)?)?;
+    r = s.discard.with(r, discard::AKA, log.aka(e)? as i32)?;
+    r = s.discard.with(r, discard::TSUMOGIRI, log.tsumogiri(e)? as i32)?;
+    r = s.discard.with(r, discard::RIICHI, log.riichi(e)? as i32)?;
+    s.discard.with(r, discard::CALLED_BY, if called_by == NOT_CALLED { NO_CALLER } else { relative(called_by, observer) })
 }
 
 fn event_head(kind: EventKind, author: i32) -> Res<u64> {

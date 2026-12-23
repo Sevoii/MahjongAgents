@@ -6,7 +6,9 @@ Agents implement ``act(poll) -> int16[n_decisions]`` (``-1`` for rows they do no
 and optionally
 
 * ``needs_omniscient = True``  -> the runner polls with ``omniscient=True``;
-* ``commit(actions)``          -> called with the merged action array right before ``env.step`` (live tokenizers).
+* ``commit(actions)``          -> called with the merged action array right before ``env.step`` (live tokenizers);
+* ``lane(k)`` and ``submit(poll)`` -> for ``play_match(lanes=...)``: ``lane(k)`` is the agent of pool ``k`` of the games
+  (0: itself), and ``submit`` starts on a poll without waiting for the GPU; ``act`` with that poll finishes it.
 
 The protocol is spelled out in ``mjagents.protocol``; ``mjagents.baseline.RandomAgent`` is a legal-uniform
 reference.
@@ -29,6 +31,7 @@ accounted for. Games of different walls use seeds ``seed + i``.
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Union
 
@@ -161,7 +164,7 @@ def answer_poll(p, names, objs, own, check_legal: bool = True, seconds: Optional
 
 def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seating, n_walls: int, seed: int = 0,
                slots: Optional[int] = None, progress: bool = False, on_poll: Optional[Callable] = None,
-               check_legal: bool = True) -> MatchResult:
+               check_legal: bool = True, lanes: int = 1) -> MatchResult:
     """Play `n_walls` walls x every seating and return the per-game ranks / scores.
 
     `env_factory(n_slots, seed_schedule)` builds the VecEnv (see ``default_env_factory``). `agents` maps names to
@@ -169,6 +172,8 @@ def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seatin
     list of 4-tuples of names. Wall `i` has game seed ``seed + i``. Every decision row is answered by exactly one agent
     (the owner of that seat in that game): an agent answering a foreign row, not answering an owned one, or an answer
     outside the legal mask raises ``RuntimeError``. `slots`: games running concurrently (default: all, at most 512).
+    `lanes`: split the slots into this many VecEnvs that take turns, so that one's engine step and encoding run while the
+    GPU works on another's decisions; every agent needs ``lane`` and ``submit`` (module docstring) for more than one.
     """
     names = list(agents)
     seats = make_seating(seating, names)
@@ -184,10 +189,17 @@ def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seatin
     ranks = np.zeros((G, R, 4), np.int8)
     scores = np.zeros((G, R, 4), np.int32)
     finished = np.zeros(n_jobs, bool)
-    objs = [agents[n] for n in names]
-    omni = any(getattr(a, "needs_omniscient", False) for a in objs)
-    env = env_factory(min(slots or 512, n_jobs), schedule)
-    for a in {id(o): o for o in objs}.values():  # a new env: agents drop per-stream state of the last one
+    slots = min(slots or 512, n_jobs)
+    L = max(1, min(int(lanes), slots))
+    if L > 1:
+        for n in names:
+            if not (hasattr(agents[n], "lane") and hasattr(agents[n], "submit")):
+                raise ValueError(f"agent {n!r} cannot play in lanes (no lane() / submit())")
+    lane_objs = [[agents[n] if l == 0 else agents[n].lane(l) for n in names] for l in range(L)]
+    omni = any(getattr(agents[n], "needs_omniscient", False) for n in names)
+    # lane l plays jobs l, l + L, ...
+    envs = [env_factory(slots // L + (l < slots % L), schedule[l::L].copy()) for l in range(L)]
+    for a in {id(o): o for objs in lane_objs for o in objs}.values():  # a new env: drop per-stream state of the last one
         r = getattr(a, "reset", None)
         if r is not None:
             r()
@@ -195,19 +207,35 @@ def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seatin
     ndec = {n: 0 for n in names}
     n_decisions = n_polls = 0
     t0 = last = time.perf_counter()
-    while True:
-        p = env.poll(omniscient=omni) if omni else env.poll()
-        gid = p["game_id"]
+
+    def next_poll(l):
+        """Poll lane `l`, note finished games, and let its agents start: (poll, owners), or None when it is done."""
+        p = envs[l].poll(omniscient=omni) if omni else envs[l].poll()
+        gid = np.where(p["game_id"] >= 0, p["game_id"] * L + l, -1)
         for slot in np.flatnonzero(p["done"]):
             j = int(gid[slot])
             ranks[j // R, j % R] = p["final_ranks"][slot]
             scores[j // R, j % R] = p["final_scores"][slot]
             finished[j] = True
         if p["all_done"]:
-            break
-        n = int(p["n_decisions"])
+            return None
         live = gid >= 0
         own = np.where(live[:, None], owner[np.where(live, gid, 0)], -1)  # [slots, 4] agent index of every stream
+        if L > 1:
+            for i, (name, a) in enumerate(zip(names, lane_objs[l])):
+                a.controlled = own == i
+                ts = time.perf_counter()
+                a.submit(p)
+                secs[name] += time.perf_counter() - ts
+        return p, own
+
+    turns = deque((l, next_poll(l)) for l in range(L))
+    while turns:
+        l, turn = turns.popleft()
+        if turn is None:
+            continue
+        (p, own), env, objs = turn, envs[l], lane_objs[l]
+        n = int(p["n_decisions"])
         exact = np.full(n, -1, np.int32)
         actions, _ = answer_poll(p, names, objs, own, check_legal=check_legal, seconds=secs, decisions=ndec,
                                  exact=exact)
@@ -221,6 +249,7 @@ def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seatin
             env.step(actions)
         n_decisions += n
         n_polls += 1
+        turns.append((l, next_poll(l)))
         if progress and time.perf_counter() - last > 10:
             last = time.perf_counter()
             print(f"  {int(finished.sum())}/{n_jobs} games, {last - t0:.0f}s", flush=True)
@@ -245,6 +274,7 @@ def main(argv=None) -> None:
     ap.add_argument("--walls", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--slots", type=int, default=None)
+    ap.add_argument("--lanes", type=int, default=1, help="pools of games taking turns on the GPU (agents with lanes)")
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--agent-arg", action="append", default=[], metavar="NAME.KEY=VALUE",
                     help="keyword for one agent's factory (VALUE parsed as JSON when possible)")
@@ -273,7 +303,7 @@ def main(argv=None) -> None:
         agents[label] = load_agent(n, **cfg.get(n, {}))
     try:
         res = play_match(default_env_factory(threads=a.threads), agents, a.format, a.walls, seed=a.seed,
-                         slots=a.slots, progress=a.progress)
+                         slots=a.slots, progress=a.progress, lanes=a.lanes)
     finally:
         for ag in agents.values():
             if hasattr(ag, "close"):

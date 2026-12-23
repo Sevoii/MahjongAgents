@@ -57,6 +57,7 @@ class View:
         if not raw:
             buf = zlib.decompress(bytes(buf))
             assert len(buf) == info["raw_length"], (len(buf), info["raw_length"])
+        self.block = buf               # the uncompressed block (epsilon_rs.GraphInputs reads it)
         D, T, A, E = (int(x) for x in np.frombuffer(buf[:16], dtype="<i4"))
         self.D, self.sumT, self.sumA, self.sumE = D, T, A, E
         pos = 16

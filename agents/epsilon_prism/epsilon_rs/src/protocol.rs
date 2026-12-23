@@ -103,9 +103,9 @@ fn result_json(r: StepResult, payload: &mut Vec<u8>, merged: Option<&mut Vec<Vec
             .map(|e| {
                 let mut x = Map::new();
                 x.insert("code".into(), json!(e.action.to_index()));
-                x.insert("mjai".into(), e.mjai);
+                x.insert("mjai".into(), e.mjai.to_json());
                 if let Some(f) = e.followup {
-                    x.insert("followup".into(), f);
+                    x.insert("followup".into(), f.to_json());
                 }
                 Value::Object(x)
             })

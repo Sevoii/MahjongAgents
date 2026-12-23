@@ -271,6 +271,48 @@ fields!(relation, RELATION_FIELDS, [
     6 SAFETY = times(of("SAFETY", SAFETIES as i32), SEATS as i32 - 1),
 ]);
 
+/// A token type: its field table and columns as constants, so that a write of a known field is a range check and a store.
+pub trait Token {
+    const NAME: &'static str;
+    const FIELDS: &'static [FieldSpec];
+    const FIRST: [usize; MAX_FIELDS];
+    const WIDTH: usize;
+}
+const MAX_FIELDS: usize = 24;
+
+const fn first_columns(fields: &[FieldSpec]) -> [usize; MAX_FIELDS] {
+    let mut first = [0; MAX_FIELDS];
+    let (mut f, mut column) = (0, 0);
+    while f < fields.len() {
+        first[f] = column;
+        column += fields[f].repeats as usize;
+        f += 1;
+    }
+    first
+}
+const fn width(fields: &[FieldSpec]) -> usize {
+    let last = fields.len() - 1;
+    first_columns(fields)[last] + fields[last].repeats as usize
+}
+
+macro_rules! token {
+    ($name:ident, $label:literal, $table:ident) => {
+        pub struct $name;
+        impl Token for $name {
+            const NAME: &'static str = $label;
+            const FIELDS: &'static [FieldSpec] = $table;
+            const FIRST: [usize; MAX_FIELDS] = first_columns($table);
+            const WIDTH: usize = width($table);
+        }
+    };
+}
+token!(RoundToken, "RoundField", ROUND_FIELDS);
+token!(SeatToken, "SeatField", SEAT_FIELDS);
+token!(TileToken, "TileField", TILE_FIELDS);
+token!(EventToken, "EventField", EVENT_FIELDS);
+token!(TransitionToken, "TransitionField", TRANSITION_FIELDS);
+token!(RelationToken, "RelationAttribute", RELATION_FIELDS);
+
 /// One token type: its fields (with the runtime-sized WIN_FU / WIN_YAKUMAN filled in) and `TokenLayout`'s columns.
 #[derive(Clone, Debug)]
 pub struct TokenLayout {

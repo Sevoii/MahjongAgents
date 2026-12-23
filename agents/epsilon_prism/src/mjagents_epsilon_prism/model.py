@@ -324,31 +324,6 @@ class EpsilonPrism(torch.nn.Module):
         states = _rms_norm(layer_outputs[-1], self.p[f"{self.depth + 2:02d}finalNorm_gain"], self.eps)
         return states, layer_outputs
 
-    def backbone_static(self, st):
-        """``backbone`` on fixed shapes (graphs.BackboneGraphs): `st` has rows R, tokens S = 39 + max_events, the
-        category / scalar tensors with events padded per row ([R * max_events, w]), ``attrs`` [R, S, 9] and ``present``
-        [R, S]. Returns (states [R, 39, H], layer0 [R, S, H]); no host synchronization."""
-        R, H, E = st.rows, self.hidden, st.max_events
-        tokens0 = torch.cat([
-            self._embed(st, "ROUND", "G", "ROUND_CATEGORY", "ROUND_SCALAR").reshape(R, 1, H),
-            self._embed(st, "SEAT", "P", "SEAT_CATEGORY", "SEAT_SCALAR").reshape(R, 4, H),
-            self._embed(st, "TILE", "T", "TILE_CATEGORY", None).reshape(R, 34, H),
-            self._embed(st, "EVENT", "E", "EVENT_CATEGORY", "EVENT_SCALAR").reshape(R, E, H)], dim=1)
-        attrs = st.tensors["attrs"].to(torch.int32)
-        present = st.tensors["present"]
-        outs = [[] for _ in range(self.depth)]
-        for r0 in range(0, R, self.row_chunk):
-            r1 = min(r0 + self.row_chunk, R)
-            codes = self.relation_codes(st, attrs[r0:r1])
-            tokens = tokens0[r0:r1]
-            for layer in range(self.depth):
-                q = T.FIXED_TOKENS if layer == self.depth - 1 else st.tokens
-                tokens = self.encoder_layer(layer, tokens, present[r0:r1], codes, q)
-                outs[layer].append(tokens)
-        layer_outputs = [torch.cat(o, 0) for o in outs]
-        states = _rms_norm(layer_outputs[-1], self.p[f"{self.depth + 2:02d}finalNorm_gain"], self.eps)
-        return states, layer_outputs[0]
-
     def candidate_layer(self, b, states):
         """CandidateLayer.forward: z [T,H] per transition."""
         p, A, nh = self.p, self.attention, self.heads
@@ -450,19 +425,13 @@ class EpsilonPrism(torch.nn.Module):
 
     # ------------------------------------------------------------------ forward
     @torch.no_grad()
-    def forward(self, b: Batch, graphs=None, states=None, greedy_only=False):
+    def forward(self, b: Batch, states=None):
         """Run the network on a collated batch (already on the model's device). Returns a dict (documented in docs/pytorch-port.md).
-        `graphs`: a ``graphs.BackboneGraphs`` already ``load``-ed with this batch (on the host): the backbone is replayed.
-        `states`: the backbone's final states [R, 39, H] computed already (then ``tokens_layer0`` is None).
-        `greedy_only`: return only ``scores`` and ``greedy`` (the self-play path: skips the per-row slices and the
-        all-action aggregation, whose launches cost more than the arithmetic)."""
+        `states`: the backbone's final states [R, 39, H] computed already (then ``tokens_layer0`` is None)."""
         if b.tensors["RELATION"].device != self.p[f"{self.depth + 2:02d}finalNorm_gain"].device:
             raise ValueError("batch and model are on different devices; call batch.to(device)")
         if states is not None:
             layer_outputs = [None]
-        elif graphs is not None:
-            states, layer0 = graphs.run()
-            layer_outputs = [layer0]
         else:
             states, layer_outputs = self.backbone(b)
         decision = states[:, T.TYPE_FIRST["ROUND"]]                                  # [R,H] y_G
@@ -479,8 +448,6 @@ class EpsilonPrism(torch.nn.Module):
                 b.tensors["ACTION_EXACT"][ix["gate_actions"]])
         scores = self.compose(b, values, delta)
         n_act = b.index["row_actions"]
-        if greedy_only:
-            return {"scores": scores, "greedy": greedy_pick(scores, n_act)}
         return {
             "scores": scores,                                  # [R, cap] padded (padding = 0), column k = row's k-th legal action
             "scores_ragged": [scores[r, :int(n)] for r, n in enumerate(b.row_actions)],

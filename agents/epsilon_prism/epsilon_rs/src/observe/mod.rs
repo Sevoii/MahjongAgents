@@ -12,6 +12,7 @@ pub mod reader;
 pub mod schema;
 pub mod writer;
 
+pub use event_records::EventRecords;
 pub use public::PublicObservation;
 pub use reader::{twins, EventRecord, Observation};
 pub use writer::{ObservationArena, ObservationWriter};

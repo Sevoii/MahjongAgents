@@ -7,13 +7,15 @@
 use crate::action::{Action, ActionType};
 use crate::engine::{post_call_discards, ActionGenerator, RonStatus, RIICHI_COST};
 use crate::hand::Hand;
+use crate::input::facts::RoundFacts;
 use crate::input::{view_block, InputWriter, Tokenizer};
-use crate::observe::{Observation, ObservationArena, ObservationWriter, PublicObservation};
-use crate::round::mjai::{get_bool, get_str, physical_name, str_of, tile_name};
+use crate::observe::{EventRecords, Observation, ObservationArena, ObservationWriter, PublicObservation};
+use crate::round::event::{self, Body, Consumed, Event, EventKind, Events, Move, MoveKind};
+use crate::round::mjai::{get_str, marker_type, str_of};
 use crate::round::{GameState, MjaiRoundState, ResponseSource, TurnEvent};
 use crate::shape::HandShapeView;
 use crate::tile;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
@@ -29,12 +31,12 @@ pub enum Trigger {
 
 pub use crate::engine::DecisionKind;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Legal {
     pub action: Action,
-    pub mjai: Value,
+    pub mjai: Move,
     /// The discard that follows a `reach` reply.
-    pub followup: Option<Value>,
+    pub followup: Option<Move>,
 }
 
 /// `EpsilonService.Result`.
@@ -42,7 +44,7 @@ pub struct Legal {
 pub struct StepResult {
     pub stream: String,
     /// none | forced | decision | error
-    pub kind: String,
+    pub kind: &'static str,
     pub dkind: Option<DecisionKind>,
     pub error: Option<String>,
     pub legal: Option<Vec<Legal>>,
@@ -52,20 +54,18 @@ pub struct StepResult {
     pub consumed: i32,
     pub repairs: i32,
     pub possible_diff: Option<Value>,
-    /// A decision's observation record O (the words `ObservationWriter.capture` wrote).
-    pub record: Option<Vec<u64>>,
     /// A decision's raw view block (`Encoder.block`, docs/encoding-format.md).
     pub block: Option<Vec<u8>>,
 }
 
 impl StepResult {
     fn new(stream: &str, events: i32) -> Self {
-        StepResult { stream: stream.to_string(), kind: String::new(), events, consumed: -1, ..Default::default() }
+        StepResult { stream: stream.to_string(), events, consumed: -1, ..Default::default() }
     }
 
     /// An "error" result (a stream broken by `message`).
     pub fn error(stream: &str, message: String) -> Self {
-        StepResult { kind: "error".into(), error: Some(message), ..StepResult::new(stream, 0) }
+        StepResult { kind: "error", error: Some(message), ..StepResult::new(stream, 0) }
     }
 }
 
@@ -96,6 +96,9 @@ pub struct Stream {
     pub repairs: i32,
     pub pending_reach: i32,
     pub assumed_accept: i32,
+    /// what the encoder keeps of the round between this seat's decisions
+    records: EventRecords,
+    facts: RoundFacts,
 }
 
 impl Stream {
@@ -118,6 +121,8 @@ impl Stream {
             repairs: 0,
             pending_reach: -1,
             assumed_accept: -1,
+            records: EventRecords::default(),
+            facts: RoundFacts::default(),
         }
     }
 
@@ -130,71 +135,71 @@ impl Stream {
         self.cause_index = index;
     }
 
-    /// `applyEvent`. `ev` may be rewritten (the tsumogiri repair), as in Java.
-    fn apply_event(&mut self, ev: &mut Value) -> Res<()> {
-        let ty = get_str(ev, "type")?.to_string();
-        let actor = match ev.get("actor") {
-            Some(a) => a.as_i64().ok_or("actor is not an integer")? as i32,
-            None => -1,
-        };
+    /// `applyEvent`, with the tsumogiri repair: an own discard of the only copy, just drawn, is a tsumogiri whatever the
+    /// event says.
+    fn apply_event(&mut self, ev: &Event) -> Res<()> {
+        let (kind, actor) = (ev.kind, ev.actor);
         if let Some(ron) = self.pending_ron.take() {
             // the window the previous decision answered is over: a non-ron reply declined the ron
-            let self_ron = ty == "hora" && actor == self.seat;
+            let self_ron = kind == EventKind::Hora && actor == self.seat;
             if !self_ron {
                 let offered = self.pending_offered;
                 self.st.round_mut().complete_response(ron, offered, Action::pass());
             }
         }
-        if ty == "dahai" && actor == self.seat && self.repair_tsumogiri && !get_bool(ev, "tsumogiri")? {
-            if let TurnEvent::Draw(dr) = self.state().turn_event() {
-                if dr.player == self.seat && dr.physical_tile_id >= 0 {
-                    let h = self.st.round().state().hand(self.seat);
-                    let t = dr.tile_type();
-                    let same = get_str(ev, "pai")? == tile_name(t, dr.is_aka_tile());
-                    let others = if dr.is_aka_tile() { 0 } else { h.count(t) - i32::from(h.has_aka_tile(t)) - 1 };
-                    if same && others == 0 {
-                        ev.as_object_mut().ok_or("event is not an object")?.insert("tsumogiri".into(), Value::Bool(true));
-                        self.repairs += 1;
-                    }
+        let mut repaired = None;
+        if let (Body::Discard { pai, tsumogiri: false }, true, TurnEvent::Draw(dr)) =
+            (&ev.body, actor == self.seat && self.repair_tsumogiri, self.state().turn_event())
+        {
+            if dr.player == self.seat && dr.physical_tile_id >= 0 {
+                let h = self.st.round().state().hand(self.seat);
+                let t = dr.tile_type();
+                let others = if dr.is_aka_tile() { 0 } else { h.count(t) - i32::from(h.has_aka_tile(t)) - 1 };
+                if *pai == event::code(t, dr.is_aka_tile()) && others == 0 {
+                    repaired = Some(Event::new(kind, actor, Body::Discard { pai: *pai, tsumogiri: true }));
+                    self.repairs += 1;
                 }
             }
         }
-        if ty == "reach" {
+        let ev = repaired.as_ref().unwrap_or(ev);
+        if kind == EventKind::Reach {
             self.pending_reach = actor;
         }
         let kan_actor = self.kan_actor;
-        if ty == "reach_accepted" && self.assumed_accept == actor {
+        if kind == EventKind::ReachAccepted && self.assumed_accept == actor {
             self.assumed_accept = -1; // already applied for the response window
             self.pending_reach = -1;
             self.event_count += 1;
             return Ok(());
         }
-        if ty == "reach_accepted" || ty == "start_kyoku" {
-            self.pending_reach = -1;
+        match kind {
+            EventKind::ReachAccepted => self.pending_reach = -1,
+            EventKind::StartKyoku | EventKind::Hora | EventKind::Ryukyoku | EventKind::EndKyoku => {
+                self.pending_reach = -1;
+                self.assumed_accept = -1;
+            }
+            _ => {}
         }
-        if matches!(ty.as_str(), "start_kyoku" | "hora" | "ryukyoku" | "end_kyoku") {
-            self.pending_reach = -1;
-            self.assumed_accept = -1;
+        if !matches!(kind, EventKind::Dora | EventKind::None | EventKind::ReachAccepted) {
+            self.kan_actor = if matches!(kind, EventKind::Daiminkan | EventKind::Kakan) { actor } else { -1 };
         }
-        if !matches!(ty.as_str(), "dora" | "none" | "reach_accepted") {
-            self.kan_actor = if ty == "daiminkan" || ty == "kakan" { actor } else { -1 };
-        }
-        if ty == "dora" && self.replay_state {
-            // MjaiRoundState drops the red identity of the indicator; the replay path keeps it
-            let marker = get_str(ev, "dora_marker")?.to_string();
-            self.st.round_mut().state_mut().reveal_dora_indicator(marker_type(&marker)?, marker.ends_with('r'))?;
-        } else {
-            self.st.apply(ev)?;
-            if ty == "start_kyoku" && self.replay_state {
-                let marker = get_str(ev, "dora_marker")?.to_string();
-                if marker.ends_with('r') {
-                    let st = self.st.round_mut().state_mut();
-                    st.initialize_wall_for_reconstruction(&[], 52)?;
-                    st.reveal_dora_indicator(marker_type(&marker)?, true)?;
+        match &ev.body {
+            Body::Marker { pai } if self.replay_state => {
+                // MjaiRoundState drops the red identity of the indicator; the replay path keeps it
+                self.st.round_mut().state_mut().reveal_dora_indicator(marker_type(*pai)?, event::is_red(*pai))?;
+            }
+            body => {
+                self.st.apply(ev)?;
+                if let (Body::Start(k), true) = (body, self.replay_state) {
+                    if event::is_red(k.dora_marker) {
+                        let st = self.st.round_mut().state_mut();
+                        st.initialize_wall_for_reconstruction(&[], 52)?;
+                        st.reveal_dora_indicator(marker_type(k.dora_marker)?, true)?;
+                    }
                 }
             }
         }
-        if ty == "tsumo" && self.replay_state && kan_actor == actor {
+        if kind == EventKind::Tsumo && self.replay_state && kan_actor == actor {
             if let TurnEvent::Draw(d) = self.state().turn_event() {
                 if d.is_rinshan_draw() {
                     // rinshan draw after daiminkan / kakan: the new dora shows only after the discard
@@ -205,24 +210,24 @@ impl Stream {
         let index = self.event_count;
         self.event_count += 1;
         let me = actor == self.seat;
-        match ty.as_str() {
-            "dora" | "reach_accepted" | "none" | "start_game" => {}
-            "tsumo" => self.set(if me { Trigger::Turn } else { Trigger::None }, index),
-            "dahai" => {
+        match kind {
+            EventKind::Dora | EventKind::ReachAccepted | EventKind::None | EventKind::StartGame => {}
+            EventKind::Tsumo => self.set(if me { Trigger::Turn } else { Trigger::None }, index),
+            EventKind::Dahai => {
                 if me {
                     self.reach_followup = false;
                 }
                 self.set(if me { Trigger::None } else { Trigger::Response }, index);
             }
-            "chi" | "pon" => self.set(if me { Trigger::PostCall } else { Trigger::None }, index),
-            "kakan" | "ankan" => self.set(if me { Trigger::None } else { Trigger::Response }, index),
-            "reach" => {
+            EventKind::Chi | EventKind::Pon => self.set(if me { Trigger::PostCall } else { Trigger::None }, index),
+            EventKind::Kakan | EventKind::Ankan => self.set(if me { Trigger::None } else { Trigger::Response }, index),
+            EventKind::Reach => {
                 if me {
                     self.reach_followup = true;
                 }
                 self.set(Trigger::None, index);
             }
-            "start_kyoku" => {
+            EventKind::StartKyoku => {
                 self.reach_followup = false;
                 self.set(Trigger::None, index);
             }
@@ -232,60 +237,30 @@ impl Stream {
     }
 }
 
-/// `markerType`: tile type of a dora marker string.
-fn marker_type(marker: &str) -> Res<i32> {
-    const HON: &str = "ESWNPFC";
-    let b = marker.as_bytes();
-    let first = *b.first().ok_or("empty dora marker")?;
-    if let Some(i) = HON.bytes().position(|c| c == first) {
-        if b.len() == 1 {
-            return Ok(27 + i as i32);
-        }
-    }
-    let suit = "mps".bytes().position(|c| Some(&c) == b.get(1)).map(|x| x as i32).unwrap_or(-1);
-    let ty = suit * 9 + (first as i32 - b'1' as i32);
-    if !tile::is_valid_type(ty) || b.len() < 2 {
-        // Java computes a bogus type here and fails later in DoraState; either way the stream breaks
-        return Err(format!("invalid dora marker {marker}"));
-    }
-    Ok(ty)
-}
-
 // ---------------------------------------------------------------- mjai replies
-fn msg(ty: &str, actor: i32) -> Map<String, Value> {
-    let mut o = Map::new();
-    o.insert("type".into(), json!(ty));
-    if actor >= 0 {
-        o.insert("actor".into(), json!(actor));
-    }
-    o
-}
-
-fn dahai_msg(seat: i32, a: &Action) -> Value {
-    let mut o = msg("dahai", seat);
-    o.insert("pai".into(), json!(tile_name(a.tile_type(), a.uses_aka_tile_from_hand())));
-    o.insert("tsumogiri".into(), json!(a.is_tsumogiri()));
-    Value::Object(o)
-}
-
-fn source_of(turn: &TurnEvent) -> Res<ResponseSource> {
-    turn.as_response_source().ok_or_else(|| "turn event is not a response source".to_string())
+fn dahai(seat: i32, a: &Action) -> Move {
+    Move { pai: event::code(a.tile_type(), a.uses_aka_tile_from_hand()), tsumogiri: a.is_tsumogiri(), ..Move::new(MoveKind::Dahai, seat) }
 }
 
 /// `toMjai`: Epsilon action -> mjai reply. A riichi discard becomes `reach`, its discard goes to `followup`.
-pub fn to_mjai(a: &Action, seat: i32, hand: &Hand, turn: &TurnEvent, followup: &mut Option<Value>) -> Res<Value> {
+pub fn to_mjai(a: &Action, seat: i32, hand: &Hand, turn: &TurnEvent, followup: &mut Option<Move>) -> Res<Move> {
     let ty = a.tile_type();
-    let o = match a.action_type() {
-        ActionType::Dahai => return Ok(dahai_msg(seat, a)),
+    // a reply to another seat's tile
+    let answer = |kind: MoveKind| -> Res<Move> {
+        let src = turn.as_response_source().ok_or("turn event is not a response source")?;
+        Ok(Move { target: src.player(), pai: event::code(src.tile_type(), src.is_aka_tile()), ..Move::new(kind, seat) })
+    };
+    let physical = |t: i32, aka: bool, ordinal: i32| -> Res<u8> { Ok(event::code_of_physical(hand.physical_tile_id(t, aka, ordinal)?)) };
+    Ok(match a.action_type() {
+        ActionType::Dahai => dahai(seat, a),
         ActionType::RiichiDahai => {
-            *followup = Some(dahai_msg(seat, a));
-            msg("reach", seat)
+            *followup = Some(dahai(seat, a));
+            Move::new(MoveKind::Reach, seat)
         }
         ActionType::Chi => {
-            let src = source_of(turn)?;
+            let mut m = answer(MoveKind::Chi)?;
             let consume_aka = a.uses_aka_tile_from_hand();
             let (mut aka_selected, mut called_skipped) = (false, false);
-            let mut consumed = Vec::new();
             let base = a.chi_sequence_base_tile_type()?;
             for t in base..base + 3 {
                 if t == ty && !called_skipped {
@@ -293,89 +268,46 @@ pub fn to_mjai(a: &Action, seat: i32, hand: &Hand, turn: &TurnEvent, followup: &
                     continue;
                 }
                 let aka = consume_aka && !aka_selected && tile::can_be_aka(t);
-                consumed.push(physical_name(hand.physical_tile_id(t, aka, 0)?));
-                if aka {
-                    aka_selected = true;
-                }
+                m.consumed.push(physical(t, aka, 0)?)?;
+                aka_selected |= aka;
             }
-            let mut o = msg("chi", seat);
-            o.insert("target".into(), json!(src.player()));
-            o.insert("pai".into(), json!(tile_name(src.tile_type(), src.is_aka_tile())));
-            o.insert("consumed".into(), json!(consumed));
-            o
+            m
         }
         ActionType::Pon => {
-            let src = source_of(turn)?;
-            let (first, second) = if a.uses_aka_tile_from_hand() {
-                (physical_name(hand.physical_tile_id(ty, true, 0)?), physical_name(hand.physical_tile_id(ty, false, 0)?))
-            } else {
-                (physical_name(hand.physical_tile_id(ty, false, 0)?), physical_name(hand.physical_tile_id(ty, false, 1)?))
-            };
-            let mut o = msg("pon", seat);
-            o.insert("target".into(), json!(src.player()));
-            o.insert("pai".into(), json!(tile_name(src.tile_type(), src.is_aka_tile())));
-            o.insert("consumed".into(), json!([first, second]));
-            o
+            let mut m = answer(MoveKind::Pon)?;
+            let aka = a.uses_aka_tile_from_hand();
+            m.consumed.push(physical(ty, aka, 0)?)?;
+            m.consumed.push(physical(ty, false, if aka { 0 } else { 1 })?)?;
+            m
         }
-        ActionType::Daiminkan => {
-            let src = source_of(turn)?;
-            let consumed = kan_consumed(hand, ty, 3)?;
-            let mut o = msg("daiminkan", seat);
-            o.insert("target".into(), json!(src.player()));
-            o.insert("pai".into(), json!(tile_name(src.tile_type(), src.is_aka_tile())));
-            o.insert("consumed".into(), json!(consumed));
-            o
-        }
-        ActionType::Ankan => {
-            let consumed = kan_consumed(hand, ty, 4)?;
-            let mut o = msg("ankan", seat);
-            o.insert("consumed".into(), json!(consumed));
-            o
-        }
+        ActionType::Daiminkan => Move { consumed: kan_consumed(hand, ty, 3)?, ..answer(MoveKind::Daiminkan)? },
+        ActionType::Ankan => Move { consumed: kan_consumed(hand, ty, 4)?, ..Move::new(MoveKind::Ankan, seat) },
         ActionType::Kakan => {
-            let aka = hand.has_aka_tile(ty);
             let pon = hand.require_pon(ty)?;
-            let mut o = msg("kakan", seat);
-            o.insert("pai".into(), json!(tile_name(ty, aka)));
-            let mut consumed = Vec::new();
-            if pon.contains_aka_tile() {
-                consumed.push(tile_name(ty, true));
+            let mut m = Move { pai: event::code(ty, hand.has_aka_tile(ty)), ..Move::new(MoveKind::Kakan, seat) };
+            for i in 0..3 {
+                m.consumed.push(event::code(ty, i == 0 && pon.contains_aka_tile()))?;
             }
-            while consumed.len() < 3 {
-                consumed.push(tile_name(ty, false));
-            }
-            o.insert("consumed".into(), json!(consumed));
-            o
+            m
         }
-        ActionType::RonAgari => {
-            let src = source_of(turn)?;
-            let mut o = msg("hora", seat);
-            o.insert("target".into(), json!(src.player()));
-            o.insert("pai".into(), json!(tile_name(src.tile_type(), src.is_aka_tile())));
-            o
-        }
+        ActionType::RonAgari => answer(MoveKind::Hora)?,
         ActionType::TsumoAgari => {
             let d = turn.as_draw().ok_or("tsumo without a draw")?;
-            let mut o = msg("hora", seat);
-            o.insert("target".into(), json!(seat));
-            o.insert("pai".into(), json!(tile_name(d.tile_type(), d.is_aka_tile())));
-            o
+            Move { target: seat, pai: event::code(d.tile_type(), d.is_aka_tile()), ..Move::new(MoveKind::Hora, seat) }
         }
-        ActionType::KyushuKyuhai => msg("ryukyoku", seat),
-        ActionType::Pass => msg("none", -1),
-    };
-    Ok(Value::Object(o))
+        ActionType::KyushuKyuhai => Move::new(MoveKind::Ryukyoku, seat),
+        ActionType::Pass => Move::new(MoveKind::None, -1),
+    })
 }
 
-fn kan_consumed(hand: &Hand, ty: i32, n: usize) -> Res<Vec<String>> {
-    let mut consumed = Vec::new();
-    if hand.has_aka_tile(ty) {
-        consumed.push(physical_name(hand.physical_tile_id(ty, true, 0)?));
+fn kan_consumed(hand: &Hand, ty: i32, n: usize) -> Res<Consumed> {
+    let mut consumed = Consumed::default();
+    let aka = hand.has_aka_tile(ty);
+    if aka {
+        consumed.push(event::code_of_physical(hand.physical_tile_id(ty, true, 0)?))?;
     }
-    let mut i = 0;
-    while consumed.len() < n {
-        consumed.push(physical_name(hand.physical_tile_id(ty, false, i)?));
-        i += 1;
+    for i in 0..n - usize::from(aka) {
+        consumed.push(event::code_of_physical(hand.physical_tile_id(ty, false, i as i32)?))?;
     }
     Ok(consumed)
 }
@@ -408,11 +340,10 @@ pub fn compare_server(legal: &[Legal], server: &[Value]) -> Res<Option<Value>> {
         server_dahai |= get_str(e, "type")? == "dahai";
     }
     for e in legal {
-        let t = get_str(&e.mjai, "type")?;
-        if t == "none" || (t == "dahai" && !server_dahai) {
+        if e.mjai.kind == MoveKind::None || (e.mjai.kind == MoveKind::Dahai && !server_dahai) {
             continue;
         }
-        mine.insert(akey(&e.mjai)?);
+        mine.insert(akey(&e.mjai.to_json())?);
     }
     for e in server {
         if get_str(e, "type")? == "none" {
@@ -476,7 +407,7 @@ impl Service {
     pub fn step_stream(&mut self, id: &str, events: &[Value], opts: &StepOptions) -> StepResult {
         let Some(mut s) = self.streams.remove(id) else {
             let mut r = StepResult::new(id, 0);
-            r.kind = "error".into();
+            r.kind = "error";
             r.error = Some(format!("unknown stream {id}"));
             r.events = 0;
             return r;
@@ -488,16 +419,10 @@ impl Service {
 }
 
 impl Workspace {
-    pub(crate) fn step_inner(&mut self, s: &mut Stream, events: &[Value], opts: &StepOptions) -> StepResult {
-        self.step_inner_mut(s, &mut events.to_vec(), opts)
-    }
-
-    /// `step_inner` on events the caller owns: they are applied in place (the tsumogiri repair rewrites the applied
-    /// ones; events past the returned `consumed` are untouched).
-    pub(crate) fn step_inner_mut(&mut self, s: &mut Stream, events: &mut [Value], opts: &StepOptions) -> StepResult {
+    pub(crate) fn step_inner<E: Events + ?Sized>(&mut self, s: &mut Stream, events: &E, opts: &StepOptions) -> StepResult {
         if s.broken {
             let mut r = StepResult::new(&s.id, 0);
-            r.kind = "error".into();
+            r.kind = "error";
             r.error = Some(format!("stream broken: {}", s.error.as_deref().unwrap_or("")));
             return r;
         }
@@ -507,7 +432,7 @@ impl Workspace {
                 s.broken = true;
                 s.error = Some(e.clone());
                 let mut r = StepResult::new(&s.id, s.event_count);
-                r.kind = "error".into();
+                r.kind = "error";
                 r.error = Some(e);
                 r.repairs = s.repairs;
                 r
@@ -515,25 +440,21 @@ impl Workspace {
         }
     }
 
-    fn step_events(&mut self, s: &mut Stream, events: &mut [Value], opts: &StepOptions) -> Res<StepResult> {
+    fn step_events<E: Events + ?Sized>(&mut self, s: &mut Stream, events: &E, opts: &StepOptions) -> Res<StepResult> {
         let n = events.len();
         for i in 0..n {
-            let (head, tail) = events.split_at_mut(i + 1);
-            let ev = &mut head[i];
-            if !ev.is_object() {
-                return Err("event is not an object".into());
-            }
-            s.apply_event(ev)?;
+            let ev = events.event(i, s.seat)?;
+            s.apply_event(&ev)?;
             if i + 1 == n {
                 break;
             }
-            let next = get_str(&tail[0], "type")?;
-            let ty = get_str(&ev, "type")?;
-            let keeper = next == "none" || (ty == "dahai" && (next == "dora" || next == "reach_accepted"));
+            let next = events.kind(i + 1)?;
+            let keeper = next == EventKind::None
+                || (ev.kind == EventKind::Dahai && matches!(next, EventKind::Dora | EventKind::ReachAccepted));
             if keeper {
                 continue;
             }
-            let own_reach = ty == "reach" && ev.get("actor").and_then(Value::as_i64) == Some(s.seat as i64);
+            let own_reach = ev.kind == EventKind::Reach && ev.actor == s.seat;
             if s.trigger == Trigger::None && !own_reach {
                 continue;
             }
@@ -604,7 +525,7 @@ impl Workspace {
                 }
                 let ron = self.gen.generate_response_actions_into(&mut self.actions, s.st.round().state(), s.seat, &src)?;
                 if self.actions.is_empty() {
-                    r.kind = "none".into();
+                    r.kind = "none";
                     return Ok(r);
                 }
                 s.pending_ron = Some(ron);
@@ -612,7 +533,7 @@ impl Workspace {
                 expect = if matches!(src, ResponseSource::Discard(_)) { DecisionKind::Response } else { DecisionKind::Chankan };
             }
             Trigger::None => {
-                r.kind = "none".into();
+                r.kind = "none";
                 r.reach_followup = s.reach_followup;
                 return Ok(r);
             }
@@ -632,25 +553,24 @@ impl Workspace {
         }
         r.legal = Some(legal);
         if self.actions.len() == 1 {
-            r.kind = "forced".into();
+            r.kind = "forced";
             return Ok(r);
         }
         // Encoder.encode: SnapshotScorer.request (the decision kind), then capture into the cleared arena
         let state = s.st.round().state();
         let kind = DecisionKind::of(state, s.seat, &self.actions);
         self.arena.clear();
-        let base = self.writer.capture(&PublicObservation::new(state, s.seat), kind, &self.actions, &mut self.arena)?;
-        let longs = Observation::bind(self.arena.words(), base)?.longs();
         if kind != expect {
             return Err(format!("decision kind {} != expected {}", kind.name(), expect.name()));
         }
+        let seen = PublicObservation::new(state, s.seat);
+        let base = self.writer.capture(&seen, kind, &self.actions, &mut s.records, &mut self.arena)?;
         let observation = Observation::bind(self.arena.words(), base)?;
-        self.tokenizer.write(&observation, &mut self.input)?;
+        self.tokenizer.write(&observation, state.events().round(), &mut s.facts, &mut self.input)?;
         let codes: Vec<i32> = self.actions.iter().map(|a| a.to_index()).collect();
         r.block = Some(view_block(&self.input, s.seat, kind, s.cause_index, state.round_index(), state.honba(), &codes)?);
-        r.record = Some(self.arena.words()[base..base + longs].to_vec());
         r.dkind = Some(kind);
-        r.kind = "decision".into();
+        r.kind = "decision";
         Ok(r)
     }
 }

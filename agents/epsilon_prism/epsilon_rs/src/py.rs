@@ -105,9 +105,10 @@ impl NativeAgent {
         py.detach(|| inner.observe(&p)).map_err(PyValueError::new_err)
     }
 
-    fn encode<'py>(&mut self, py: Python<'py>, i0: usize, i1: usize) -> PyResult<(Bound<'py, PyBytes>, usize)> {
+    #[pyo3(signature = (i0, i1, threads=1))]
+    fn encode<'py>(&mut self, py: Python<'py>, i0: usize, i1: usize, threads: usize) -> PyResult<(Bound<'py, PyBytes>, usize)> {
         let inner = &mut self.inner;
-        let (block, n) = py.detach(|| inner.encode(i0, i1)).map_err(PyValueError::new_err)?;
+        let (block, n) = py.detach(|| inner.encode(i0, i1, threads)).map_err(PyValueError::new_err)?;
         Ok((PyBytes::new(py, &block), n))
     }
 
@@ -139,11 +140,82 @@ impl NativeAgent {
     }
 }
 
+type PyPack = (Vec<usize>, Vec<i32>, Vec<usize>, Vec<i32>);
+
+/// The CUDA graph path's host side (`crate::batch`): fills the graphs' pinned input buffers from merged view blocks and
+/// turns the network's values into picks.
+#[pyclass]
+struct GraphInputs {
+    config: crate::batch::Config,
+    head: crate::batch::Head,
+}
+
+/// The memory of a writable, C-contiguous uint8 array.
+fn writable<'a>(b: &'a pyo3::buffer::PyBuffer<u8>) -> PyResult<&'a mut [u8]> {
+    if b.readonly() || !b.is_c_contiguous() {
+        return Err(PyValueError::new_err("needs a writable contiguous uint8 array"));
+    }
+    // SAFETY: writable and contiguous (checked), kept alive by `b`; the GIL is held while the slice is used, and the
+    // callers' arrays are private staging buffers.
+    Ok(unsafe { std::slice::from_raw_parts_mut(b.buf_ptr() as *mut u8, b.len_bytes()) })
+}
+
+#[pymethods]
+impl GraphInputs {
+    /// `packs`: (embedded columns, their table offsets, flag columns, vocabularies) of ROUND, SEAT, TILE, EVENT, TRANSITION.
+    #[new]
+    fn new(packs: Vec<PyPack>, code_count: u8, call_discard: usize, main_tile: usize) -> PyResult<Self> {
+        let packs = packs
+            .into_iter()
+            .map(|(embedded, offsets, flags, vocabulary)| crate::batch::Pack { embedded, offsets, flags, vocabulary })
+            .collect();
+        let config = crate::batch::Config { packs, code_count, call_discard, main_tile };
+        config.check().map_err(PyValueError::new_err)?;
+        Ok(GraphInputs { config, head: Default::default() })
+    }
+
+    /// Events of every row of a merged block.
+    #[staticmethod]
+    fn row_events(block: &[u8]) -> PyResult<Vec<i64>> {
+        crate::batch::row_events(block).map_err(PyValueError::new_err)
+    }
+
+    /// Rows `r0 .. r1` of `block` into `dst` (`fused.layout(rows, events)`).
+    fn backbone(&self, block: &[u8], r0: usize, r1: usize, rows: usize, events: usize, dst: pyo3::buffer::PyBuffer<u8>) -> PyResult<()> {
+        self.config.backbone(block, r0, r1, rows, events, writable(&dst)?).map_err(PyValueError::new_err)
+    }
+
+    /// Transitions per attention group (`fused.head_layout`).
+    #[classattr]
+    const GROUP: usize = crate::batch::GROUP;
+
+    /// Collect every row of `blocks` for the head: (transitions, attention groups, gates, longest aggregation).
+    fn head_prepare(&mut self, blocks: Vec<Bound<'_, PyBytes>>) -> PyResult<(usize, usize, usize, usize)> {
+        let b: Vec<&[u8]> = blocks.iter().map(|x| x.as_bytes()).collect();
+        self.head.prepare(&self.config, &b).map_err(PyValueError::new_err)
+    }
+
+    /// The prepared rows into `dst` (`fused.head_layout(transitions, groups, gates, width)`).
+    fn head_write(&self, transitions: usize, groups: usize, gates: usize, width: usize, dst: pyo3::buffer::PyBuffer<u8>) -> PyResult<()> {
+        self.head.write(transitions, groups, gates, width, writable(&dst)?).map_err(PyValueError::new_err)
+    }
+
+    /// The greedy pick of every prepared row from the head graph's output: `transitions` values, then the gate deltas.
+    fn picks(&self, py: Python<'_>, output: pyo3::buffer::PyBuffer<f32>, transitions: usize) -> PyResult<Vec<i64>> {
+        let v = output.to_vec(py)?;
+        if transitions > v.len() {
+            return Err(PyValueError::new_err("output shorter than its transitions"));
+        }
+        self.head.picks(&v[..transitions], &v[transitions..]).map_err(PyValueError::new_err)
+    }
+}
+
 #[pymodule]
 fn epsilon_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(action_str, m)?)?;
     m.add_function(wrap_pyfunction!(shanten, m)?)?;
     m.add_class::<Service>()?;
     m.add_class::<NativeAgent>()?;
+    m.add_class::<GraphInputs>()?;
     Ok(())
 }

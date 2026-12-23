@@ -2,7 +2,11 @@
 //! Ports of the per-decision tables the tokenizer reads, all from `prism/input/`: `EventTable.java`,
 //! `TileCounts.java`, `SuitCanonicalizer.java`, `SeatFacts.java`, `TileSafety.java` and `ScoreLadder.java`; plus
 //! `engine/WinPointDeltas.java` and `HanchanProgression.shouldFinishAfterSingleWin`, which they share.
-use super::schema::{pass_grade, public_event, safety as safety_kind, MAX_EVENT_TOKENS, MAX_INDICATORS, OPEN_SUIT_HONORS};
+use super::schema::{
+    event as ef, pass_grade, public_event, relation as rf, safety as safety_kind, EventToken, RelationToken, Token, MAX_INDICATORS,
+    OPEN_SUIT_HONORS, TILES,
+};
+use super::writer::TokenRow;
 use crate::aka_tile_mask;
 use crate::engine::projection::{ron_points, rank_by_score_then_seat, tsumo_from_child, tsumo_from_dealer};
 use crate::meld::{Meld, MeldKind};
@@ -77,106 +81,189 @@ fn meld_event(kind: MeldKind) -> i32 {
     kind.ordinal() + 1
 }
 
-/// `EventTable`: the public events of O in one pass, plus the token positions with the kan dora pseudo-events.
+/// One event's token: everything but the canonical tiles and the positions, which later events can change.
+#[derive(Clone, Copy)]
+struct EventRow {
+    token: [u8; EventToken::WIDTH],
+    author: u8,
+    tile: i8,
+    /// a meld's called tile (-1: none)
+    called_tile: i8,
+    link: i32,
+}
+
+/// `EventTable`: the public events of O's round, one row each, and the running facts the other tables take from them,
+/// plus the token positions with the kan dora pseudo-events. Kept with the stream: a decision reads the new events only.
+#[derive(Clone)]
 pub struct EventTable {
-    kind: Vec<i32>,
-    author: Vec<i32>,
-    tile: Vec<i32>,
-    aka: Vec<bool>,
-    tsumogiri: Vec<bool>,
-    riichi: Vec<bool>,
-    called_by: Vec<i32>,
-    discard_index: Vec<i32>,
-    meld: Vec<Option<Meld>>,
-    link: Vec<i32>,
+    round: u64,
+    rows: Vec<EventRow>,
     position: Vec<i32>,
     entity: Vec<i32>,
     kan_event: Vec<i32>,
+    indicators: i32,
     discards: [i32; SEATS],
-    last_discard: [i32; SEATS],
-    riichi_declaration: [i32; SEATS],
+    last_discard: [Option<i32>; SEATS],
+    riichi_declaration: [Option<i32>; SEATS],
     meld_count: [usize; SEATS],
     melds: [Option<Meld>; SEATS * MAX_MELDS],
     meld_event: [i32; SEATS * MAX_MELDS],
-    events: i32,
-    indicators: i32,
+    /// copies of each tile type in rivers and melds
+    visible: [i8; NUM_TILE_TYPES],
+    aka_seen: i32,
+    /// seats that lost nagashi mangan
+    broken_nagashi: [bool; SEATS],
+    first_meld: [Option<i32>; SUITS],
+    first_event: [Option<i32>; SUITS],
+    safety: TileSafety,
 }
 
 impl Default for EventTable {
     fn default() -> Self {
         EventTable {
-            kind: Vec::new(),
-            author: Vec::new(),
-            tile: Vec::new(),
-            aka: Vec::new(),
-            tsumogiri: Vec::new(),
-            riichi: Vec::new(),
-            called_by: Vec::new(),
-            discard_index: Vec::new(),
-            meld: Vec::new(),
-            link: Vec::new(),
+            round: 0,
+            rows: Vec::new(),
             position: Vec::new(),
-            entity: Vec::with_capacity(MAX_EVENT_TOKENS),
+            entity: Vec::new(),
             kan_event: Vec::new(),
+            indicators: 0,
             discards: [0; SEATS],
-            last_discard: [NONE; SEATS],
-            riichi_declaration: [NONE; SEATS],
+            last_discard: [None; SEATS],
+            riichi_declaration: [None; SEATS],
             meld_count: [0; SEATS],
             melds: [None; SEATS * MAX_MELDS],
             meld_event: [0; SEATS * MAX_MELDS],
-            events: 0,
-            indicators: 0,
+            visible: [0; NUM_TILE_TYPES],
+            aka_seen: 0,
+            broken_nagashi: [false; SEATS],
+            first_meld: [None; SUITS],
+            first_event: [None; SUITS],
+            safety: TileSafety::default(),
         }
     }
 }
 
 impl EventTable {
-    pub fn load(&mut self, o: &Observation) -> Res<()> {
-        self.events = o.events();
-        let n = self.events as usize;
-        for v in [&mut self.kind, &mut self.author, &mut self.tile, &mut self.called_by, &mut self.discard_index, &mut self.link, &mut self.position] {
-            v.clear();
-            v.resize(n, 0);
+    /// Reads the events of `o`, an observation in round `round` of this table's stream, that are not in the table yet.
+    pub fn load(&mut self, o: &Observation, round: u64) -> Res<()> {
+        let n = o.events();
+        if self.round != round || self.events() > n {
+            *self = EventTable { round, ..Self::default() };
         }
-        for v in [&mut self.aka, &mut self.tsumogiri, &mut self.riichi] {
-            v.clear();
-            v.resize(n, false);
-        }
-        self.meld.clear();
-        self.meld.resize(n, None);
-        self.kan_event.clear();
-        self.discards = [0; SEATS];
-        self.last_discard = [NONE; SEATS];
-        self.riichi_declaration = [NONE; SEATS];
-        self.meld_count = [0; SEATS];
-        for e in 0..n {
-            let record = o.read_event(e as i32)?;
-            let who = record.author();
-            self.author[e] = who;
-            match record {
-                EventRecord::Discard { tile, aka, tsumogiri, riichi, called_by, .. } => {
-                    let w = who as usize;
-                    self.kind[e] = public_event::DISCARD;
-                    self.tile[e] = tile;
-                    self.aka[e] = aka;
-                    self.tsumogiri[e] = tsumogiri;
-                    self.riichi[e] = riichi;
-                    self.called_by[e] = called_by;
-                    self.discard_index[e] = self.discards[w];
-                    self.discards[w] += 1;
-                    self.meld[e] = None;
-                    self.link[e] = NONE;
-                    self.last_discard[w] = e as i32;
-                    if riichi && self.riichi_declaration[w] == NONE {
-                        self.riichi_declaration[w] = e as i32;
-                    }
-                }
-                EventRecord::Meld { meld, .. } => self.read_meld(e, who as usize, meld)?,
+        let known = self.events();
+        if known < n {
+            if known > 0 {
+                self.mark_called(o, known - 1)?;
+            }
+            for e in known..n {
+                self.append(e, o.read_event(e)?)?;
             }
         }
+        self.place(o)
+    }
+
+    /// The last event the table knew may be a discard that was called since.
+    fn mark_called(&mut self, o: &Observation, e: i32) -> Res<()> {
+        let EventRecord::Discard { tile, called_by, .. } = o.read_event(e)? else { return Ok(()) };
+        let row = &mut self.rows[e as usize];
+        if called_by >= 0 && row.token[EventToken::FIRST[ef::CALLED_BY]] == 0 {
+            TokenRow::<EventToken>::new(&mut row.token).id(ef::CALLED_BY, called_by)?;
+            self.visible[tile as usize] -= 1; // (the meld shows it)
+            self.broken_nagashi[row.author as usize] = true;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, e: i32, record: EventRecord) -> Res<()> {
+        let author = record.author();
+        let who = author as usize;
+        let mut row = EventRow { token: [0; EventToken::WIDTH], author: author as u8, tile: 0, called_tile: -1, link: NONE };
+        let mut token = TokenRow::<EventToken>::new(&mut row.token);
+        token.id(ef::AUTHOR, author)?;
+        token.flag(ef::AUTHOR_IN_RIICHI, self.riichi_declaration[who].is_some())?;
+        let tile = match record {
+            EventRecord::Discard { tile, aka, tsumogiri, riichi, called_by, .. } => {
+                token.value(ef::KIND, public_event::DISCARD)?;
+                token.flag(ef::AKA, aka)?;
+                token.flag(ef::TSUMOGIRI, tsumogiri)?;
+                token.flag(ef::RIICHI_DECLARATION, riichi)?;
+                token.id(ef::CALLED_BY, called_by)?;
+                token.id(ef::DISCARD_INDEX, self.discards[who])?;
+                self.discards[who] += 1;
+                self.last_discard[who] = Some(e);
+                if riichi {
+                    self.riichi_declaration[who].get_or_insert(e);
+                }
+                if called_by < 0 {
+                    self.visible[tile as usize] += 1;
+                }
+                if aka {
+                    self.aka_seen = aka_tile_mask::include_tile(self.aka_seen, tile)?;
+                }
+                self.broken_nagashi[who] |= called_by >= 0 || TERMINAL_OR_HONOR_TYPE_MASK & 1 << tile == 0;
+                self.safety.discard(who, tile, |seat| self.riichi_declaration[seat].is_some());
+                tile
+            }
+            EventRecord::Meld { meld, .. } => {
+                let offset = meld.relative_source().player_offset();
+                token.value(ef::KIND, meld_event(meld.kind()))?;
+                token.id(ef::SOURCE, if offset < 0 { NONE } else { (author + offset) % SEATS as i32 })?;
+                token.value(ef::AKA_SOURCE, meld.aka_source().ordinal())?;
+                row.called_tile = meld.called_tile_type() as i8;
+                row.link = self.append_meld(e, who, meld)?;
+                meld.base_tile_type()
+            }
+        };
+        row.tile = tile as i8;
+        let suit = tile::suit_of(tile) as usize;
+        if suit < SUITS {
+            self.first_event[suit].get_or_insert(e);
+            if matches!(record, EventRecord::Meld { .. }) {
+                self.first_meld[suit].get_or_insert(e);
+            }
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+
+    /// Returns the event the meld's token links to.
+    fn append_meld(&mut self, e: i32, who: usize, created: Meld) -> Res<i32> {
+        if created.is_kan() {
+            self.kan_event.push(e);
+        }
+        if created.contains_aka_tile() {
+            self.aka_seen = aka_tile_mask::include_tile(self.aka_seen, created.aka_tile_type())?;
+        }
+        if created.kind() == MeldKind::Kakan {
+            self.visible[created.base_tile_type() as usize] += 1;
+            let slot = self.pon_slot(who, created.base_tile_type())?;
+            self.melds[slot] = Some(created);
+            return Ok(self.meld_event[slot]);
+        }
+        for index in 0..created.size() {
+            self.visible[created.tile_at(index)? as usize] += 1;
+        }
+        if self.meld_count[who] == MAX_MELDS {
+            return Err(format!("seat {who} has more than {MAX_MELDS} melds"));
+        }
+        let slot = who * MAX_MELDS + self.meld_count[who];
+        self.meld_count[who] += 1;
+        self.melds[slot] = Some(created);
+        self.meld_event[slot] = e;
+        Ok(if created.kind() == MeldKind::Ankan { NONE } else { e - 1 })
+    }
+
+    /// Token positions: every event in order, each kan dora indicator right after the event it was shown at.
+    fn place(&mut self, o: &Observation) -> Res<()> {
         self.indicators = o.kan_dora_indicators()?;
         if self.indicators as usize > self.kan_event.len() {
             return Err(format!("{} kan dora indicators for {} kans", self.indicators, self.kan_event.len()));
+        }
+        if self.indicators == 0 {
+            let known = self.position.len() as i32;
+            self.position.extend(known..self.events());
+            self.entity.extend(known..self.events());
+            return Ok(());
         }
         let mut indicator_after = [0i32; MAX_INDICATORS - 1];
         for k in 0..self.indicators as usize {
@@ -186,11 +273,12 @@ impl EventTable {
             }
         }
         self.entity.clear();
+        self.position.clear();
         let mut next = 0usize;
-        for e in 0..n {
-            self.position[e] = self.entity.len() as i32;
-            self.entity.push(e as i32);
-            while next < self.indicators as usize && indicator_after[next] == e as i32 {
+        for e in 0..self.events() {
+            self.position.push(self.entity.len() as i32);
+            self.entity.push(e);
+            while next < self.indicators as usize && indicator_after[next] == e {
                 self.entity.push(-1 - next as i32);
                 next += 1;
             }
@@ -198,25 +286,48 @@ impl EventTable {
         Ok(())
     }
 
-    fn read_meld(&mut self, e: usize, who: usize, created: Meld) -> Res<()> {
-        self.kind[e] = meld_event(created.kind());
-        self.tile[e] = created.base_tile_type();
-        self.called_by[e] = NONE;
-        self.discard_index[e] = NONE;
-        self.meld[e] = Some(created);
-        if created.kind() == MeldKind::Kakan {
-            let slot = self.pon_slot(who, created.base_tile_type())?;
-            self.link[e] = self.meld_event[slot];
-            self.melds[slot] = Some(created);
-        } else {
-            let slot = who * MAX_MELDS + self.meld_count[who];
-            self.meld_count[who] += 1;
-            self.melds[slot] = Some(created);
-            self.meld_event[slot] = e as i32;
-            self.link[e] = if created.kind() == MeldKind::Ankan { NONE } else { e as i32 - 1 };
+    /// The event and relation tokens at every position, in order, into `rows`.
+    pub fn write<'a>(
+        &self,
+        o: &Observation,
+        suits: &SuitCanonicalizer,
+        rows: impl Iterator<Item = (&'a mut [u8; EventToken::WIDTH], &'a mut [u8; RelationToken::WIDTH])>,
+    ) -> Res<()> {
+        const fn event(field: usize) -> usize {
+            EventToken::FIRST[field]
         }
-        if created.is_kan() {
-            self.kan_event.push(e as i32);
+        const fn relation(field: usize) -> usize {
+            RelationToken::FIRST[field]
+        }
+        // ids are one higher than the values, 0 for none; every position fits (`MAX_EVENT_TOKENS` bounds the row)
+        let tile_id: [u8; TILES] = std::array::from_fn(|t| suits.tile(t as i32) as u8 + 1);
+        let position_id = |e: i32| (self.position(e) + 1) as u8;
+        let riichi: [u8; SEATS] = std::array::from_fn(|seat| position_id(self.riichi_declaration(seat)));
+        let last: [u8; SEATS] = std::array::from_fn(|seat| position_id(self.last_discard(seat)));
+        for ((position, &e), (token, link)) in self.entity.iter().enumerate().zip(rows) {
+            link[relation(rf::EVENT)] = position as u8 + 1;
+            if e < 0 {
+                let kan = -1 - e;
+                let mut token = TokenRow::<EventToken>::new(token);
+                let indicator = suits.tile(o.indicator_tile(kan + 1)?);
+                token.value(ef::KIND, public_event::DORA_INDICATOR)?;
+                token.id(ef::TILE, indicator)?;
+                link[relation(rf::TILE)] = indicator as u8 + 1;
+                link[relation(rf::LINK)] = position_id(self.kan_event[kan as usize]);
+                continue;
+            }
+            let row = &self.rows[e as usize];
+            let seat = row.author as usize;
+            *token = row.token;
+            token[event(ef::TILE)] = tile_id[row.tile as usize];
+            if row.called_tile >= 0 {
+                token[event(ef::CALLED_TILE)] = tile_id[row.called_tile as usize];
+            }
+            link[relation(rf::TILE)] = tile_id[row.tile as usize];
+            link[relation(rf::OWNER)] = row.author + 1;
+            link[relation(rf::OWNER_RIICHI_EVENT)] = riichi[seat];
+            link[relation(rf::OWNER_LAST_DISCARD_EVENT)] = last[seat];
+            link[relation(rf::LINK)] = position_id(row.link);
         }
         Ok(())
     }
@@ -229,43 +340,13 @@ impl EventTable {
     }
 
     pub fn events(&self) -> i32 {
-        self.events
+        self.rows.len() as i32
     }
     pub fn public_events(&self) -> i32 {
         self.entity.len() as i32
     }
     pub fn kans(&self) -> i32 {
         self.kan_event.len() as i32
-    }
-    pub fn kind(&self, e: i32) -> i32 {
-        self.kind[e as usize]
-    }
-    pub fn author(&self, e: i32) -> i32 {
-        self.author[e as usize]
-    }
-    pub fn tile(&self, e: i32) -> i32 {
-        self.tile[e as usize]
-    }
-    pub fn aka(&self, e: i32) -> bool {
-        self.aka[e as usize]
-    }
-    pub fn tsumogiri(&self, e: i32) -> bool {
-        self.tsumogiri[e as usize]
-    }
-    pub fn riichi(&self, e: i32) -> bool {
-        self.riichi[e as usize]
-    }
-    pub fn called_by(&self, e: i32) -> i32 {
-        self.called_by[e as usize]
-    }
-    pub fn discard_index(&self, e: i32) -> i32 {
-        self.discard_index[e as usize]
-    }
-    pub fn meld(&self, e: i32) -> Option<Meld> {
-        self.meld[e as usize]
-    }
-    pub fn link(&self, e: i32) -> i32 {
-        self.link[e as usize]
     }
     /// The token position of event `e` (-1 for none).
     pub fn position(&self, e: i32) -> i32 {
@@ -275,21 +356,25 @@ impl EventTable {
             self.position[e as usize]
         }
     }
-    /// The event at token position `p`, or `-1 - k` for the k-th kan dora indicator.
-    pub fn entity(&self, p: i32) -> i32 {
-        self.entity[p as usize]
-    }
-    pub fn kan_event(&self, k: i32) -> i32 {
-        self.kan_event[k as usize]
-    }
     pub fn discards(&self, seat: usize) -> i32 {
         self.discards[seat]
     }
     pub fn last_discard(&self, seat: usize) -> i32 {
-        self.last_discard[seat]
+        self.last_discard[seat].unwrap_or(NONE)
     }
     pub fn riichi_declaration(&self, seat: usize) -> i32 {
-        self.riichi_declaration[seat]
+        self.riichi_declaration[seat].unwrap_or(NONE)
+    }
+    pub fn safety(&self) -> &TileSafety {
+        &self.safety
+    }
+    /// Some seat has not discarded yet.
+    pub fn first_cycle(&self) -> bool {
+        self.discards.contains(&0)
+    }
+    /// A meld (ankan included) was made this round.
+    pub fn call_made(&self) -> bool {
+        self.meld_count != [0; SEATS]
     }
     pub fn meld_count(&self, seat: usize) -> usize {
         self.meld_count[seat]
@@ -297,6 +382,13 @@ impl EventTable {
     pub fn seat_meld(&self, seat: usize, index: usize) -> Meld {
         self.melds[seat * MAX_MELDS + index].expect("loaded meld")
     }
+}
+
+/// What the encoder keeps of a stream between its decisions.
+#[derive(Clone, Default)]
+pub struct RoundFacts {
+    pub events: EventTable,
+    pub ladder: ScoreLadder,
 }
 
 /// `TileCounts`: hand, visible, unseen and dora copies per tile type.
@@ -334,31 +426,9 @@ const FIVE_TILES: u64 = 1 << M5 | 1 << P5 | 1 << S5;
 
 impl TileCounts {
     pub fn load(&mut self, o: &Observation, events: &EventTable) -> Res<()> {
-        self.visible = [0; NUM_TILE_TYPES];
+        self.visible = events.visible.map(i32::from);
         self.dora = [0; NUM_TILE_TYPES];
-        let mut aka_seen = o.hand_aka_mask()? | o.indicator_aka_mask()?;
-        for e in 0..events.events() {
-            if events.kind(e) == public_event::DISCARD {
-                if events.called_by(e) < 0 {
-                    self.visible[events.tile(e) as usize] += 1;
-                }
-                if events.aka(e) {
-                    aka_seen = aka_tile_mask::include_tile(aka_seen, events.tile(e))?;
-                }
-                continue;
-            }
-            let meld = events.meld(e).expect("meld event");
-            if meld.kind() == MeldKind::Kakan {
-                self.visible[meld.base_tile_type() as usize] += 1;
-            } else {
-                for index in 0..meld.size() {
-                    self.visible[meld.tile_at(index)? as usize] += 1;
-                }
-            }
-            if meld.contains_aka_tile() {
-                aka_seen = aka_tile_mask::include_tile(aka_seen, meld.aka_tile_type())?;
-            }
-        }
+        let aka_seen = events.aka_seen | o.hand_aka_mask()? | o.indicator_aka_mask()?;
         self.unseen_aka = FIVE_TILES & !aka_tiles(aka_seen);
         self.indicators = o.indicators()?;
         self.dora_packed = 0;
@@ -543,20 +613,9 @@ impl SuitCanonicalizer {
         if self.deep_keys {
             return Ok(());
         }
-        self.first_meld = [LATER; SUITS];
-        self.first_event = [LATER; SUITS];
+        self.first_meld = events.first_meld.map(|e| e.unwrap_or(LATER));
+        self.first_event = events.first_event.map(|e| e.unwrap_or(LATER));
         self.indicator_key = [0; SUITS];
-        for e in 0..events.events() {
-            let suit = tile::suit_of(events.tile(e));
-            if suit as usize >= SUITS {
-                continue;
-            }
-            let s = suit as usize;
-            self.first_event[s] = self.first_event[s].min(e);
-            if events.kind(e) != public_event::DISCARD {
-                self.first_meld[s] = self.first_meld[s].min(e);
-            }
-        }
         for index in 0..o.indicators()? {
             let indicator = o.indicator_tile(index)?;
             let suit = tile::suit_of(indicator);
@@ -618,14 +677,7 @@ impl SeatFacts {
             self.rank[seat] = absolute_ranks[o.absolute_seat(seat as i32)? as usize];
             self.load_melds(seat, events, tiles, seat_wind_tile(o, seat as i32)?, round_wind);
         }
-        self.nagashi = [true; SEATS];
-        for e in 0..events.events() {
-            if events.kind(e) == public_event::DISCARD
-                && (events.called_by(e) >= 0 || TERMINAL_OR_HONOR_TYPE_MASK & 1 << events.tile(e) == 0)
-            {
-                self.nagashi[events.author(e) as usize] = false;
-            }
-        }
+        self.nagashi = events.broken_nagashi.map(|broken| !broken);
         Ok(())
     }
 
@@ -711,7 +763,7 @@ pub fn open_suit(physical_suit: i32, suits: &SuitCanonicalizer) -> i32 {
 }
 
 /// `TileSafety`: per seat, its river, the tiles passed after its riichi and the tiles passed since its last discard.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TileSafety {
     river: [u64; SEATS],
     after_riichi: [u64; SEATS],
@@ -719,27 +771,17 @@ pub struct TileSafety {
 }
 
 impl TileSafety {
-    pub fn load(&mut self, events: &EventTable) {
-        *self = TileSafety::default();
-        for e in 0..events.events() {
-            if events.kind(e) != public_event::DISCARD {
-                continue;
+    /// The next discard of the round; `in_riichi`: the seat declared before it.
+    fn discard(&mut self, author: usize, tile: i32, in_riichi: impl Fn(usize) -> bool) {
+        let bit = 1u64 << tile;
+        for seat in (0..SEATS).filter(|&seat| seat != author) {
+            self.this_cycle[seat] |= bit;
+            if in_riichi(seat) {
+                self.after_riichi[seat] |= bit;
             }
-            let author = events.author(e) as usize;
-            let bit = 1u64 << events.tile(e);
-            for seat in 0..SEATS {
-                if seat == author {
-                    continue;
-                }
-                self.this_cycle[seat] |= bit;
-                let declaration = events.riichi_declaration(seat);
-                if declaration >= 0 && declaration < e {
-                    self.after_riichi[seat] |= bit;
-                }
-            }
-            self.river[author] |= bit;
-            self.this_cycle[author] = 0;
         }
+        self.river[author] |= bit;
+        self.this_cycle[author] = 0;
     }
     pub fn mask(&self, seat: usize, safety: usize) -> u64 {
         match safety {
@@ -794,7 +836,7 @@ fn ladder_tables() -> &'static LadderTables {
 }
 
 /// `ScoreLadder`: for each other seat, the smallest win that passes it (or keeps it from passing self).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ScoreLadder {
     grades: [i32; SEATS * PASS_COUNT],
     scores: [i32; SEATS],
@@ -804,6 +846,8 @@ pub struct ScoreLadder {
     ron_pay_extra: i32,
     tsumo_gain_extra: i32,
     tsumo_pay_extra: i32,
+    /// what the grades were computed from: honba, kyotaku, dealer, observer, scores
+    inputs: Option<[i32; 4 + SEATS]>,
 }
 
 impl ScoreLadder {
@@ -811,6 +855,11 @@ impl ScoreLadder {
         let t = ladder_tables();
         let honba = o.honba()?;
         let kyotaku = o.kyotaku()?;
+        let inputs = [honba, kyotaku, o.dealer()?, o.observer()?, o.score(0)?, o.score(1)?, o.score(2)?, o.score(3)?];
+        if self.inputs == Some(inputs) {
+            return Ok(());
+        }
+        self.inputs = None;
         let base = pass_grade::SCORED[0];
         let d = settle_into(base, 0, 1, 2, honba, kyotaku)?;
         self.ron_gain_extra = d[0] - t.ron_gain[CHILD][0];
@@ -828,6 +877,7 @@ impl ScoreLadder {
                 self.grades[seat * PASS_COUNT + pass] = self.compute(pass, seat);
             }
         }
+        self.inputs = Some(inputs);
         Ok(())
     }
 

@@ -38,9 +38,9 @@ fn expected(r: &StepResult) -> Value {
             .map(|e| {
                 let mut x = Map::new();
                 x.insert("code".into(), json!(e.action.to_index()));
-                x.insert("mjai".into(), e.mjai.clone());
+                x.insert("mjai".into(), e.mjai.to_json());
                 if let Some(f) = &e.followup {
-                    x.insert("followup".into(), f.clone());
+                    x.insert("followup".into(), f.to_json());
                 }
                 Value::Object(x)
             })

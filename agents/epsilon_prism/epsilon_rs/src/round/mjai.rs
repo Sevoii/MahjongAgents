@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ports of `client/riichi/MjaiRoundState.java` and `client/riichi/MjaiTiles.java`: one seat's mjai events applied to
-//! an [`ObservedRoundState`]. Tile strings map to Epsilon physical ids the way `MjaiTiles` does (a plain five is copy
+//! an [`ObservedRoundState`]. Tile codes map to Epsilon physical ids the way `MjaiTiles` does (a plain five is copy
 //! 1, the red five copy 0, other plain tiles start at copy 0 and take the next copy the hand does not hold).
+use super::event::{self, Body, CallKind, Consumed, Event, EventKind, StartKyoku};
 use super::game_state::NUM_PLAYERS;
 use super::observed::{MeldResult, ObservedRoundState};
 use super::turn_event::ResponseSource;
@@ -13,65 +14,22 @@ use serde_json::Value;
 
 type Res<T> = Result<T, String>;
 
-const HONORS: [&str; 7] = ["E", "S", "W", "N", "P", "F", "C"];
-
-/// `MjaiTiles.parse`: representative physical id, the red copy for "5xr", -1 for "?".
-pub fn parse_tile(t: &str) -> Res<i32> {
-    if let Some(i) = HONORS.iter().position(|h| *h == t) {
-        return Ok((27 + i as i32) * 4);
-    }
-    if t == "?" {
-        return Ok(-1);
-    }
-    let b = t.as_bytes();
-    if b.len() < 2 || b.len() > 3 {
-        return Err(format!("Invalid MJAI tile: {t}"));
-    }
-    let number = b[0] as i32 - b'1' as i32;
-    let suit = match b[1] {
-        b'm' => 0,
-        b'p' => 1,
-        b's' => 2,
-        _ => -1,
-    };
-    let red = b.len() == 3;
-    if !(0..=8).contains(&number) || suit < 0 || (red && (number != 4 || b[2] != b'r')) {
-        return Err(format!("Invalid MJAI tile: {t}"));
-    }
-    Ok((suit * 9 + number) * 4 + if number == 4 && !red { 1 } else { 0 })
-}
-
-/// `MjaiTiles.format` / `EpsilonService.tile`: mjai name of a tile type (+ red flag).
-pub fn tile_name(tile_type: i32, aka: bool) -> String {
-    if tile_type >= 27 {
-        return HONORS[(tile_type - 27) as usize].to_string();
-    }
-    format!("{}{}{}", tile_type % 9 + 1, ["m", "p", "s"][(tile_type / 9) as usize], if aka { "r" } else { "" })
-}
-
-pub fn physical_name(id: i32) -> String {
-    tile_name(tile::type_of(id), tile::is_aka(id))
-}
-
-fn next_physical_tile(hand: &Hand, t: &str) -> Res<i32> {
-    let first = parse_tile(t)?;
+fn next_physical_tile(hand: &Hand, t: u8) -> Res<i32> {
+    let first = event::representative(t);
     if first < 0 || tile::is_aka(first) {
         return Ok(first);
     }
     let limit = (tile::type_of(first) + 1) * 4;
-    for c in first..limit {
-        if !hand.contains_physical_tile(c) {
-            return Ok(c);
-        }
-    }
-    Err(format!("MJAI draw exceeds four copies: {t}"))
+    (first..limit)
+        .find(|&c| !hand.contains_physical_tile(c))
+        .ok_or_else(|| format!("MJAI draw exceeds four copies: {}", event::name(t)))
 }
 
-fn initial_hand(tiles: &[Value]) -> Res<Vec<i32>> {
+fn initial_hand(tiles: &[u8]) -> Res<Vec<i32>> {
     let mut copies = [0i32; NUM_TILE_TYPES];
     let mut out = Vec::with_capacity(tiles.len());
-    for v in tiles {
-        let first = parse_tile(str_of(v)?)?;
+    for &t in tiles {
+        let first = event::representative(t);
         if first < 0 {
             return Err("Own MJAI hand is masked".into());
         }
@@ -91,26 +49,18 @@ fn initial_hand(tiles: &[Value]) -> Res<Vec<i32>> {
     Ok(out)
 }
 
-fn consumed_ids(hand: &Hand, tiles: &[Value]) -> Res<Vec<i32>> {
-    let mut out: Vec<i32> = Vec::with_capacity(tiles.len());
-    for v in tiles {
-        let rep = parse_tile(str_of(v)?)?;
-        let ordinal = out
-            .iter()
-            .filter(|&&p| tile::type_of(p) == tile::type_of(rep) && tile::is_aka(p) == tile::is_aka(rep))
-            .count() as i32;
-        out.push(hand.physical_tile_id(tile::type_of(rep), tile::is_aka(rep), ordinal)?);
-    }
-    Ok(out)
-}
-
-fn contains_aka(tiles: &[Value]) -> Res<bool> {
-    for v in tiles {
-        if tile::is_aka(parse_tile(str_of(v)?)?) {
-            return Ok(true);
+/// The physical tiles of `consumed` in `hand`; returns how many of `out` are set.
+fn consumed_ids(hand: &Hand, consumed: &Consumed, out: &mut [i32; 4]) -> Res<usize> {
+    let tiles = consumed.tiles();
+    for (i, &t) in tiles.iter().enumerate() {
+        let ordinal = tiles[..i].iter().filter(|&&p| p == t).count() as i32;
+        let rep = event::representative(t);
+        if rep < 0 {
+            return Err("consumed tile is masked".into());
         }
+        out[i] = hand.physical_tile_id(tile::type_of(rep), tile::is_aka(rep), ordinal)?;
     }
-    Ok(false)
+    Ok(tiles.len())
 }
 
 // ---------------------------------------------------------------- JSON helpers (Java: Gson getAs* on a missing field throws)
@@ -135,10 +85,6 @@ pub(crate) fn get_int(ev: &Value, k: &str) -> Res<i32> {
 pub(crate) fn get_bool(ev: &Value, k: &str) -> Res<bool> {
     field(ev, k)?.as_bool().ok_or_else(|| format!("not a boolean: {k}"))
 }
-fn integers(v: &Value) -> Res<Vec<i32>> {
-    arr_of(v)?.iter().map(int_of).collect()
-}
-
 /// `MjaiRoundState`.
 pub struct MjaiRoundState {
     round: ObservedRoundState,
@@ -169,118 +115,93 @@ impl MjaiRoundState {
         self.self_reach_declared
     }
 
-    pub fn apply(&mut self, ev: &Value) -> Res<()> {
-        let ty = get_str(ev, "type")?;
-        match ty {
-            "start_kyoku" => self.start_round(ev),
-            "tsumo" => {
-                let actor = get_int(ev, "actor")?;
+    pub fn apply(&mut self, ev: &Event) -> Res<()> {
+        let actor = ev.actor;
+        match (&ev.body, ev.kind) {
+            (Body::Start(k), _) => self.start_round(k),
+            (Body::Draw { pai }, _) => {
                 let physical = if actor == self.round.self_seat() {
-                    next_physical_tile(self.round.state().hand(actor), get_str(ev, "pai")?)?
+                    next_physical_tile(self.round.state().hand(actor), *pai)?
                 } else {
                     -1
                 };
                 self.round.draw(actor, physical)?;
                 Ok(())
             }
-            "dahai" => {
-                let t = parse_tile(get_str(ev, "pai")?)?;
-                if t < 0 {
+            (Body::Discard { pai, tsumogiri }, _) => {
+                if *pai == event::HIDDEN {
                     return Err("discard of a hidden tile".into());
                 }
-                let d = self.round.discard(get_int(ev, "actor")?, tile::type_of(t), tile::is_aka(t), get_bool(ev, "tsumogiri")?)?;
+                let d = self.round.discard(actor, event::kind_of(*pai), event::is_red(*pai), *tsumogiri)?;
                 self.observe(ResponseSource::Discard(d))
             }
-            "chi" | "pon" | "daiminkan" | "ankan" | "kakan" => self.apply_meld(ty, ev),
-            "reach" => {
-                let actor = get_int(ev, "actor")?;
+            (Body::Call { kind, target, pai, consumed }, _) => self.apply_meld(actor, *kind, *target, *pai, consumed),
+            (_, EventKind::Reach) => {
                 self.round.reach_declared(actor);
                 if actor == self.round.self_seat() {
                     self.self_reach_declared = true;
                 }
                 Ok(())
             }
-            "reach_accepted" => {
-                let scores = match ev.get("scores") {
-                    Some(v) => Some(integers(v)?),
-                    None => None,
-                };
-                self.round.reach_accepted(get_int(ev, "actor")?, scores.as_deref());
+            (Body::Scores(scores), EventKind::ReachAccepted) => {
+                self.round.reach_accepted(actor, scores.as_ref().map(|s| &s[..]));
                 Ok(())
             }
-            "dora" => {
-                let t = parse_tile(get_str(ev, "dora_marker")?)?;
-                self.round.reveal_dora(tile::type_of(t))
+            (Body::Marker { pai }, _) => self.round.reveal_dora(marker_type(*pai)?),
+            (Body::Scores(scores), _) => {
+                self.round.apply_scores(scores.as_ref().map(|s| &s[..]));
+                Ok(())
             }
-            "hora" | "ryukyoku" | "end_kyoku" => {
-                if let Some(s) = ev.get("scores") {
-                    let s = integers(s)?;
-                    self.round.apply_scores(Some(&s));
-                } else if let Some(d) = ev.get("deltas") {
-                    let d = arr_of(d)?;
-                    for seat in 0..NUM_PLAYERS {
-                        let delta = int_of(d.get(seat as usize).ok_or("short deltas")?)?;
-                        self.round.state_mut().add_score(seat, delta);
-                    }
+            (Body::Deltas(d), _) => {
+                for seat in 0..NUM_PLAYERS {
+                    self.round.state_mut().add_score(seat, d[seat as usize]);
                 }
                 Ok(())
             }
-            _ => Ok(()),
+            (Body::Empty, _) => Ok(()),
         }
     }
 
-    fn start_round(&mut self, ev: &Value) -> Res<()> {
-        let tehais = arr_of(field(ev, "tehais")?)?;
-        let scores = integers(field(ev, "scores")?)?;
-        if tehais.len() != 4 || scores.len() != 4 {
-            return Err("Riichi play requires a four-player game".into());
-        }
-        let wind = tile::type_of(parse_tile(get_str(ev, "bakaze")?)?) - TON;
-        let round_index = wind * 4 + get_int(ev, "kyoku")? - 1;
-        let self_seat = self.round.self_seat();
-        let own = initial_hand(arr_of(&tehais[self_seat as usize])?)?;
-        let dora = tile::type_of(parse_tile(get_str(ev, "dora_marker")?)?);
-        self.round.start_round(
-            round_index,
-            get_int(ev, "oya")?,
-            get_int(ev, "honba")?,
-            get_int(ev, "kyotaku")?,
-            dora,
-            &own,
-            &scores,
-        )?;
+    fn start_round(&mut self, k: &StartKyoku) -> Res<()> {
+        let round_index = (marker_type(k.bakaze)? - TON) * 4 + k.kyoku - 1;
+        let own = initial_hand(&k.hand)?;
+        self.round.start_round(round_index, k.oya, k.honba, k.kyotaku, marker_type(k.dora_marker)?, &own, &k.scores)?;
         self.round_number += 1;
         self.self_reach_declared = false;
         Ok(())
     }
 
-    fn apply_meld(&mut self, ty: &str, ev: &Value) -> Res<()> {
-        let actor = get_int(ev, "actor")?;
-        let consumed = arr_of(field(ev, "consumed")?)?;
-        let t = parse_tile(str_of(if ty == "ankan" { consumed.first().ok_or("empty consumed")? } else { field(ev, "pai")? })?)?;
-        let tt = tile::type_of(t);
-        let consumed_aka = contains_aka(consumed)?;
-        let source = |ev: &Value| -> Res<RelativeSource> { RelativeSource::from_player_offset((get_int(ev, "target")? - actor + 4) % 4) };
-        let meld = match ty {
-            "chi" => {
-                let c0 = tile::type_of(parse_tile(str_of(consumed.first().ok_or("short consumed")?)?)?);
-                let c1 = tile::type_of(parse_tile(str_of(consumed.get(1).ok_or("short consumed")?)?)?);
-                Meld::chi(tt.min(c0.min(c1)), tt, AkaSource::for_call(tile::is_aka(t), consumed_aka)?)?
+    fn apply_meld(&mut self, actor: i32, kind: CallKind, target: i32, pai: u8, consumed: &Consumed) -> Res<()> {
+        let used = consumed.tiles();
+        let t = if kind == CallKind::Ankan { *used.first().ok_or("empty consumed")? } else { pai };
+        if t == event::HIDDEN || used.contains(&event::HIDDEN) {
+            return Err("meld of a hidden tile".into());
+        }
+        let (tt, aka) = (event::kind_of(t), event::is_red(t));
+        let consumed_aka = used.iter().any(|&c| event::is_red(c));
+        let source = || RelativeSource::from_player_offset((target - actor + 4) % 4);
+        let meld = match kind {
+            CallKind::Chi => {
+                let [c0, c1, ..] = used else { return Err("short consumed".into()) };
+                let base = tt.min(event::kind_of(*c0).min(event::kind_of(*c1)));
+                Meld::chi(base, tt, AkaSource::for_call(aka, consumed_aka)?)?
             }
-            "pon" => Meld::pon(tt, source(ev)?, AkaSource::for_call(tile::is_aka(t), consumed_aka)?)?,
-            "daiminkan" => Meld::daiminkan(tt, source(ev)?, AkaSource::for_call(tile::is_aka(t), consumed_aka)?)?,
-            "ankan" => Meld::ankan(tt, consumed_aka)?,
-            _ => Meld::kakan(&self.round.state().hand(actor).require_pon(tt)?, tile::is_aka(t))?,
+            CallKind::Pon => Meld::pon(tt, source()?, AkaSource::for_call(aka, consumed_aka)?)?,
+            CallKind::Daiminkan => Meld::daiminkan(tt, source()?, AkaSource::for_call(aka, consumed_aka)?)?,
+            CallKind::Ankan => Meld::ankan(tt, consumed_aka)?,
+            CallKind::Kakan => Meld::kakan(&self.round.state().hand(actor).require_pon(tt)?, aka)?,
         };
-        let self_seat = self.round.self_seat();
-        let physical = if ty == "kakan" {
-            vec![if actor == self_seat { self.round.state().hand(actor).physical_tile_id(tt, tile::is_aka(t), 0)? } else { t }]
-        } else if actor == self_seat {
-            consumed_ids(self.round.state().hand(actor), consumed)?
+        let own = actor == self.round.self_seat();
+        let mut physical = [0; 4];
+        let n = if !own {
+            0 // (another seat's concealed tiles are unknown)
+        } else if kind == CallKind::Kakan {
+            physical[0] = self.round.state().hand(actor).physical_tile_id(tt, aka, 0)?;
+            1
         } else {
-            Vec::new()
+            consumed_ids(self.round.state().hand(actor), consumed, &mut physical)?
         };
-        if let MeldResult::Kan(k) = self.round.meld(actor, meld, &physical)? {
+        if let MeldResult::Kan(k) = self.round.meld(actor, meld, &physical[..n])? {
             self.observe(ResponseSource::Kan(k))?;
         }
         Ok(())
@@ -294,4 +215,9 @@ impl MjaiRoundState {
         }
         Ok(())
     }
+}
+
+/// Tile type of an indicator (or a round wind).
+pub(crate) fn marker_type(marker: u8) -> Res<i32> {
+    if marker == event::HIDDEN { Err("hidden dora marker".into()) } else { Ok(event::kind_of(marker)) }
 }
