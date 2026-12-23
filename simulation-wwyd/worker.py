@@ -85,7 +85,9 @@ def write_json(path: Path, obj):
     os.replace(tmp, path)   # atomic: a reader never sees half a file
 
 
-def make_agent(kind):
+def make_agent(kind, threads=1):
+    """Epsilon Prism. On a GPU always compiled: the fused fp16 network as CUDA graphs, with its own kernels compiled at
+    start-up (``check_compiled`` stops the worker otherwise). CPU workers run the same fused network in plain fp32."""
     os.environ.setdefault("EPSILON_WEIGHTS", str(HERE / "weights" / "epsilon-prism-v760"))
     from mjagents import load_agent
 
@@ -94,8 +96,22 @@ def make_agent(kind):
         if not torch.cuda.is_available():
             sys.exit("worker gpu: torch sees no GPU (torch %s, CUDA build %s). See README, 'GPU jobs fail'."
                      % (torch.__version__, torch.version.cuda))
-        return load_agent("epsilon_prism", device="cuda", batch_size=1024)
+        agent = load_agent("epsilon_prism", device="cuda", batch_size=1024, graphs=True, amp="fp16",
+                           encode_threads=threads)
+        print(check_compiled(agent), flush=True)
+        return agent
     return load_agent("epsilon_prism", device="cpu")
+
+
+def check_compiled(agent):
+    """Exit unless the agent's network runs in compiled mode; returns a line for the log."""
+    net = agent.agent.graphs
+    fused = getattr(net, "fused", None)
+    missing = [k for k in ("bias_kernel", "attend_kernel", "pack_kernel") if getattr(fused, k, None) is None]
+    if net is None or not net.cuda or missing or agent.native is None:
+        sys.exit(f"worker gpu: Epsilon Prism is not in compiled mode (CUDA graphs: {bool(net and net.cuda)}, missing "
+                 f"kernels: {missing}, native: {agent.native is not None}). Rebuild the wheels and rerun setup.sh.")
+    return f"Epsilon Prism compiled: CUDA graphs, own kernels, {str(fused.dtype).replace('torch.', '')}"
 
 
 def bits(row):
@@ -161,7 +177,7 @@ def main():
     threads = int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))
     import torch
     torch.set_num_threads(threads)
-    agent = make_agent(a.kind)
+    agent = make_agent(a.kind, threads)
     slots = cfg["slots_gpu"] if a.kind == "gpu" else cfg["slots_cpu"]
     tag = f"{a.kind} {os.environ.get('SLURM_ARRAY_JOB_ID', os.environ.get('SLURM_JOB_ID', '-'))}" \
           f"_{os.environ.get('SLURM_ARRAY_TASK_ID', '-')} {socket.gethostname()}"

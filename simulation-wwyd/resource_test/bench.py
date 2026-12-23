@@ -97,18 +97,18 @@ def main():
     import torch
     if a.kind == "cpu":
         torch.set_num_threads(cores)                    # as worker.py does
-    agent = worker.make_agent(a.kind)                   # gpu: device="cuda", batch_size=1024, as worker.py
+    agent = worker.make_agent(a.kind, cores)            # as worker.py; gpu: compiled mode (checked)
     cuda = a.kind == "gpu"
     # count network calls (one per engine step that has decisions) and the rows they carry: the GPU batch size
     calls = {"n": 0, "rows": 0}
-    decide = agent.agent.decide_native
+    submit = agent.agent.submit_native
 
-    def counted(native, n_req):
+    def counted(native, n_req, groups=None):
         calls["n"] += 1
         calls["rows"] += n_req
-        return decide(native, n_req)
+        return submit(native, n_req, groups)
 
-    agent.agent.decide_native = counted
+    agent.agent.submit_native = counted
     info = {"kind": a.kind, "host": socket.gethostname(), "job": os.environ.get("SLURM_JOB_ID"), "cores": cores,
             "mem_requested_gb": round(int(mem_req) / 1024, 1) if mem_req else None, "torch": torch.__version__,
             "torch_cuda": torch.version.cuda}
