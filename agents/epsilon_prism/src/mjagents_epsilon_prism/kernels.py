@@ -6,6 +6,8 @@ The classes keep no reference to their ``Fused``: a reference cycle would leave 
 """
 from __future__ import annotations
 
+import os
+
 import torch
 
 _COMMON = r"""
@@ -163,7 +165,17 @@ extern "C" __global__ void pack(real* __restrict__ out, const real* __restrict__
 
 
 def _compile(source: str, name: str, **defines):
-    return torch.cuda._compile_kernel("".join(f"#define {k} {v}\n" for k, v in defines.items()) + _COMMON + source, name)
+    from torch.utils import cpp_extension
+    # torch adds CUDA_HOME/include to the search path and raises when no CUDA toolkit is installed (torch from pip on
+    # Linux). These kernels include nothing, so any directory will do.
+    home = cpp_extension.CUDA_HOME
+    if home is None:
+        cpp_extension.CUDA_HOME = os.path.dirname(torch.__file__)
+    try:
+        return torch.cuda._compile_kernel("".join(f"#define {k} {v}\n" for k, v in defines.items()) + _COMMON + source,
+                                          name)
+    finally:
+        cpp_extension.CUDA_HOME = home
 
 
 class BiasKernel:
