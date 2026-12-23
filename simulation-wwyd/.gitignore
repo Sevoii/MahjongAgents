@@ -1,5 +1,4 @@
-# weights and built wheels are never committed (their READMEs list the files and sha256s)
+# weights are never committed (setup.sh downloads them, fetch_weights.py); the built wheels are, so that a clone can
+# run setup.sh
 weights/*
 !weights/README.md
-wheels/*
-!wheels/README.md

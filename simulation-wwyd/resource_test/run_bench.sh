@@ -20,7 +20,7 @@ if [ "$WHICH" != cpu ]; then
   # the real slots_gpu first, then larger batches; n_sims as in the real run (2 discards x n_sims rounds per phase)
   id=$(sbatch "${common[@]}" --job-name=wwyd-bench-gpu --time=00:40:00 --gres=gpu:1 \
        --cpus-per-task="$(cfg gpu_cores_per_worker)" --mem="$(cfg gpu_mem)" \
-       resource_test/bench.sbatch gpu --slots "$(cfg slots_gpu)" 1024 512 --n-sims "$(cfg n_sims)" --budget-min 34)
+       resource_test/bench.sbatch gpu --slots "$(cfg slots_gpu)" 2048 512 --n-sims "$(cfg n_sims)" --budget-min 34)
   echo "GPU test: job $id"
 fi
 if [ "$WHICH" != gpu ]; then

@@ -247,7 +247,7 @@ def main():
         "inputSchema": meta["inputSchema"], "headSchema": meta["headSchema"],
         "policyVersion": policy["version"],
         "source": {"file": "m0/weights.bin", "sha256": sha256_file(weights), "bytes": weights.stat().st_size},
-        "releaseJar": {"file": a.jar.name, "sha256": sha256_file(a.jar)},
+        "releaseJar": {"file": a.jar.name, "sha256": sha256_file(a.jar)} if a.jar.is_file() else None,
         "safetensors": {"file": st_path.name, "sha256": sha256_file(st_path)},
         "parameterCount": total,
         "inferenceParameterCount": sum(e["elements"] for e in entries if e["inference"]),

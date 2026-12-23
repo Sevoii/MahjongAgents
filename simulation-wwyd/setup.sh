@@ -41,8 +41,11 @@ fi
 pip install -q numpy safetensors pyyaml ipython "pygments>=2.20.0"
 echo "Installing the bundled simulator wheels..."
 # --no-index: the bundled riichienv is a modified fork with the same name and version as the PyPI package
-pip install -q --no-deps --no-index --find-links wheels \
+# --force-reinstall: rebuilt wheels keep their version numbers, so pip would otherwise keep an older install
+pip install -q --force-reinstall --no-deps --no-index --find-links wheels \
   riichienv riichienv-ext epsilon-rs mjagents mjagents-epsilon-prism mjsim
+
+python fetch_weights.py
 
 echo "Self-test (a few seconds)..."
 python worker.py selftest

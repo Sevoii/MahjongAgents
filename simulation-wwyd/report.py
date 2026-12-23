@@ -22,6 +22,13 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 
 
+def load_todo(problems):
+    """The problems to simulate: all but those in done.json (sources whose 20,000-wall results we already have)."""
+    f = HERE / "done.json"
+    done = set(json.loads(f.read_text(encoding="utf-8"))) if f.exists() else set()
+    return [p for p in problems if p["source"] not in done]
+
+
 def p_two_sided(z):
     return math.erfc(abs(z) / math.sqrt(2))   # normal approximation (thousands of walls)
 
@@ -122,7 +129,10 @@ def main():
     errors = len(list((res / "errors").glob("*.txt"))) if (res / "errors").exists() else 0
     bad = sum(m["agent_problems"] for m in meta.values())
     secs = sorted(m["seconds"] for m in meta.values())
-    print(f"problems done: {len(summary)}/{len(problems)} ({100 * len(summary) / len(problems):.1f}%), "
+    todo = {p["source"] for p in load_todo(problems)}
+    n_done = len(todo & set(summary))
+    print(f"problems done: {n_done}/{len(todo)} ({100 * n_done / max(1, len(todo)):.1f}%; "
+          f"{len(problems) - len(todo)} more were finished before), "
           f"running now: {len(claims)}, failed attempts: {errors}")
     if secs:
         print(f"time per problem: median {secs[len(secs) // 2]:.0f} s")

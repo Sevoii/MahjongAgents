@@ -17,7 +17,7 @@ import time
 import traceback
 from pathlib import Path
 
-from report import summarize
+from report import load_todo, summarize
 
 HERE = Path(__file__).resolve().parent
 
@@ -173,7 +173,7 @@ def main():
     claims, err_dir = cfg["results_dir"] / f"claims{batch or ''}", cfg["results_dir"] / "errors"
     for d in (out_dir, claims, err_dir):
         d.mkdir(parents=True, exist_ok=True)
-    problems = json.load(open(HERE / "problems.json", encoding="utf-8"))
+    problems = load_todo(json.load(open(HERE / "problems.json", encoding="utf-8")))
     threads = int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))
     import torch
     torch.set_num_threads(threads)

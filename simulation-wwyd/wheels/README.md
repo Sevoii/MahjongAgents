@@ -1,22 +1,23 @@
 # wheels/
 
 `setup.sh` installs the simulator from wheels in this folder (`pip install --no-index --find-links wheels`).
-They are build artifacts and not committed; build them from this repo (manylinux_2_28 x86_64, CPython 3.10–3.13) and place them here:
+They are built from this branch by `simulation-wwyd-build/build_wheels.sh` (manylinux_2_28 x86_64, CPython 3.10–3.13) and
+committed, so that a clone can run `setup.sh`. Rebuild them whenever the engine or Epsilon Prism changes:
 
 | File | sha256 |
 |---|---|
-| `epsilon_rs-0.1.0-cp310-cp310-manylinux_2_28_x86_64.whl` | `804c78aaf6b35e82380b649bac99cc52d670cdda18cf62535154630e967157be` |
-| `epsilon_rs-0.1.0-cp311-cp311-manylinux_2_28_x86_64.whl` | `c0afbcbd2426b2b3a862e639213012bd1e584bbb40e3495fcc8999ac127c5fbf` |
-| `epsilon_rs-0.1.0-cp312-cp312-manylinux_2_28_x86_64.whl` | `e1eccb5e836580d76611cd175ba952f592c5cc550673313fe72d51e7d4d3f829` |
-| `epsilon_rs-0.1.0-cp313-cp313-manylinux_2_28_x86_64.whl` | `b7072d0e31c41b6782158d5570876bd9caf1188ea5be5cc96e9e335912f76899` |
-| `mjagents-0.1.0-py3-none-any.whl` | `9f1e0deffed48288e6bd5cd1a996223295859861e02ca258e8ae5d29e1b58df7` |
-| `mjagents_epsilon_prism-0.1.0-py3-none-any.whl` | `781482938ae3de1c33c2c38eb666508012b9ff47d368801338b8b2be640cd14f` |
+| `epsilon_rs-0.1.0-cp310-cp310-manylinux_2_28_x86_64.whl` | `80c6c71091022ec9d7c7154e2b34d0f78a35e39a6d6023a866bbb461e324b6e6` |
+| `epsilon_rs-0.1.0-cp311-cp311-manylinux_2_28_x86_64.whl` | `86f9f98d5312a64b6d6b3fb109822156a2cf578d9d24ec1bbd7c22a7c8e420b5` |
+| `epsilon_rs-0.1.0-cp312-cp312-manylinux_2_28_x86_64.whl` | `3d977befc0e600f4329cd97361ced341eb55e32d09724ee0f63cbe837237595a` |
+| `epsilon_rs-0.1.0-cp313-cp313-manylinux_2_28_x86_64.whl` | `3467eb6ea7ff13131fb258147325eee60778766b9bbb6a96913d39ccdec88ee2` |
+| `mjagents-0.1.0-py3-none-any.whl` | `08c4374d72b9b73950c0416b38964fb856953a2b7e6fa00600145b32b441746a` |
+| `mjagents_epsilon_prism-0.1.0-py3-none-any.whl` | `c164a8d290a20663fbe114925f5ab9d617f9f14a907b32dff136e7442c4b2475` |
 | `mjsim-0.0.0-py3-none-any.whl` | `597f28723d9503b2632e14fdd6a0a5af69dcc57b1cb6f3e05f1536a45e54ec7c` |
-| `riichienv-0.4.12-cp310-cp310-manylinux_2_28_x86_64.whl` | `655d6f93b301db0e3bf7331cc873dc6a52a69e91b3b95b08949816abf1705bd9` |
-| `riichienv-0.4.12-cp311-cp311-manylinux_2_28_x86_64.whl` | `6266026a49a2cd87c55c5d5e0ee79f2563f634451b787dde2e624d039598e556` |
-| `riichienv-0.4.12-cp312-cp312-manylinux_2_28_x86_64.whl` | `c28ace6f60eb5fd94221b0d38d691f379adac1dc8d44bfe7abc8d0913c9caeef` |
-| `riichienv-0.4.12-cp313-cp313-manylinux_2_28_x86_64.whl` | `2c8a7de3346c6708ca1bdb94f3e7c4b7291aae6d64dbd54cddc1aad6cb9f39a2` |
-| `riichienv_ext-0.1.0-cp310-cp310-manylinux_2_28_x86_64.whl` | `10b02e7c64d51770ffbffcf5d23ae7d7e0fe8ebdb73a1e494b7ad81d327e92be` |
-| `riichienv_ext-0.1.0-cp311-cp311-manylinux_2_28_x86_64.whl` | `7b709444622546c7f7eea0212a8a99e17b270d5d25fbcda1d9307134f73faa67` |
-| `riichienv_ext-0.1.0-cp312-cp312-manylinux_2_28_x86_64.whl` | `127e26f13804fe61c0b34ba995e8530323e4ced89da92c31924969d681e01ddf` |
-| `riichienv_ext-0.1.0-cp313-cp313-manylinux_2_28_x86_64.whl` | `b65c2ada3b6a644ed38c6b700f54e04af54d693e8be9f99acca32b0cdca0eda3` |
+| `riichienv-0.4.12-cp310-cp310-manylinux_2_28_x86_64.whl` | `af92addc4b954e298055b73dfd6ba2efd7609d07e5e0bbec471ce5d1a8f4ff51` |
+| `riichienv-0.4.12-cp311-cp311-manylinux_2_28_x86_64.whl` | `f42f3888f2d851345ec5db7953a6a2ed07d309bb33fa6d94d41247927038ad59` |
+| `riichienv-0.4.12-cp312-cp312-manylinux_2_28_x86_64.whl` | `b5d7b841d5ef9837b8311dc5b03420a97291d4fd6c6640adbeeadf98ee42698f` |
+| `riichienv-0.4.12-cp313-cp313-manylinux_2_28_x86_64.whl` | `1c30f5b1ad6db19c44c6ef574a3322f0f1d6dbe24c1527133dbbce6827e4b602` |
+| `riichienv_ext-0.1.0-cp310-cp310-manylinux_2_28_x86_64.whl` | `d07d3738bd49ad727b51b675dc1b613eedfc9084bede3eae73e284cb5fce2f5a` |
+| `riichienv_ext-0.1.0-cp311-cp311-manylinux_2_28_x86_64.whl` | `bca8965396e0088cdbb126a3c3fe66e6bc9efaca6378a22575af2c2890bb642d` |
+| `riichienv_ext-0.1.0-cp312-cp312-manylinux_2_28_x86_64.whl` | `a0fdf4aae2d375e783bb91f836c3a87cf01ba46b3ba3a5fa7fe701dfd44e9b5f` |
+| `riichienv_ext-0.1.0-cp313-cp313-manylinux_2_28_x86_64.whl` | `b035200cd14e23158cacccbfae7ac7d733cb3092a19be21ee9196afc33ef44e4` |

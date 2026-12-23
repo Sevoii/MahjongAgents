@@ -1,6 +1,8 @@
 # weights/
 
-Not distributed from this repo (see the top-level `.gitignore`). Place these files here before running `setup.sh` / the workers:
+Not distributed from this repo (see the top-level `.gitignore`): `setup.sh` downloads them from the official release and
+converts them (`fetch_weights.py`). A fresh conversion holds the same tensors, but its files can have other sha256s than
+our copies:
 
 | File | sha256 |
 |---|---|
