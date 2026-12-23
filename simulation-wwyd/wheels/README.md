@@ -11,7 +11,7 @@ committed, so that a clone can run `setup.sh`. Rebuild them whenever the engine 
 | `epsilon_rs-0.1.0-cp312-cp312-manylinux_2_28_x86_64.whl` | `3d977befc0e600f4329cd97361ced341eb55e32d09724ee0f63cbe837237595a` |
 | `epsilon_rs-0.1.0-cp313-cp313-manylinux_2_28_x86_64.whl` | `3467eb6ea7ff13131fb258147325eee60778766b9bbb6a96913d39ccdec88ee2` |
 | `mjagents-0.1.0-py3-none-any.whl` | `08c4374d72b9b73950c0416b38964fb856953a2b7e6fa00600145b32b441746a` |
-| `mjagents_epsilon_prism-0.1.0-py3-none-any.whl` | `c164a8d290a20663fbe114925f5ab9d617f9f14a907b32dff136e7442c4b2475` |
+| `mjagents_epsilon_prism-0.1.0-py3-none-any.whl` | `2cf85cc17bc2b49449eccf0fa1023071b8d400fa9d793a2f3e8a73c07ca81162` |
 | `mjsim-0.0.0-py3-none-any.whl` | `597f28723d9503b2632e14fdd6a0a5af69dcc57b1cb6f3e05f1536a45e54ec7c` |
 | `riichienv-0.4.12-cp310-cp310-manylinux_2_28_x86_64.whl` | `af92addc4b954e298055b73dfd6ba2efd7609d07e5e0bbec471ce5d1a8f4ff51` |
 | `riichienv-0.4.12-cp311-cp311-manylinux_2_28_x86_64.whl` | `f42f3888f2d851345ec5db7953a6a2ed07d309bb33fa6d94d41247927038ad59` |
