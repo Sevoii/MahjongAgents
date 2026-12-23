@@ -107,6 +107,8 @@ class Runner:
         int8: bool = False,
         native: bool = True,
         threads: int = 0,
+        sizes: tuple[int, ...] = (),
+        event_sizes: tuple[int, ...] = (),
     ) -> None:
         """cuda: the blocks as the hand-written kernels of model.cuda_blocks (the shapes that model.cuda_blocks.check
         accepts; the river is then cut to 16 n - 1 cells); chunk: the decisions that go through the policy's blocks
@@ -120,7 +122,15 @@ class Runner:
         at the start, the same values within float16's rounding).  Neither compiled nor on the kernels the runner is
         plain PyTorch, eager (`_plain`); threads: on the CPU, torch's threads for its calls (0: by each call's
         decisions, THREADS_PER_ROW each, at most `cpus()` and torch's threads as set elsewhere; torch's default, all the
-        cores, costs more than the work of a call of few decisions)."""
+        cores, costs more than the work of a call of few decisions); sizes: smaller micro-batches beside mb for what is
+        left over of a tick (accel.plan; with cuda and compiled, without int8);
+        event_sizes: the same beside emb (compiled)."""
+        if event_sizes and not (compiled and max(event_sizes) < emb):
+            raise ValueError("event_sizes: smaller than emb, as graphs")
+        self.event_sizes = tuple(sorted(event_sizes))
+        if sizes and not (cuda and compiled and not int8 and max(sizes) < mb):
+            raise ValueError("sizes: smaller than mb, on the CUDA kernels as graphs, without INT8")
+        self.sizes = tuple(sorted(sizes))
         self.copies, self.int8, self.on_int8, self.ticks, self.peaks = copies, int8, False, 0, {}
         self.native, self.plain = native, not (compiled or cuda)
         self.threads, self.cpus = threads, cpus()
@@ -147,18 +157,26 @@ class Runner:
         }
         self.shapes: dict[str, tuple[int, ...]] = {"main": (mb,), "event": (2, emb), "start": (2, START), "tail": (1,)}
         self.slots_in: dict[str, int | slice] = {"event": 1, "start": 1}
+        for n in self.event_sizes:
+            kind = f"event{n}"
+            self.fns[kind], self.shapes[kind] = functools.partial(self._small_events, kind), (2, n)
+            self.slots_in[kind] = 1
         if cuda:
             self._parts = [
                 comp(g) for g in (self._part_embed, self._part_film, self._part_hand, self._part_join, self._part_heads)
             ]
             self._main = self._main_cuda
         self.fns["main"] = self._main
+        # the smaller micro-batches: the same code on kernels' buffers of their own
+        self.small = {f"main{n}": Kernels(f, n, min(n, self.kernels.main.chunk)) for n in self.sizes}
+        for (kind, k), n in zip(self.small.items(), self.sizes):
+            self.fns[kind], self.shapes[kind] = functools.partial(self._small_rows, kind, k), (n,)
 
     @torch.no_grad()
     def warm(self) -> None:
         """Capture every graph now (the buffers must exist: after the first tick)."""
         for N in sorted({self._river(n) for n in range(NMAX + 1)}):
-            for kind in ("event", "main"):
+            for kind in ("event", "main", *self.small, *(f"event{n}" for n in self.event_sizes)):
                 self.graph(kind, N)
         self.graph("start", 0)
         for T in TAILS:
@@ -236,6 +254,15 @@ class Runner:
         k.main.run()
         heads()
 
+    def _small_rows(self, kind: str, k: Kernels, N: int) -> None:
+        """_main_cuda on a smaller micro-batch."""
+        was = self.kernels, self.i
+        self.kernels, self.i = k, self.inp[kind]
+        try:
+            self._main_cuda(N)
+        finally:
+            self.kernels, self.i = was
+
     def calibrate(self, rows: Tensor) -> None:
         """The scales of the INT8 products from these decisions of the tick in the buffers (their events done) and those
         before."""
@@ -264,6 +291,10 @@ class Runner:
             self.kernels.bridge.load(f)
             self._load_kernels()
             self.ticks = 0
+            for k in self.small.values():
+                k.bridge.load(f)
+                for st in (k.hand, k.main, k.read):
+                    st.load()
 
     def _load_kernels(self) -> None:
         """The kernels' weights from f's, with the scales seen so far (none: fp16)."""
@@ -300,6 +331,9 @@ class Runner:
 
     def _event_rows(self, N: int) -> None:
         self.f.event(self.buf, self.e, self.sl, N)
+
+    def _small_events(self, kind: str, N: int) -> None:
+        self.f.event(self.buf, *self.inp[kind], N)
 
     def _start_rows(self, _: int) -> None:
         g, slot = self.inp["start"]
@@ -364,7 +398,8 @@ class Runner:
         keys = ("n_n", "c_slots", "c_fresh", "rb", "t_dec", "e_row", "e_pos", "e_n_b")
         host = {k: x[k].cpu().numpy() for k in keys if k in x}
         return plan(host, self.f.slots, self.emb, self.mb, self._river, self.cap["trans"],
-                    None if only is None else only.cpu().numpy())
+                    None if only is None else only.cpu().numpy(), self.sizes,
+                    self.event_sizes)
 
     @torch.no_grad()
     def _launch(self, staged: dict, steps: Sequence[tuple[str, int, Tensor]], then: Ops | None = None) -> None:

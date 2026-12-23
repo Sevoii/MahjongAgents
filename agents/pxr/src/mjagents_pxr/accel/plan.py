@@ -30,6 +30,8 @@ def plan(
     river: Callable[[int], int],
     cap_trans: int,
     only: np.ndarray | None = None,
+    sizes: tuple[int, ...] = (),
+    event_sizes: tuple[int, ...] = (),
 ) -> list[tuple[str, int, np.ndarray]]:
     """The steps (kind, size, the graph's input) of a batch.
 
@@ -41,6 +43,9 @@ def plan(
         river: the river size of a step from the most cells one of its rows needs.
         cap_trans: the room for after-call rows (the largest "tail" step).
         only: the decisions wanted (None: all; the games' states go on all the same).
+        sizes: smaller "main" steps there are (ascending; kinds "main<n>"): what is left over of mb goes first, into
+            the smallest that holds it.
+        event_sizes: the same for the "event" steps (kinds "event<n>"; what is left over of a position's events).
 
     Returns:
         The steps in their order; each input as the graph of its kind takes it, flat.
@@ -56,10 +61,17 @@ def plan(
         order = np.lexsort((nb, pos))
         for at in np.split(order, np.flatnonzero(np.diff(pos[order])) + 1):
             for e in (at[i:i + emb] for i in range(0, len(at), emb)):
-                steps.append(("event", river(int(nb[e[-1]])),
-                              np.concatenate([_pad(e, emb, e[0]), _pad(slot[e], emb, S)])))
+                small = next((s for s in event_sizes if s >= len(e)), None)
+                kind, size = ("event", emb) if small is None else (f"event{small}", small)
+                steps.append((kind, river(int(nb[e[-1]])),
+                              np.concatenate([_pad(e, size, e[0]), _pad(slot[e], size, S)])))
     n = n_n[x["rb"]]
     order = n.argsort(kind="stable") if only is None else only[n[only].argsort(kind="stable")]
+    left = len(order) % mb
+    small = next((s for s in sizes if s >= left), None) if left else None
+    if small is not None:
+        i, order = order[:left], order[left:]
+        steps.append((f"main{small}", river(int(n[i[-1]])), _pad(i, small, i[0])))
     steps += [
         ("main", river(int(n[i[-1]])), _pad(i, mb, i[0]))
         for i in (order[i:i + mb] for i in range(0, len(order), mb))

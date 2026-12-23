@@ -29,32 +29,51 @@ use super::sched::Step;
 use crate::rules::tiles::FIVES;
 
 /// The fields of an mjai event that the seats read (the others are skipped).
-#[derive(Deserialize)]
-struct Event<'a> {
+#[derive(Deserialize, Default)]
+pub(super) struct Event<'a> {
     #[serde(rename = "type")]
-    typ: &'a str,
-    actor: Option<usize>,
-    target: Option<usize>,
+    pub typ: &'a str,
+    pub actor: Option<usize>,
+    pub target: Option<usize>,
     #[serde(borrow)]
-    pai: Option<&'a str>,
+    pub pai: Option<&'a str>,
     #[serde(default, borrow)]
-    consumed: Vec<&'a str>,
-    tsumogiri: Option<bool>,
+    pub consumed: Vec<&'a str>,
+    pub tsumogiri: Option<bool>,
     #[serde(borrow)]
-    dora_marker: Option<&'a str>,
+    pub dora_marker: Option<&'a str>,
 }
 
 /// A start_kyoku's fields.
 #[derive(Deserialize)]
-struct Start<'a> {
-    bakaze: &'a str,
-    honba: u8,
-    kyotaku: u32,
-    oya: u8,
-    scores: [i32; 4],
-    dora_marker: &'a str,
+pub(super) struct Start<'a> {
+    pub bakaze: &'a str,
+    pub honba: u8,
+    pub kyotaku: u32,
+    pub oya: u8,
+    pub scores: [i32; 4],
+    pub dora_marker: &'a str,
     #[serde(borrow)]
-    tehais: Vec<Vec<&'a str>>,
+    pub tehais: Vec<Vec<&'a str>>,
+}
+
+/// A seat's event, read from its mjai line or from a poll's arrays (`super::poll`); `start`: a start_kyoku's fields.
+pub(super) struct Line<'a> {
+    pub ev: Event<'a>,
+    pub start: Option<Start<'a>>,
+}
+
+impl<'a> Line<'a> {
+    fn parse(line: &'a str) -> Result<Self, String> {
+        let err = |e| format!("{e}: {line}");
+        let ev: Event = serde_json::from_str(line).map_err(err)?;
+        let start = (ev.typ == "start_kyoku").then(|| serde_json::from_str(line)).transpose().map_err(err)?;
+        Ok(Line { ev, start })
+    }
+
+    fn start(&self) -> Result<&Start<'a>, String> {
+        self.start.as_ref().ok_or_else(|| "a start_kyoku without its fields".into())
+    }
 }
 
 /// The kind (0..33) of an mjai tile and whether it is a red five.
@@ -117,13 +136,14 @@ fn seat_of(v: Option<usize>, what: &str) -> Result<usize, String> {
 }
 
 /// A line's public fields, the same in every seat's copy (not a draw's tile nor the others' starting tiles), hashed.
-fn print(ev: &Event, line: &str) -> Result<u64, String> {
+fn print(line: &Line) -> Result<u64, String> {
+    let ev = &line.ev;
     let mut h = DefaultHasher::new();
     (ev.typ, ev.actor, ev.target, ev.consumed.as_slice(), ev.tsumogiri, ev.dora_marker).hash(&mut h);
     match ev.typ {
         "tsumo" => {}
         "start_kyoku" => {
-            let s: Start = serde_json::from_str(line).map_err(|e| format!("{e}: {line}"))?;
+            let s = line.start()?;
             (s.bakaze, s.honba, s.kyotaku, s.oya, s.scores, s.dora_marker).hash(&mut h);
         }
         _ => ev.pai.hash(&mut h),
@@ -142,12 +162,13 @@ struct Seat {
 
 impl Seat {
     /// The seat's own part of one of its lines.
-    fn own(&mut self, ev: &Event, line: &str, seat: usize) -> Result<(), String> {
+    fn own(&mut self, line: &Line, seat: usize) -> Result<(), String> {
+        let ev = &line.ev;
         let mine = ev.actor == Some(seat);
         match ev.typ {
             "start_game" => *self = Seat::default(),
             "start_kyoku" => {
-                let s: Start = serde_json::from_str(line).map_err(|e| format!("{e}: {line}"))?;
+                let s = line.start()?;
                 self.hand.clear();
                 for t in s.tehais.get(seat).ok_or("start_kyoku without the seat's tiles")? {
                     let t = fresh_id(&self.hand, t)?;
@@ -279,18 +300,10 @@ impl Table {
     /// A seat's lines since its last decision: from its last start_game on (if it shows one) in the game it joins or
     /// starts there, each into the game's public part if no seat has shown it before (else checked against it) and into
     /// the seat's own.
-    fn lines<S: AsRef<str>>(&mut self, seat: usize, lines: &[S]) -> Result<(), String> {
-        let evs = lines
-            .iter()
-            .map(|l| serde_json::from_str(l.as_ref()).map_err(|e| format!("{e}: {}", l.as_ref())))
-            .collect::<Result<Vec<Event>, String>>()?;
-        let prints = evs
-            .iter()
-            .zip(lines)
-            .map(|(ev, l)| print(ev, l.as_ref()))
-            .collect::<Result<Vec<_>, String>>()?;
-        let from = evs.iter().rposition(|ev| ev.typ == "start_game").unwrap_or(0);
-        if from > 0 || evs.first().is_some_and(|ev| ev.typ == "start_game") {
+    fn lines(&mut self, seat: usize, lines: &[Line]) -> Result<(), String> {
+        let prints = lines.iter().map(print).collect::<Result<Vec<_>, String>>()?;
+        let from = lines.iter().rposition(|l| l.ev.typ == "start_game").unwrap_or(0);
+        if from > 0 || lines.first().is_some_and(|l| l.ev.typ == "start_game") {
             // the lines before belong to an earlier game
             let mine = &prints[from..];
             if !(self.seen > 0 && mine.len() >= self.seen && mine[..self.seen] == self.prints[..]) {
@@ -304,29 +317,29 @@ impl Table {
             }
             self.seats[seat] = Seat::default();
         }
-        for ((ev, line), p) in evs.iter().zip(lines).zip(prints).skip(from) {
-            let line = line.as_ref();
+        for (line, p) in lines.iter().zip(prints).skip(from) {
             let at = self.seats[seat].seen;
             if at == self.seen {
-                self.absorb(ev, line)?;
+                self.absorb(line)?;
                 self.prints.push(p);
                 self.seen += 1;
             } else if at > self.seen {
                 return Err(format!("seat {seat} shows line {at}, the game has {}", self.seen));
             } else if self.prints[at] != p {
-                return Err(format!("seat {seat}'s line {at} is not the game's: {line}"));
+                return Err(format!("seat {seat}'s line {at} is not the game's: {}", line.ev.typ));
             }
             let s = &mut self.seats[seat];
-            s.own(ev, line, seat)?;
+            s.own(line, seat)?;
             s.seen += 1;
         }
         Ok(())
     }
 
     /// A line into the game's public part.
-    fn absorb(&mut self, ev: &Event, line: &str) -> Result<(), String> {
+    fn absorb(&mut self, line: &Line) -> Result<(), String> {
+        let ev = &line.ev;
         if ev.typ == "start_kyoku" {
-            let s: Start = serde_json::from_str(line).map_err(|e| format!("{e}: {line}"))?;
+            let s = line.start()?;
             let round = ["E", "S", "W", "N"]
                 .iter()
                 .position(|&w| w == s.bakaze)
@@ -346,7 +359,7 @@ impl Table {
         let Some(k) = self.kyoku.as_mut() else {
             return Ok(());
         };
-        let pai = || ev.pai.ok_or_else(|| format!("an event without its tile: {line}"));
+        let pai = || ev.pai.ok_or_else(|| format!("an event without its tile: {}", ev.typ));
         match ev.typ {
             "tsumo" => {
                 self.live = self.live.checked_sub(1).ok_or("a draw from an empty wall")?;
@@ -396,7 +409,7 @@ impl Table {
                 let m = self.melds[a]
                     .iter_mut()
                     .find(|m| m.meld_type == MeldType::Pon && m.tiles[0] / 4 == t / 4)
-                    .ok_or_else(|| format!("a kakan without its pon: {line}"))?;
+                    .ok_or_else(|| String::from("a kakan without its pon"))?;
                 m.meld_type = MeldType::Kakan;
                 let added = fresh_id(&m.tiles, pai()?)?;
                 m.tiles.push(added);
@@ -533,7 +546,7 @@ impl Seats {
     }
 
     /// What `f` makes of the seats, for good if it fails.
-    fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+    pub(super) fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
         self.stopped()?;
         let r = f(self);
         self.broken = r.is_err();
@@ -555,63 +568,81 @@ impl Seats {
         legal: Vec<Action>,
         drawn: Option<u8>,
     ) -> Result<Option<usize>, String> {
-        self.stopped()?;
+        let lines = lines.iter().map(|l| Line::parse(l.as_ref())).collect::<Result<Vec<_>, _>>();
+        self.guarded(|s| {
+            s.feed(game, seat, &lines.map_err(|e| format!("game {game} seat {seat}: {e}"))?)?;
+            s.decide(game, seat, legal, drawn)
+        })
+    }
+
+    /// New events of `seat` in `game` (which begins with them if it is not held).
+    pub(super) fn feed(&mut self, game: i32, seat: usize, lines: &[Line]) -> Result<(), String> {
         if self.open {
             return Err("the last batch has no actions yet (apply)".into());
         }
         if seat >= 4 {
             return Err(format!("seat {seat}"));
         }
-        self.guarded(|s| {
-            let number = s.added;
-            let t = match s.games.entry(game) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let slot = s.free.pop().unwrap_or_else(|| {
-                        s.top += 1;
-                        s.top - 1
-                    });
-                    e.insert(Box::new(Table::new(slot)))
-                }
-            };
-            t.last = s.round;
-            if t.size.is_some() {
-                return Err(format!("game {game} waits for a batch (collect)"));
+        let t = match self.games.entry(game) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let slot = self.free.pop().unwrap_or_else(|| {
+                    self.top += 1;
+                    self.top - 1
+                });
+                e.insert(Box::new(Table::new(slot)))
             }
-            let err = |e: String| format!("game {game} seat {seat}: {e}");
-            t.lines(seat, lines).map_err(err)?;
-            if t.seats[seat].seen != t.seen {
-                return Err(err(format!("its events end at line {} of {}", t.seats[seat].seen, t.seen)));
+        };
+        t.last = self.round;
+        if t.size.is_some() {
+            return Err(format!("game {game} waits for a batch (collect)"));
+        }
+        t.lines(seat, lines).map_err(|e| format!("game {game} seat {seat}: {e}"))
+    }
+
+    /// A decision of `seat` in `game`, whose events are all in (`feed`); as `add`.
+    pub(super) fn decide(
+        &mut self,
+        game: i32,
+        seat: usize,
+        legal: Vec<Action>,
+        drawn: Option<u8>,
+    ) -> Result<Option<usize>, String> {
+        let err = |e: String| format!("game {game} seat {seat}: {e}");
+        let number = self.added;
+        let t = self.games.get_mut(&game).ok_or_else(|| err("no such game".into()))?;
+        t.last = self.round;
+        if t.seats[seat].seen != t.seen {
+            return Err(err(format!("its events end at line {} of {}", t.seats[seat].seen, t.seen)));
+        }
+        if t.kyoku.is_none() || legal.is_empty() {
+            return Err(err("no kyoku or no legal action".into()));
+        }
+        let riichi = t.seats[seat].riichi.take();
+        let hand = &t.seats[seat].hand;
+        let mask = match actions::forced(&legal, riichi, drawn, hand, t.melds[seat].len()) {
+            Ok(Ok(k)) => {
+                self.added += 1;
+                return Ok(Some(k));
             }
-            if t.kyoku.is_none() || legal.is_empty() {
-                return Err(err("no kyoku or no legal action".into()));
-            }
-            let riichi = t.seats[seat].riichi.take();
-            let hand = &t.seats[seat].hand;
-            let mask = match actions::forced(&legal, riichi, drawn, hand, t.melds[seat].len()) {
-                Ok(Ok(k)) => {
-                    s.added += 1;
-                    return Ok(Some(k));
-                }
-                Ok(Err(mask)) => mask,
-                Err(e) => return Err(err(e)),
-            };
-            if t.rows.is_empty() {
-                (t.at, t.drawn) = (t.seen, drawn);
-                s.order.push(game);
-            } else if (t.at, t.drawn) != (t.seen, drawn) || t.rows.iter().any(|r| r.seat == seat) {
-                return Err(err("another decision of the game for the batch is at another point".into()));
-            }
-            t.rows.push(Pending {
-                seat,
-                legal,
-                mask,
-                drawn,
-                number,
-            });
-            s.added += 1;
-            Ok(None)
-        })
+            Ok(Err(mask)) => mask,
+            Err(e) => return Err(err(e)),
+        };
+        if t.rows.is_empty() {
+            (t.at, t.drawn) = (t.seen, drawn);
+            self.order.push(game);
+        } else if (t.at, t.drawn) != (t.seen, drawn) || t.rows.iter().any(|r| r.seat == seat) {
+            return Err(err("another decision of the game for the batch is at another point".into()));
+        }
+        t.rows.push(Pending {
+            seat,
+            legal,
+            mask,
+            drawn,
+            number,
+        });
+        self.added += 1;
+        Ok(None)
     }
 
     /// Write the decisions waiting for the batch to the buffer at `base`, laid out by `layout`: as many games as it has

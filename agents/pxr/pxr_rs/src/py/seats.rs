@@ -4,27 +4,12 @@ use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::PyTuple;
-use riichienv_core::action::{Action, ActionType};
+use pyo3::types::{PyBytes, PyTuple};
+use riichienv_core::action::Action;
 
 use super::engine::{self as h, Got, Room};
+use crate::play::poll::{FIELDS, Poll, TYPES};
 use crate::play::seats::Seats as Games;
-
-/// riichienv's action types by their numbers.
-const TYPES: [ActionType; 12] = [
-    ActionType::Discard,
-    ActionType::Chi,
-    ActionType::Pon,
-    ActionType::Daiminkan,
-    ActionType::Ron,
-    ActionType::Riichi,
-    ActionType::Tsumo,
-    ActionType::Pass,
-    ActionType::Ankan,
-    ActionType::Kakan,
-    ActionType::KyushuKyuhai,
-    ActionType::Kita,
-];
 
 /// A legal action of `seat`: a riichienv `Action`, or its (action type, tile, consumed tiles).
 fn action(a: &Bound<'_, PyAny>, seat: u8) -> PyResult<Action> {
@@ -78,6 +63,22 @@ impl Seats {
             .add(game, usize::from(seat), &events, legal, drawn)
             .map_err(PyRuntimeError::new_err)?;
         Ok(k.map_or(-1, |k| k as i64))
+    }
+
+    /// The poll's arrays that `observe` takes, in order: (name, numpy type).
+    #[staticmethod]
+    fn poll_fields() -> Vec<(&'static str, &'static str)> {
+        FIELDS.to_vec()
+    }
+
+    /// A whole VecEnv poll (`poll_fields` as little-endian bytes) instead of `add` per decision: int32 pairs, per
+    /// controlled decision row its number in the poll and the place in its legal list of a move without a choice (-1:
+    /// a row of the next batch; `apply` numbers the decisions in this order).
+    fn observe<'py>(&mut self, py: Python<'py>, arrays: Vec<Bound<'py, PyBytes>>) -> PyResult<Bound<'py, PyBytes>> {
+        let p = Poll::new(arrays.iter().map(|a| a.as_bytes()).collect()).map_err(PyValueError::new_err)?;
+        let out = py.detach(|| self.0.observe(&p)).map_err(PyRuntimeError::new_err)?;
+        let bytes: Vec<u8> = out.iter().flat_map(|&(i, k)| [i.to_le_bytes(), k.to_le_bytes()]).flatten().collect();
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Write the decisions waiting for the batch into `buffer` (laid out as `Engine.table(room)`), as many games as it

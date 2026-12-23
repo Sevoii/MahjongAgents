@@ -31,6 +31,8 @@ from mjagents_pxr.play.engine import Buffers, Counts
 class Seats:
     """Decisions of seats played elsewhere, their batch and their actions."""
 
+    FIELDS = pxr_rs.Seats.poll_fields()                 # the poll's arrays that `observe` takes: (name, numpy type)
+
     def __init__(self, slots: int, threads: int = 1, slot0: int = 0, evict: int = 500) -> None:
         """slots: the games held at once at first (their carried states in slots slot0 .. slot0 + slots; more take
         the next numbers, `top`); threads: write the batch (1: on the caller's thread); evict: the rounds without a
@@ -45,6 +47,12 @@ class Seats:
         the round's decisions are numbered in this order.  After an error here or in `collect` or `apply` the seats stay
         stopped."""
         return self._s.add(game, seat, list(events), list(legal), drawn)
+
+    def observe(self, arrays: Sequence[bytes]) -> tuple[np.ndarray, np.ndarray]:
+        """A whole VecEnv poll (FIELDS as little-endian bytes) instead of `add` per decision: the controlled decision
+        rows and, per row, the place in its legal list of a move without a choice (-1: a row of a batch)."""
+        r = np.frombuffer(self._s.observe(list(arrays)), "<i4").reshape(-1, 2).astype(np.int64)
+        return r[:, 0], r[:, 1]
 
     def collect(self, buf: Buffers) -> Counts | None:
         """Write the decisions waiting for a batch into buf (as many games as it has room for); None when none is

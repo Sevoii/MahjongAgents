@@ -60,6 +60,20 @@ Not ported: upstream's self-play engine (`pxr_rs.Engine`, which needed yamawake'
   It is skipped when the weights are missing. The Rust tests pin `rules::shanten` to riichienv's
   `calc_shanten_from_counts`.
 
+## Speed
+
+Complete self-play games on an RTX 3060 and a Ryzen 7 5700X, 1,024 games at once in two pools (`lanes`): 11.0 games/s,
+13.3 while the GPU holds its full clock.
+
+    python mjagents/bench/bench_agents.py pxr --games 1024 --slots 1024 --lanes 2 --threads 8 --warmup 64
+
+* `Seats.observe` (`pxr_rs/src/play/poll.rs`) reads the poll's arrays, about 4 us a decision; as mjai lines
+  (`make_agent(json=True)`, the reference) it takes about 40. Both give the same batches byte for byte.
+* `submit` / `act` / `lane`: one pool's games are stepped and encoded while the GPU works on the other's.
+* Micro-batches of several sizes (`SMALL`, `SMALL_EVENTS` in `vecenv.py`), so that a batch's last rows do not cost a full one.
+* The GPU is the limit, about 110 us a decision; the four main blocks take nearly half.
+* The driver lowers the GPU's clock (1,960 to 780 MHz) when the load looks light to it, which more than halves the speed.
+
 ## CUDA kernels
 
 On a CUDA GPU of compute capability 8.0 or more, pxr compiles its own kernels (`accel/cuda/*.cu`) with `nvcc` on the
