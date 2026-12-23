@@ -59,13 +59,14 @@ import torch
 from torch import nn
 
 from . import pick as P
-from .graph_runner import GraphRunner
+from .graph_runner import CompiledForward, GraphRunner, compile_options
 from ._tokens import TOKEN_FIELDS, collate_packed, collate_pretrain
 from .model import actions as A
 from .model.config import ModelConfig, preset
 from .model.kv_cache import KVCache, PackedPlan
 from .model.stage import TOKEN_SECTIONS, HostStage
 from .model.model import MahjongModel
+from .model.packed import PackedNet
 from safetensors.torch import load_file
 
 DEFAULT_MAX_LEN = 2048
@@ -175,7 +176,8 @@ class LiveFeed:
         if self.live is None:
             import riichienv_ext as X
             kw = {} if self.fmt == "game" else {"format": self.fmt}
-            self.live = X.LiveTokenizer(len(poll["new_game"]), aux=self.aux, rule_flags=self.rule_flags, **kw)
+            self.live = X.LiveTokenizer(len(poll["new_game"]), aux=self.aux, rule_flags=self.rule_flags,
+                                        omniscient=False, **kw)
         self.pos = self.live.observe(poll)
         self._poll_id, self._open = poll, True
         return self.pos
@@ -220,14 +222,20 @@ class ModelAgent:
     kv_cache     reuse attention for dense eager inference: only the unprocessed suffix of every stream is run, the suffixes
                  of up to ``batch_size`` streams and ``max_tokens`` tokens (default 16 x batch_size) packed into one
                  sequence without padding.
-    compile      wrap the model in ``torch.compile`` (dynamic shapes; off by default, mainly useful on CUDA).
+    compile      run the model through ``torch.compile`` (off by default): True, the name of a backend, or a dict of its
+                 keywords, e.g. ``{"mode": "max-autotune-no-cudagraphs"}``. With kv_cache it applies to the static-shape
+                 forward (needs ``graphs``): every batch shape is compiled when it first comes up (some seconds to a
+                 minute each, ~15 shapes in a 256-game run), or all at once with ``{"dynamic": true}``. The default
+                 backend needs Triton on CUDA (Linux).
     fast         round format + kv_cache: batched Rust export and device-side sampling (default); False runs the
                  per-row reference path (``tokens()`` per decision, ``collate_packed``), which picks identically.
     graphs       fast path forward: "cuda" = static-shape forward + pick replayed as CUDA graphs (``graph_runner``),
-                 "static" = the same static shapes run eagerly (CPU tests, graph reference), None = variable-shape
+                 "static" = the same static shapes run one by one (CPU tests, graph reference), None = variable-shape
                  ``PackedPlan`` forward; "auto" = "cuda" on a CUDA device with kv_cache + fast, else None. A round longer
                  than ``cache_len`` positions falls back to the variable path for its streams. ``graph_rows`` is the
                  query slots (tokens) per attention row.
+    packed       the static-shape forward runs ``model.packed.PackedNet`` (same function, fewer small operations; not for
+                 bf16); False: the modules of ``MahjongModel``.
     """
 
     needs_omniscient = True
@@ -236,9 +244,10 @@ class ModelAgent:
 
     def __init__(self, checkpoint, device: Optional[str] = None, greedy: bool = True, temperature: Optional[float] = None,
                  batch_size: int = 64, amp: Optional[str] = "fp16", controlled=None, seed: int = 0,
-                 max_len: Optional[int] = None, compile: bool = False, skip_forced: bool = True, name: str = "ours",
+                 max_len: Optional[int] = None, compile=False, skip_forced: bool = True, name: str = "ours",
                  kv_cache: bool = False, max_tokens: Optional[int] = None, fast: bool = True,
-                 graphs: Optional[str] = "auto", cache_len: int = 192, graph_rows: int = 8):
+                 graphs: Optional[str] = "auto", cache_len: int = 192, graph_rows: int = 8,
+                 packed: bool = True):
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.model, self.mcfg, self.raw_config = self.loader(checkpoint, self.device)
         self.round = self.mcfg.format == "round"
@@ -260,8 +269,9 @@ class ModelAgent:
         self.controlled = controlled
         self.skip_forced = skip_forced
         self.max_len = int(max_len or self.raw_config.get("data", {}).get("max_len", DEFAULT_MAX_LEN))
-        if kv_cache and (compile or self.mcfg.moe):
-            raise ValueError("KV caching requires a dense checkpoint and eager inference")
+        if kv_cache and self.mcfg.moe:
+            raise ValueError("KV caching requires a dense checkpoint")
+        compiling = compile_options(compile)
         if max_tokens is not None and max_tokens < 1:
             raise ValueError("max_tokens must be >= 1")
         self.max_tokens = int(16 * self.batch_size if max_tokens is None else max_tokens)  # suffix tokens per packed forward (kv_cache)
@@ -272,9 +282,11 @@ class ModelAgent:
         # fast path, per stream id = game * 4 + seat: round start of the cached positions (-1: nothing cached), their
         # number, and the cache row (-1: none yet)
         if graphs == "auto":
-            graphs = "cuda" if self.device.type == "cuda" and self.fast else None
+            graphs = None if not self.fast else "cuda" if self.device.type == "cuda" else "static" if compiling is not None else None
         if graphs not in (None, "cuda", "static") or (graphs and not self.fast):
             raise ValueError(f"graphs={graphs!r} needs the fast path (round format, kv_cache) and must be None, 'cuda' or 'static'")
+        if kv_cache and compiling is not None and not graphs:
+            raise ValueError("compile with kv_cache needs the static-shape forward (fast=True, graphs 'cuda' or 'static')")
         self.graphs, self.cache_len, self.graph_rows = graphs, int(cache_len), int(graph_rows)
         # bf16 / fp16 autocast re-casts every fp32 Linear weight on every forward (about 1 ms of a self-play poll on the
         # GPU): the fast path runs a copy whose Linear weights are in the autocast dtype already (the same rounding, so
@@ -285,15 +297,27 @@ class ModelAgent:
             for m in self._shadow.modules():
                 if isinstance(m, nn.Linear):
                     m.to(self.amp_dtype)
+        # the static-shape forward runs the folded network (model/packed.py) where it applies; bf16 is too coarse for its
+        # residual stream
+        self._packed = None
+        if graphs and packed and self.amp_dtype != torch.bfloat16 and PackedNet.supports(self.mcfg):
+            self._packed = PackedNet(self.model, self.amp_dtype or torch.float32)
         self._kv = _KVState(self._kv_cache, 1 if graphs else 0) if self.fast else None   # graph cache (row 0 = scratch) / variable cache
         self._kv_big = _KVState(KVCache(self.model.backbone.n_layers)) if graphs else None  # rounds longer than cache_len
         self._runner = None
         self._stage = None
-        self._fwd = torch.compile(self.model, dynamic=True) if compile else self.model
+        self._fwd, self._compiled = self.model, None
+        if compiling is not None:
+            if graphs:
+                self._compiled = CompiledForward(self.static_model, compiling)      # shared by all lanes
+            else:
+                self._fwd = torch.compile(self.model, **{"dynamic": True, **compiling})
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.feed = LiveFeed(fmt=self.mcfg.format)
         self._track_rows = False  # subclasses: tag every model sample with its poll row (``dec_row``)
         self._want_logp = False   # subclasses: ``_store_logp`` wants behaviour log-probs of the picked rows
+        self._lanes = {}
+        self._begun = None        # (poll, answers so far, how to finish them) of ``submit``
         self.stats = {"decisions": 0, "forced": 0, "model_rows": 0, "forward_batches": 0, "kan_select": 0,
                       "t_tokens": 0.0, "t_model": 0.0, "t_total": 0.0}
 
@@ -305,6 +329,7 @@ class ModelAgent:
     def reset(self) -> None:
         """Forget all stream state (live tokenizer, KV cache): the next poll may come from a different ``VecEnv``."""
         self.feed = LiveFeed(fmt=self.mcfg.format)
+        self._begun = None
         self._kv_rows.clear()
         self._kv_valid.clear()
         for st in (self._kv, self._kv_big):
@@ -316,6 +341,11 @@ class ModelAgent:
         """The module the fast path runs: ``self.model`` or its shadow copy with bf16 / fp16 Linear weights (see ``refresh_inference_model``)."""
         return self._shadow if self._shadow is not None else self.model
 
+    @property
+    def static_model(self):
+        """What the static-shape forward (``graph_runner``) runs: the folded ``PackedNet``, or ``infer_model``."""
+        return self._packed if self._packed is not None else self.infer_model
+
     @torch.no_grad()
     def refresh_inference_model(self) -> None:
         """Copy the weights of ``self.model`` into the shadow copy in place (CUDA graphs keep their addresses). Call after
@@ -323,6 +353,8 @@ class ModelAgent:
         if self._shadow is not None:
             for ps, pm in zip(self._shadow.parameters(), self.model.parameters(), strict=True):
                 ps.copy_(pm)
+        if self._packed is not None:
+            self._packed.refresh(self.model)
 
     def invalidate_cache(self) -> None:
         """Forget which positions of every stream are cached (the next decision of each stream recomputes its round)."""
@@ -330,13 +362,53 @@ class ModelAgent:
         for st in (self._kv, self._kv_big):
             if st is not None:
                 st.invalidate()
+        for a in self._lanes.values():
+            a.invalidate_cache()
+
+    def lane(self, k):
+        """The agent of pool ``k`` of the games (0: this one), for several ``VecEnv``s that take turns: same weights and
+        settings, its own streams, KV cache, graphs and sampling. See ``submit``."""
+        if k == 0:
+            return self
+        if not self.fast:
+            raise ValueError("lanes need the fast path (round format, kv_cache)")
+        if k not in self._lanes:
+            a = self._lanes[k] = copy.copy(self)
+            a._lanes, a._begun, a._runner, a._stage = {}, None, None, None
+            a._kv_rows, a._kv_valid = {}, {}
+            a.feed = LiveFeed(fmt=self.mcfg.format)
+            a._kv_cache = KVCache(self.model.backbone.n_layers)
+            a._kv = _KVState(a._kv_cache, 1 if self.graphs else 0)
+            a._kv_big = _KVState(KVCache(self.model.backbone.n_layers)) if self.graphs else None
+            a.gen = torch.Generator(device="cpu").manual_seed(self.gen.initial_seed() + k)
+            a.stats = {n: type(v)() for n, v in self.stats.items()}
+        return self._lanes[k]
 
     def commit(self, actions) -> None:
         """Tell the live tokenizer the merged answers of this poll (the array passed to ``VecEnv.step``)."""
         self.feed.commit(actions)
 
+    def submit(self, poll) -> None:
+        """Start on `poll` without waiting for the GPU (with ``graphs``; a round beyond ``cache_len`` still waits);
+        ``act`` with the same poll finishes it."""
+        self._begun = (poll, *self._begin(poll))
+
     def act(self, poll) -> np.ndarray:
+        t0 = time.perf_counter()
+        begun, self._begun = self._begun, None
+        out, finish = begun[1:] if begun is not None and begun[0] is poll else self._begin(poll)
+        t1 = time.perf_counter()
+        if finish is not None:
+            finish()
+        t2 = time.perf_counter()
+        self.stats["t_model"] += t2 - t1
+        self.stats["t_total"] += t2 - t1
+        return out
+
+    def _begin(self, poll):
+        """(answers, function that fills in those still being computed, or None)."""
         t_all = time.perf_counter()
+        finish = None
         new_poll = self.feed._poll_id is not poll
         pos = self.feed.observe(poll)
         if new_poll and self._kv_cache is not None:
@@ -354,7 +426,7 @@ class ModelAgent:
         n = int(poll["n_decisions"])
         out = np.full(n, -1, np.int16)
         if n == 0:
-            return out
+            return out, None
         gi, se = poll["game_idx"], poll["seat"]
         ctrl = self.controlled(poll) if callable(self.controlled) else self.controlled
         sel = np.ones(n, bool) if ctrl is None else np.asarray(ctrl, bool)[gi, se]
@@ -375,7 +447,10 @@ class ModelAgent:
             # one uniform per (row, head) in poll order: the draws belong to the rows, not to how they are batched
             u = None if self.greedy or not self.round else torch.rand(len(todo), 5, generator=self.gen).numpy()
             if self.fast:
-                out[todo] = self._decide_round_cached(poll, pos, todo, m_t, ks_t, leg, u)
+                picks = self._decide_round_cached(poll, pos, todo, m_t, ks_t, leg, u)
+
+                def finish():
+                    out[todo] = picks()
             else:
                 t0 = time.perf_counter()
                 samples = []
@@ -404,7 +479,7 @@ class ModelAgent:
             self.stats["model_rows"] += len(todo)
             self.stats["kan_select"] += int(ksel[todo].sum())
         self.stats["t_total"] += time.perf_counter() - t_all
-        return out
+        return out, finish
 
     @staticmethod
     def _game_sample(tok, pos):
@@ -528,7 +603,8 @@ class ModelAgent:
             self._kv.invalidate()
             self._kv.next = 1
             self._kv.row[:] = -1
-            self._runner = GraphRunner(self, self._stage, cache, S=self.graph_rows, cuda_graph=self.graphs == "cuda")
+            self._runner = GraphRunner(self, self._stage, cache, S=self.graph_rows, cuda_graph=self.graphs == "cuda",
+                                       compiled=self._compiled)
 
     def _decide_round_cached(self, poll, pos, todo, masks, ks, leg, u):
         """Answers of the model rows `todo` of a poll (round format, KV cache): the unprocessed suffix of every stream is
@@ -536,7 +612,8 @@ class ModelAgent:
         and sampling uniforms), which is uploaded with one copy; the heads are picked on the device and come back as one
         array. ``masks`` / ``ks`` / ``leg`` / ``u`` are the todo rows' (uint64 mask, kan-select, head legality, uniforms
         [B, 5] or None). With ``graphs`` the forward is the static-shape one of ``graph_runner`` (CUDA graph), except for
-        streams whose round no longer fits the fixed cache (variable-shape forward on a second cache)."""
+        streams whose round no longer fits the fixed cache (variable-shape forward on a second cache). Returns a function
+        that waits for the answers."""
         t0 = time.perf_counter()
         live = self.feed.live
         g = np.ascontiguousarray(poll["game_idx"][todo], np.int32)
@@ -557,6 +634,7 @@ class ModelAgent:
         dec = {"mask": masks.astype(np.int64), "turn_m": leg["turn"], "disc_m": leg["disc"], "resp_m": leg["resp"],
                "ks": ks.astype(np.int64)}
         self.stats["t_tokens"] += time.perf_counter() - t0
+        waits = []
         for state, sel, graphed in parts:
             idx = np.flatnonzero(sel)
             if not len(idx):
@@ -573,13 +651,18 @@ class ModelAgent:
                 d = {k: v[w] for k, v in dec.items()}
                 uc = None if u is None else u[w]
                 if graphed:
-                    res[w] = self._runner.run(live, g[w], s[w], shift[w], start, lens, row, d, uc)
+                    waits.append((w, self._runner.run(live, g[w], s[w], shift[w], start, lens, row, d, uc)))
                 else:
                     res[w] = self._run_variable(state, live, g[w], s[w], shift[w], start, lens, row, d, uc)
                 state.commit(sid[w], shift[w], stop[w] - ks[w])  # a kan-select row ends with a tentative token: do not keep it
                 self.stats["forward_batches"] += 1
                 self.stats["t_model"] += time.perf_counter() - t0
-        return self._finish_picks(res, todo)
+
+        def finish():
+            for w, wait in waits:
+                res[w] = wait()
+            return self._finish_picks(res, todo)
+        return finish
 
     def _finish_picks(self, res, todo):
         act, lp, used, ent = P.unpack(res, self._want_logp)

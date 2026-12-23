@@ -340,9 +340,9 @@ REVEAL / URA none. Player-view dora/aka features are zero in the omniscient view
 
 ### Live play: `LiveTokenizer` (VecEnv adapter)
 
-`X.LiveTokenizer(n_games, aux=False)` drives one player tokenizer per (game, seat) plus one omniscient tokenizer per
-game from `VecEnv.poll(omniscient=True)` (the omniscient stream feeds all five tokenizers; `poll()` without
-`omniscient=True` is rejected). Protocol, one cycle:
+`X.LiveTokenizer(n_games, aux=False, omniscient=True)` drives one player tokenizer per (game, seat) plus one omniscient
+tokenizer per game (not with `omniscient=False`, which saves a fifth of the work) from `VecEnv.poll(omniscient=True)`
+(the omniscient stream feeds all five tokenizers; `poll()` without `omniscient=True` is rejected). Protocol, one cycle:
 
 ```python
 p = env.poll(omniscient=True)

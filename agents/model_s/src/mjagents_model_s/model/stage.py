@@ -3,8 +3,8 @@
 
 ``begin(nbytes)`` starts a new batch, ``put(nbytes)`` hands out the next 16-byte-aligned section (write it through
 ``np_view``), ``upload()`` copies everything to a persistent device buffer (asynchronously from pinned memory), and
-``dev_view`` reads a section back as a typed device tensor. The next ``begin`` may overwrite the host buffer as soon as the
-previous upload has completed: the self-play loop synchronises on the picked actions of every poll, which orders it.
+``dev_view`` reads a section back as a typed device tensor. The next ``begin`` moves on to another
+host buffer, waiting if that one's last upload is still pending, so several batches can be in flight.
 On CPU the "device" buffer is the host buffer itself.
 """
 import numpy as np
@@ -30,17 +30,30 @@ class HostStage:
         self.generation = -1  # bumped when the buffers are reallocated (device addresses change)
         self._grow(capacity)
 
+    @torch.inference_mode(False)    # ordinary tensors, whoever asks: torch.compile takes views of them
     def _grow(self, cap):
         self.cap = cap
         self.generation += 1
-        self.host = torch.empty(cap, dtype=torch.uint8, pin_memory=self.pin)
-        self.np = self.host.numpy()
+        if self.pin and self.generation:
+            torch.cuda.synchronize()    # work in flight may still read the old device buffer
+        # host buffers take turns, so a batch can be written while earlier uploads are still pending: [buffer, last upload]
+        self.hosts = [[torch.empty(cap, dtype=torch.uint8, pin_memory=self.pin), None] for _ in range(4 if self.pin else 1)]
+        self._use(0)
         self.dev = torch.empty(cap, dtype=torch.uint8, device=self.device) if self.pin else self.host
+
+    def _use(self, i):
+        self.turn = i
+        self.host, done = self.hosts[i]
+        if done is not None:
+            done.synchronize()
+        self.np = self.host.numpy()
 
     def begin(self, nbytes):
         """New batch of at most `nbytes` (sections' alignment padding excluded: add 16 per section)."""
         if nbytes > self.cap:
             self._grow(max(nbytes, 2 * self.cap))
+        else:
+            self._use((self.turn + 1) % len(self.hosts))
         self.used = 0
 
     def put(self, nbytes):
@@ -58,6 +71,8 @@ class HostStage:
         n = _ceil(self.used)
         if self.pin:
             self.dev[:n].copy_(self.host[:n], non_blocking=True)
+            done = self.hosts[self.turn][1] = torch.cuda.Event()
+            done.record()
         return self.dev
 
     def dev_view(self, off, dtype, shape):

@@ -448,18 +448,77 @@ pub struct Dec {
     pub target: u8,
     pub mask: u64,
     pub kan_select: bool,
-    pub weight: u8,
-    pub class: u8,
+    /// class bits, all but NEAR_TENPAI (see [`Dec::graded`])
+    class: u8,
+    /// the caller's weight hint
+    extra_weight: u8,
     pub opp_tenpai: [u8; 3],
     /// wait sets of the three opponents (relative order), bit i = tile type i
     pub waits: [u64; 3],
-    pub shanten: i8,
+    /// hand (tile types, number of melds) whose shanten number grades the decision, and whether it is a discard
+    hand: Option<(shanten::Counts, u8, bool)>,
     pub outcome: u8,
+}
+
+/// What [`Dec::graded`] works out.
+#[derive(Clone, Copy, Debug)]
+pub struct Grade {
+    pub class: u8,
+    pub weight: u8,
+    pub shanten: i8,
+}
+
+impl Dec {
+    /// Class bits, weight and shanten number of the decision. The shanten search costs more than everything else the
+    /// tokenizer does and live play never asks for its result, so it runs here and not when the decision is recorded.
+    pub fn graded(&self) -> Grade {
+        let (mut class, mut shanten) = (self.class, 0);
+        if let Some((counts, n_melds, discard)) = &self.hand {
+            shanten = shanten::shanten(counts, *n_melds as usize) as i8;
+            if *discard && shanten <= 1 {
+                class |= dec_class::NEAR_TENPAI;
+            }
+        }
+        let weight = if class & dec_class::FORCED != 0 { 0 } else { (if class != 0 { 2 } else { 1 }).max(self.extra_weight) };
+        Grade { class, weight, shanten }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // private state
 // ---------------------------------------------------------------------------------------------------------
+
+/// A few values stored in place (a round's melds and dora indicators), so that following a round touches no other memory.
+#[derive(Clone, Copy, Debug)]
+struct Few<T, const N: usize> {
+    n: u8,
+    v: [T; N],
+}
+
+impl<T: Copy, const N: usize> Few<T, N> {
+    fn new(fill: T) -> Self {
+        Few { n: 0, v: [fill; N] }
+    }
+    fn push(&mut self, x: T) -> Res {
+        let Some(slot) = self.v.get_mut(self.n as usize) else { return err(format!("more than {N} melds or dora indicators")) };
+        *slot = x;
+        self.n += 1;
+        Ok(())
+    }
+}
+
+impl<T, const N: usize> std::ops::Deref for Few<T, N> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.v[..self.n as usize]
+    }
+}
+
+impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.v[..self.n as usize]
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Meld {
@@ -509,7 +568,7 @@ struct RevealJob {
     ura: [u8; 5],
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct Round {
     active: bool,
     bakaze: u8,
@@ -519,8 +578,8 @@ struct Round {
     /// seat that was East in the first round (derived from this round's dealer and number)
     first_dealer: u8,
     round_idx: u8,
-    hands: Vec<[u8; HAND_N]>,
-    melds: [Vec<Meld>; 4],
+    hands: [[u8; HAND_N]; 4],
+    melds: [Few<Meld, 4>; 4],
     draws: u32,
     own_draws: [u32; 4],
     nagashi_ok: [bool; 4],
@@ -539,7 +598,7 @@ struct Round {
     last_core_actor: u8,
     rinshan_for: Option<u8>,
     kan_ctx: Option<u8>, // winning tile of a pending robbable kan
-    dora: Vec<u8>,
+    dora: Few<u8, 8>,
     ron_choices: u8,
     ron_legal: u8,
     /// the last discard was a riichi declaration
@@ -550,6 +609,48 @@ struct Round {
     outcomes: Vec<OutcomeRec>,
     dec_start: usize,
     round_start_tok: usize,
+}
+
+impl Default for Round {
+    fn default() -> Self {
+        Round {
+            active: false,
+            bakaze: 0,
+            kyoku: 0,
+            honba: 0,
+            oya: 0,
+            first_dealer: 0,
+            round_idx: 0,
+            hands: [[0; HAND_N]; 4],
+            melds: [Few::new(Meld { kind: 0, tiles: [NONE; 4] }); 4],
+            draws: 0,
+            own_draws: [0; 4],
+            nagashi_ok: [false; 4],
+            riichi_declared: [false; 4],
+            riichi_accepted: [false; 4],
+            n_riichi: 0,
+            kans: [0; 4],
+            n_discards: 0,
+            first_discards: [0; 4],
+            any_call: false,
+            last_discard: None,
+            last_ty: 0,
+            last_actor: 0,
+            last_core_ty: 0,
+            last_core_actor: 0,
+            rinshan_for: None,
+            kan_ctx: None,
+            dora: Few::new(NONE),
+            ron_choices: 0,
+            ron_legal: 0,
+            last_discard_riichi: false,
+            win_pass: None,
+            pending_draw: [None; 4],
+            outcomes: Vec::new(),
+            dec_start: 0,
+            round_start_tok: 0,
+        }
+    }
 }
 
 /// Streaming tokenizer for one view. See the module docs.
@@ -600,6 +701,36 @@ impl Tokenizer {
             n_events: 0,
             n_dec_seen: 0,
         }
+    }
+
+    /// Start over with an empty sequence, keeping the allocated memory.
+    pub fn reset(&mut self) {
+        let Tokenizer { toks, hands4, ev_count, decs, round_starts, ryuuiisou, reveals, .. } = self;
+        toks.clear();
+        hands4.clear();
+        ev_count.clear();
+        decs.clear();
+        round_starts.clear();
+        ryuuiisou.clear();
+        reveals.clear();
+        *self = Tokenizer {
+            cfg: self.cfg.clone(),
+            toks: std::mem::take(&mut self.toks),
+            hands4: std::mem::take(&mut self.hands4),
+            ev_count: std::mem::take(&mut self.ev_count),
+            decs: std::mem::take(&mut self.decs),
+            round_starts: std::mem::take(&mut self.round_starts),
+            ryuuiisou: std::mem::take(&mut self.ryuuiisou),
+            r: Round::default(),
+            scores: [0; 4],
+            kyotaku: 0,
+            started: false,
+            ended: false,
+            pending: None,
+            reveals: std::mem::take(&mut self.reveals),
+            n_events: 0,
+            n_dec_seen: 0,
+        };
     }
 
     pub fn config(&self) -> &Config {
@@ -734,10 +865,10 @@ impl Tokenizer {
     fn dora_counts(&self, seat: u8) -> (u32, u32) {
         let h = &self.r.hands[seat as usize];
         let mut dora = 0u32;
-        for &ind in &self.r.dora {
+        for &ind in self.r.dora.iter() {
             let d = dora_of(ind) as usize;
             dora += h[d] as u32;
-            for m in &self.r.melds[seat as usize] {
+            for m in self.r.melds[seat as usize].iter() {
                 for &t in m.tiles.iter().filter(|&&t| t != NONE) {
                     if tile37_type(t) as usize == d {
                         dora += 1;
@@ -746,7 +877,7 @@ impl Tokenizer {
             }
         }
         let mut aka = (h[34] + h[35] + h[36]) as u32;
-        for m in &self.r.melds[seat as usize] {
+        for m in self.r.melds[seat as usize].iter() {
             aka += m.tiles.iter().filter(|&&t| t >= 34 && t != NONE).count() as u32;
         }
         (dora, aka)
@@ -792,8 +923,8 @@ impl Tokenizer {
         t.round_idx = self.r.round_idx;
         t.turn = if t.kind == kind::GAME_START || t.kind == kind::GAME_END { 0 } else { self.turn_value() };
         if let Some(n) = num {
-            for i in 0..NUM_F {
-                t.numeric[i] = f16_bits(n[i]);
+            for (h, &x) in t.numeric.iter_mut().zip(&n) {
+                *h = if x.to_bits() == 0 { 0 } else { f16_bits(x) }; // most features of most tokens are 0
             }
         }
         match self.cfg.view {
@@ -888,7 +1019,7 @@ impl Tokenizer {
             EV_REACH => self.on_reach(ev)?,
             EV_REACH_ACCEPTED => self.on_reach_accepted(ev)?,
             EV_CHI | EV_PON | EV_DAIMINKAN | EV_KAKAN | EV_ANKAN => self.on_call(ev)?,
-            EV_DORA => self.on_dora(ev),
+            EV_DORA => self.on_dora(ev)?,
             EV_HORA => {
                 let Aux::Outcome(o) = aux else { return err("hora needs an outcome row") };
                 self.on_hora(ev, o)?;
@@ -946,7 +1077,7 @@ impl Tokenizer {
         if !self.reveals.is_empty() {
             self.flush_reveals();
         }
-        let mut r = Round { active: true, hands: vec![[0u8; HAND_N]; 4], ..Default::default() };
+        let mut r = Round { active: true, ..Default::default() };
         r.bakaze = k.bakaze;
         r.kyoku = k.kyoku;
         r.honba = k.honba;
@@ -964,7 +1095,7 @@ impl Tokenizer {
         r.last_ty = EV_START_KYOKU;
         r.last_actor = NONE;
         r.last_core_actor = NONE;
-        r.dora = vec![k.dora_marker];
+        r.dora.push(k.dora_marker)?;
         r.dec_start = self.decs.len();
         self.scores = k.scores;
         self.kyotaku = k.kyotaku as i32;
@@ -1185,11 +1316,12 @@ impl Tokenizer {
         Ok(())
     }
 
-    fn on_dora(&mut self, ev: &EventRow) {
-        self.r.dora.push(ev.pai);
+    fn on_dora(&mut self, ev: &EventRow) -> Res {
+        self.r.dora.push(ev.pai)?;
         let mut t = Token::new(kind::DORA);
         t.tile = ev.pai;
         self.emit_inround(t);
+        Ok(())
     }
 
     fn on_call(&mut self, ev: &EventRow) -> Res {
@@ -1221,7 +1353,7 @@ impl Tokenizer {
                 meld_tiles = sorted4(&cons);
                 let mut all = cons.clone();
                 all.push(ev.pai);
-                self.r.melds[au].push(Meld { kind: call, tiles: sorted4(&all) });
+                self.r.melds[au].push(Meld { kind: call, tiles: sorted4(&all) })?;
                 if ev.ty == EV_DAIMINKAN {
                     self.r.kans[au] += 1;
                     self.r.rinshan_for = Some(a);
@@ -1244,7 +1376,7 @@ impl Tokenizer {
                 let nm = Meld { kind: sub::C_KAKAN, tiles: sorted4(&all) };
                 match slot {
                     Some(i) => self.r.melds[au][i] = nm,
-                    None => self.r.melds[au].push(nm),
+                    None => self.r.melds[au].push(nm)?,
                 }
                 self.r.kans[au] += 1;
                 self.r.rinshan_for = Some(a);
@@ -1260,7 +1392,7 @@ impl Tokenizer {
                 call = sub::C_ANKAN;
                 tile = tile37_type(cons[0]);
                 meld_tiles = sorted4(&cons);
-                self.r.melds[au].push(Meld { kind: sub::C_ANKAN, tiles: sorted4(&cons) });
+                self.r.melds[au].push(Meld { kind: sub::C_ANKAN, tiles: sorted4(&cons) })?;
                 self.r.kans[au] += 1;
                 self.r.rinshan_for = Some(a);
                 self.r.kan_ctx = Some(tile);
@@ -1857,11 +1989,7 @@ impl Tokenizer {
         };
         let discard = !a.kan_select && mask & ((1 << 37) - 1) != 0 && !in_riichi(me);
         let response = self.r.last_core_actor != a.seat && self.r.last_core_ty == EV_DAHAI;
-        let shanten = if self.cfg.aux || discard {
-            shanten::shanten(&counts34(&self.r.hands[me]), self.r.melds[me].len()) as i8
-        } else {
-            0
-        };
+        let hand = (self.cfg.aux || discard).then(|| (counts34(&self.r.hands[me]), self.r.melds[me].len() as u8, discard));
         let mut class = 0;
         // all-last: the last regular round of the game type (S4 hanchan, E4 tonpuusen) and later
         let last_wind = if self.cfg.tonpuusen { 0 } else { 1 };
@@ -1871,28 +1999,22 @@ impl Tokenizer {
             (!a.kan_select && response && mask & (0x1f << 38) != 0, CALL),
             (!a.kan_select && mask & (1 << 37) != 0, RIICHI),
             (discard && (0..4).any(|seat| seat != me && in_riichi(seat)), PUSH_FOLD),
-            (discard && shanten <= 1, NEAR_TENPAI),
             (a.extra_weight > 0, EXTRA),
         ] {
             if applies {
                 class |= bit;
             }
         }
-        let weight = if class & FORCED != 0 {
-            0
-        } else {
-            (if class != 0 { 2 } else { 1 }).max(a.extra_weight)
-        };
         let mut d = Dec {
             pos: pos as u32,
             target: a.action,
             mask,
             kan_select: a.kan_select,
-            weight,
             class,
+            extra_weight: a.extra_weight,
             opp_tenpai: [0; 3],
             waits: [0; 3],
-            shanten,
+            hand,
             outcome: 0,
         };
         if self.cfg.aux {
@@ -1949,19 +2071,19 @@ mod tests {
         tk.r.bakaze = 1;
         tk.r.kyoku = 4;
         tk.r.riichi_declared[1] = true;
-        tk.r.hands = vec![[0; HAND_N]; 4];
+        tk.r.hands = [[0; HAND_N]; 4];
         for tile in [0, 1, 2, 9, 10, 11, 18, 19, 20, 24, 25, 26, 27, 27] {
             tk.r.hands[0][tile] += 1;
         }
         tk.record_decision(&act, 1 | (1 << 37), 0);
-        let d = tk.decs.last().unwrap();
+        let d = tk.decs.last().unwrap().graded();
         assert_eq!(d.class, ALL_LAST | RIICHI | PUSH_FOLD | NEAR_TENPAI | EXTRA);
         assert_eq!(d.weight, 3);
 
         tk.r.last_core_ty = EV_DAHAI;
         tk.r.last_core_actor = 1;
         tk.record_decision(&act, 1 << 42, 0);
-        let d = tk.decs.last().unwrap();
+        let d = tk.decs.last().unwrap().graded();
         assert_eq!(d.class, FORCED | ALL_LAST | CALL | EXTRA);
         assert_eq!(d.weight, 0);
     }

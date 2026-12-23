@@ -23,10 +23,15 @@ fn get<'py, T: numpy::Element>(d: &Bound<'py, PyDict>, k: &str) -> PyResult<PyRe
 }
 
 fn flat<'py, T: numpy::Element + Copy>(d: &Bound<'py, PyDict>, k: &str) -> PyResult<Vec<T>> {
-    Ok(get::<T>(d, k)?.as_array().iter().copied().collect())
+    let a = get::<T>(d, k)?;
+    Ok(match a.as_slice() {
+        Ok(s) => s.to_vec(),
+        Err(_) => a.as_array().iter().copied().collect(),
+    })
 }
 
-/// Tokenizers for `n_games` VecEnv slots: one player view per seat + one omniscient view per game.
+/// Tokenizers for `n_games` VecEnv slots: one player view per seat + one omniscient view per game (`omniscient=False`:
+/// player views only, `seat=None` is then an error).
 #[pyclass(name = "LiveTokenizer")]
 struct PyLive {
     live: Live,
@@ -35,9 +40,9 @@ struct PyLive {
 #[pymethods]
 impl PyLive {
     #[new]
-    #[pyo3(signature = (n_games, aux=false, rule_flags=0, format="game"))]
-    fn new(n_games: usize, aux: bool, rule_flags: u16, format: &str) -> PyResult<Self> {
-        Ok(PyLive { live: Live::with_format(n_games, aux, rule_flags, parse_format(format)?) })
+    #[pyo3(signature = (n_games, aux=false, rule_flags=0, format="game", omniscient=true))]
+    fn new(n_games: usize, aux: bool, rule_flags: u16, format: &str, omniscient: bool) -> PyResult<Self> {
+        Ok(PyLive { live: Live::with_format(n_games, aux, rule_flags, parse_format(format)?, omniscient) })
     }
 
     /// Consume `VecEnv.poll(omniscient=True)`; returns `int32[n_decisions]`, the position (token index in the full
@@ -212,11 +217,11 @@ impl PyLive {
     }
 
     fn ended(&self, game: usize) -> PyResult<bool> {
-        Ok(self.live.tokenizer(game, None).map_err(err)?.is_ended())
+        Ok(self.live.tokenizer(game, Some(0)).map_err(err)?.is_ended())
     }
 
     fn final_scores(&self, game: usize) -> PyResult<[i32; 4]> {
-        Ok(self.live.tokenizer(game, None).map_err(err)?.final_scores())
+        Ok(self.live.tokenizer(game, Some(0)).map_err(err)?.final_scores())
     }
 }
 

@@ -63,6 +63,10 @@ def build_opponents(specs, args, device):
     return opponents
 
 
+def compile_spec(text: str):
+    return json.loads(text) if text.startswith("{") else text
+
+
 def main(argv=None) -> dict:
     ap = argparse.ArgumentParser(prog="python -m mjtrain_model_s.selfplay", description=__doc__.split("\n\n")[0])
     ap.add_argument("--learner", required=True, help="round-format checkpoint (run dir, export dir or model.safetensors)")
@@ -71,9 +75,14 @@ def main(argv=None) -> dict:
     ap.add_argument("--games", type=int, default=None)
     ap.add_argument("--max-seconds", type=float, default=None)
     ap.add_argument("--slots", type=int, default=256)
+    ap.add_argument("--lanes", type=int, default=1,
+                    help="split the slots into this many pools taking turns on the GPU (needs --kv-cache; ~256 slots each)")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--device", default=None)
     ap.add_argument("--kv-cache", action="store_true", help="KV cache for dense checkpoints (eager)")
+    ap.add_argument("--compile", nargs="?", const=True, default=False, type=compile_spec, metavar="SPEC",
+                    help="torch.compile the learner: no value, a backend name, or JSON keywords such as "
+                         "'{\"dynamic\": true}' (compile once for all batch shapes)")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--amp", choices=("bf16", "fp16", "none"), default="fp16",
                     help="autocast of the learner and ours: opponents (fp16: ~8x smaller log-prob mismatch than bf16, "
@@ -105,7 +114,7 @@ def main(argv=None) -> dict:
     from .starts import StartSampler
 
     learner = LearnerAgent(a.learner, device=a.device, temperature=a.temperature, version=a.version, seed=a.seed,
-                           batch_size=a.batch_size, amp=None if a.amp == "none" else a.amp, kv_cache=a.kv_cache)
+                           batch_size=a.batch_size, amp=None if a.amp == "none" else a.amp, kv_cache=a.kv_cache, compile=a.compile)
     opponents = build_opponents(a.opponents, a, a.device)
     mix = parse_mix(a.mix) if a.mix else {"learner": 1.0}
     unknown = set(mix) - {"learner"} - set(opponents)
@@ -115,7 +124,7 @@ def main(argv=None) -> dict:
     starts = StartSampler(p_full, a.round_contexts, a.oversample_all_last, a.oversample_close, a.close_gap)
     runner = SelfPlayRunner(default_env_factory(threads=a.threads), learner, opponents,
                             seat_sampler=MixtureSeatSampler(mix), start_sampler=starts, slots=a.slots, seed=a.seed,
-                            progress=a.progress)
+                            progress=a.progress, lanes=a.lanes)
     a.out.mkdir(parents=True, exist_ok=True)
     chunk, n_chunks, t0 = [], 0, time.time()
     for rec in runner.iter_games(a.games, a.max_seconds):
@@ -128,7 +137,8 @@ def main(argv=None) -> dict:
         n_chunks += 1
     summary = runner.summary()
     summary.update(chunks=n_chunks, args={k: str(v) for k, v in vars(a).items()}, wall_seconds=time.time() - t0,
-                   learner_stats={k: float(v) for k, v in learner.stats.items()})
+                   learner_stats={k: float(sum(x.stats[k] for x in (learner, *learner._lanes.values())))
+                                  for k in learner.stats})
     (a.out / "summary.json").write_text(json.dumps(summary, indent=1))
     print(f"{summary['games']} games in {summary['seconds']:.0f}s: {summary['games_per_s']:.2f} games/s, "
           f"{summary['decisions_per_s']:.0f} decisions/s, {summary['learner_rows_per_s']:.0f} learner rows/s; "

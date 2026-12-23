@@ -17,11 +17,14 @@ The loop is the one of ``mjagents.match.play_match`` (``poll(omniscient=True)`` 
 The learner is any agent exposing ``behaviour`` after ``act`` (``LearnerAgent``); opponents are any poll-protocol agents
 (``ModelAgent``, ``mjagents.RandomAgent``, any agent of the ``mjagents`` registry); agents that set ``exact``
 (Epsilon Prism) have their exact engine moves played. Seats are assigned per game by ``seat_sampler(rng) -> 4 names``.
+
+With ``lanes`` > 1 the slots are split into that many ``VecEnv``s that take turns, as in ``play_match``: the engine step,
+the encoding and the recording of one run while the GPU works on the decisions of another.
 """
 from __future__ import annotations
 
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterator, List, Optional, Sequence
 
@@ -66,6 +69,66 @@ class Job:
     seat_names: List[str]
 
 
+class _Lane:
+    """One pool of slots: its ``VecEnv``, the agents that play in it and the recording of its games."""
+
+    def __init__(self, env, objs, slots: int, vector_records: bool):
+        self.env, self.objs = env, objs
+        self.owner = np.full((slots, 4), -1, np.int8)
+        self.vec = SlotLog(slots) if vector_records else None
+        self.builders: List[Optional[GameBuilder]] = [None] * slots
+        self.fresh = [True] * slots        # next poll must carry new_game
+        self.to_start: List[int] = []      # slots whose game ended in the last poll
+        self.poll = None
+
+    def start(self, slot: int, meta: dict, owner) -> None:
+        self.owner[slot] = owner
+        if self.vec is not None:
+            self.vec.start(slot, meta)
+        else:
+            self.builders[slot] = GameBuilder(meta)
+        self.fresh[slot] = True
+
+    def next_poll(self) -> List[GameRecord]:
+        """Poll the env and record what the last step did; the records of the games that ended."""
+        p, vec, builders = self.env.poll(omniscient=True), self.vec, self.builders
+        self.poll = p
+        if vec is not None:
+            vec.resolve(p["res_game"], p["res_seat"], p["res_outcome"])
+        else:
+            for k in range(len(p["res_game"])):
+                slot = int(p["res_game"][k])
+                if builders[slot] is None:
+                    raise RuntimeError(f"slot {slot}: a resolution for a slot without a game")
+                builders[slot].resolve(int(p["res_seat"][k]), int(p["res_outcome"][k]))
+        ev_off = p["om_ev_offsets"]
+        # every kyoku / outcome row is an event row of its own (start_kyoku, hora, ryukyoku): they cannot come alone
+        if ((np.diff(p["om_ky_offsets"]) > 0) | (np.diff(p["om_oc_offsets"]) > 0))[np.diff(ev_off) == 0].any():
+            raise RuntimeError("kyoku / outcome rows without event rows in a poll")
+        if vec is not None:
+            ev_slots = np.flatnonzero(np.diff(ev_off) > 0)
+            if any(vec.meta[int(x)] is None for x in ev_slots):
+                raise RuntimeError("events for a slot without a game")
+            vec.add_events(p)
+        else:
+            for slot in np.flatnonzero(np.diff(ev_off) > 0):
+                b = builders[slot]
+                if b is None:
+                    raise RuntimeError(f"slot {slot}: events for a slot without a game")
+                b.add_events(p, int(slot))
+        if not np.array_equal(np.asarray(p["new_game"]), np.array(self.fresh)):  # exactly the just-started slots
+            raise RuntimeError("new_game flags do not match the games the runner started")
+        self.fresh = [False] * len(self.fresh)
+        self.to_start, done = [], []
+        for slot in np.flatnonzero(p["done"]):
+            done.append(vec.finish(int(slot), p["final_scores"][slot], p["final_ranks"][slot]) if vec is not None
+                        else builders[slot].finish(p["final_scores"][slot], p["final_ranks"][slot]))
+            builders[slot] = None
+            self.owner[slot] = -1
+            self.to_start.append(int(slot))
+        return done
+
+
 class SelfPlayRunner:
     """``run(n_games=..., max_seconds=...)`` -> list of ``GameRecord``; ``iter_games`` yields them as they finish.
 
@@ -81,6 +144,8 @@ class SelfPlayRunner:
                   (the per-row reference; both produce identical records).
     seed          base seed; game ``j`` (counting over the runner's life) draws seat names, seed and start from
                   ``default_rng([seed, j])``, independent of timing.
+    lanes         split the slots into this many pools that take turns on the GPU (default 1). Every agent needs ``lane``
+                  and ``submit`` for more than one (``ModelAgent`` with kv_cache has them); about 256 slots per lane.
     Games in flight when the budget (`n_games` started / `max_seconds` elapsed) is reached are played to the end, so every
     record is a complete game.
     """
@@ -89,7 +154,7 @@ class SelfPlayRunner:
                  seat_sampler: Optional[Callable] = None, start_sampler: Optional[Callable] = None, slots: int = 256,
                  seed: int = 0, mixture: Optional[Dict[str, float]] = None, learner_name: str = LEARNER,
                  check_legal: bool = True, progress: bool = False,
-                 vector_records: bool = True):
+                 vector_records: bool = True, lanes: int = 1):
         self.env_factory, self.learner, self.learner_name = env_factory, learner, learner_name
         self.opponents = dict(opponents or {})
         if learner_name in self.opponents:
@@ -101,6 +166,13 @@ class SelfPlayRunner:
         self.start_sampler = start_sampler or StartSampler(p_full=1.0)
         self.slots, self.seed, self.check_legal, self.progress = int(slots), int(seed), check_legal, progress
         self.vector_records = vector_records
+        self.lanes = int(lanes)
+        if self.lanes < 1:
+            raise ValueError("lanes must be >= 1")
+        if self.lanes > 1:
+            for n, a in zip(self.names, self.objs):
+                if not (hasattr(a, "lane") and hasattr(a, "submit")):
+                    raise ValueError(f"agent {n!r} cannot play in lanes (no lane() / submit())")
         self._job_counter = 0
         self._done: List[GameRecord] = []
         self.stats = self._new_stats()
@@ -136,14 +208,20 @@ class SelfPlayRunner:
         first_job = self._job_counter
         jobs = [self._job(first_job + i) for i in range(slots)]
         self._job_counter += slots
-        env = self.env_factory(slots, np.array([j.seed for j in jobs], np.uint64))
-        if getattr(env, "seeds_remaining", 0) != 0:
-            raise RuntimeError("the env must be built with exactly the given seeds (slots are refilled by the runner)")
-        for a in self.objs:
-            if hasattr(a, "reset"):
-                a.reset()
-        self.env = env
-        learner = self.learner
+        L = min(self.lanes, slots)
+        lanes = []
+        for l in range(L):  # lane l starts with jobs l, l + L, ...
+            seeds = np.array([j.seed for j in jobs[l::L]], np.uint64)
+            env = self.env_factory(len(seeds), seeds)
+            if getattr(env, "seeds_remaining", 0) != 0:
+                raise RuntimeError("the env must be built with exactly the given seeds (slots are refilled by the runner)")
+            objs = self.objs if l == 0 else [a.lane(l) for a in self.objs]
+            lanes.append(_Lane(env, objs, len(seeds), self.vector_records))
+        for lane in lanes:
+            for a in lane.objs:
+                if hasattr(a, "reset"):
+                    a.reset()
+        self.env = lanes[0].env
         omni_agents = [getattr(a, "needs_omniscient", False) for a in self.objs]
         if not any(omni_agents):
             raise ValueError("recording needs omniscient polls: the learner must set needs_omniscient")
@@ -151,115 +229,92 @@ class SelfPlayRunner:
         for n in self.names:
             st["agent_seconds"].setdefault(n, 0.0)
             st["agent_decisions"].setdefault(n, 0)
-        owner = np.full((slots, 4), -1, np.int8)
-        vec = SlotLog(slots) if self.vector_records else None
-        builders: List[Optional[GameBuilder]] = [None] * slots
-        fresh = [True] * slots   # next poll must carry new_game
         started = slots
         t0 = time.perf_counter()
         last = t0
 
-        def begin(slot: int, job: Job, initial: bool = False):
-            start_game(env, slot, job.start, initial=initial)
-            owner[slot] = [self.idx[n] for n in job.seat_names]
+        def begin(lane: _Lane, slot: int, job: Job, initial: bool = False):
+            start_game(lane.env, slot, job.start, initial=initial)
             meta = {"game_id": job.job_id, "seed": job.seed, "start": job.start.to_json(),
                     "seat_names": list(job.seat_names),
                     "learner_seats": [s for s, n in enumerate(job.seat_names) if n == self.learner_name]}
-            if vec is not None:
-                vec.start(slot, meta)
-            else:
-                builders[slot] = GameBuilder(meta)
-            fresh[slot] = True
+            lane.start(slot, meta, [self.idx[n] for n in job.seat_names])
             st["starts"][job.start.kind] += 1
             for n in job.seat_names:
                 st["seat_names"][n] += 1
 
-        for slot, job in enumerate(jobs):
-            begin(slot, job, initial=True)
+        for l, lane in enumerate(lanes):
+            for slot, job in enumerate(jobs[l::L]):
+                begin(lane, slot, job, initial=True)
 
         def may_start() -> bool:
             if n_games is not None and started >= n_games:
                 return False
             return max_seconds is None or time.perf_counter() - t0 < max_seconds
 
-        while True:
-            p = env.poll(omniscient=True)
-            st["polls"] += 1
-            if vec is not None:
-                vec.resolve(p["res_game"], p["res_seat"], p["res_outcome"])
-            else:
-                for k in range(len(p["res_game"])):
-                    slot = int(p["res_game"][k])
-                    if builders[slot] is None:
-                        raise RuntimeError(f"slot {slot}: a resolution for a slot without a game")
-                    builders[slot].resolve(int(p["res_seat"][k]), int(p["res_outcome"][k]))
-            ev_off = p["om_ev_offsets"]
-            # every kyoku / outcome row is an event row of its own (start_kyoku, hora, ryukyoku): they cannot come alone
-            if ((np.diff(p["om_ky_offsets"]) > 0) | (np.diff(p["om_oc_offsets"]) > 0))[np.diff(ev_off) == 0].any():
-                raise RuntimeError("kyoku / outcome rows without event rows in a poll")
-            if vec is not None:
-                ev_slots = np.flatnonzero(np.diff(ev_off) > 0)
-                if any(vec.meta[int(x)] is None for x in ev_slots):
-                    raise RuntimeError("events for a slot without a game")
-                vec.add_events(p)
-            else:
-                for slot in np.flatnonzero(np.diff(ev_off) > 0):
-                    b = builders[slot]
-                    if b is None:
-                        raise RuntimeError(f"slot {slot}: events for a slot without a game")
-                    b.add_events(p, int(slot))
-            if not np.array_equal(np.asarray(p["new_game"]), np.array(fresh)):  # exactly the just-started slots
-                raise RuntimeError("new_game flags do not match the games the runner started")
-            fresh = [False] * slots
-            to_start = []
-            for slot in np.flatnonzero(p["done"]):
-                rec = (vec.finish(int(slot), p["final_scores"][slot], p["final_ranks"][slot]) if vec is not None
-                       else builders[slot].finish(p["final_scores"][slot], p["final_ranks"][slot]))
-                builders[slot] = None
-                owner[slot] = -1
+        def next_turn(lane: _Lane):
+            """Poll `lane`, yield its finished games and let its agents start; True when it has nothing left to play."""
+            for rec in lane.next_poll():
                 self._account(rec)
                 self._done.append(rec)
-                to_start.append(int(slot))
+            st["polls"] += 1
             if self._done:
                 done, self._done = self._done, []
                 yield from done
-            if p["all_done"] and not (to_start and may_start()):
-                break
+            if lane.poll["all_done"] and not (lane.to_start and may_start()):
+                return True
+            if L > 1:
+                for i, (name, a) in enumerate(zip(self.names, lane.objs)):
+                    a.controlled = lane.owner == i
+                    ts = time.perf_counter()
+                    a.submit(lane.poll)
+                    st["agent_seconds"][name] += time.perf_counter() - ts
+            return False
+
+        turns = deque()
+        for lane in lanes:
+            if not (yield from next_turn(lane)):
+                turns.append(lane)
+        while turns:
+            lane = turns.popleft()
+            p = lane.poll
             n = int(p["n_decisions"])
-            own = owner.astype(np.int64)
             exact = np.full(n, -1, np.int32)
-            actions, row_owner = answer_poll(p, self.names, self.objs, own, check_legal=self.check_legal,
-                                             seconds=st["agent_seconds"], decisions=st["agent_decisions"], exact=exact)
+            actions, row_owner = answer_poll(p, self.names, lane.objs, lane.owner.astype(np.int64),
+                                             check_legal=self.check_legal, seconds=st["agent_seconds"],
+                                             decisions=st["agent_decisions"], exact=exact)
             if n:
-                beh = getattr(learner, "behaviour", None)
+                beh = getattr(lane.objs[0], "behaviour", None)
                 gi, se, mk, ks = p["game_idx"], p["seat"], p["mask"], p["kan_select"]
                 lrows = np.flatnonzero(row_owner == 0)
                 if len(lrows) and beh is None:
                     raise RuntimeError("the learner agent has no `behaviour` after act()")
                 is_l = np.zeros(n, bool)
                 is_l[lrows] = True
-                if vec is not None:
-                    vec.ask(gi, se, actions, mk, ks, is_l, beh)
+                if lane.vec is not None:
+                    lane.vec.ask(gi, se, actions, mk, ks, is_l, beh)
                 else:
                     for i in range(n):
                         row = None
                         if is_l[i]:
                             row = (beh["logp_heads"][i], beh["used"][i], float(beh["logp"][i]), float(beh["entropy"][i]),
                                    int(beh["version"][i]))
-                        builders[int(gi[i])].ask(int(se[i]), int(actions[i]), int(mk[i]), bool(ks[i]), row)
+                        lane.builders[int(gi[i])].ask(int(se[i]), int(actions[i]), int(mk[i]), bool(ks[i]), row)
                 st["decisions"] += n
                 st["learner_rows"] += len(lrows)
                 st["learner_forced"] += int(beh["forced"][lrows].sum()) if len(lrows) else 0
             if (exact >= 0).any():
-                env.step(actions, exact=exact)
+                lane.env.step(actions, exact=exact)
             else:
-                env.step(actions)
-            for slot in to_start:
+                lane.env.step(actions)
+            for slot in lane.to_start:
                 if may_start():
                     job = self._job(self._job_counter)
                     self._job_counter += 1
                     started += 1
-                    begin(slot, job)
+                    begin(lane, slot, job)
+            if not (yield from next_turn(lane)):
+                turns.append(lane)
             if self.progress and time.perf_counter() - last > 10:
                 last = time.perf_counter()
                 print(f"  {st['games']} games, {last - t0:.0f}s", flush=True)

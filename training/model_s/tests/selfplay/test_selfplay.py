@@ -20,6 +20,7 @@ from mjtrain_model_s.selfplay import (HEADS, MixtureSeatSampler, RoundContexts, 
                                save_records, tokenize_record)
 from mjtrain_model_s.selfplay.check import logprob_mismatch  # noqa: E402
 from mjtrain_model_s.selfplay.learner import LearnerAgent  # noqa: E402
+from mjagents_model_s.agent import ModelAgent  # noqa: E402
 from mjagents_model_s.model import actions as A  # noqa: E402
 
 from selfplay_ctx import CTX  # noqa: E402
@@ -504,6 +505,61 @@ def test_set_weights_inside_iter_games_keeps_games_intact(round_export):
     assert new["max_abs_joint"] < 1e-4 and old["max_abs_joint"] < 1e-4
     # the weights really differ: the old model does not explain the new rows
     assert logprob_mismatch(old_model, recs, only_version=1)["max_abs_joint"] > 1e-3
+
+
+# ------------------------------------------------------------------------------------- pools of slots taking turns
+def test_lanes_play_the_same_games(round_export):
+    """A game depends on its job only, not on the pool it is played in (near-zero temperature: the samples of the learner
+    do not depend on the order of its draws)."""
+    def run(lanes):
+        learner = make_learner(round_export, seed=5, temperature=1e-5, batch_size=32, kv_cache=True)
+        snap = ModelAgent(round_export, device="cpu", amp=None, batch_size=32, kv_cache=True)
+        runner = SelfPlayRunner(default_env_factory(threads=2), learner, {"snapshot": snap}, slots=5, seed=17,
+                                mixture={"learner": 0.5, "snapshot": 0.5}, start_sampler=StartSampler(0.0, CTX), lanes=lanes)
+        recs = runner.run(n_games=9)
+        return runner.summary(), sorted(recs, key=lambda r: r.meta["game_id"])
+
+    (s1, one), (s3, three) = run(1), run(3)
+    assert len(one) == len(three) == 9
+    for a, b in zip(one, three, strict=True):
+        assert a.meta == b.meta
+        for tab in ("ev", "ky", "oc", "dec"):
+            x, y = getattr(a, tab), getattr(b, tab)
+            assert all(np.array_equal(x[k], y[k]) for k in x), tab
+        assert np.array_equal(a.beh["version"], b.beh["version"])
+    for k in ("decisions", "learner_rows", "learner_forced_rows", "agent_decisions", "seat_names", "learner_rank_counts"):
+        assert s1[k] == s3[k], k
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(),
+                                                                                         reason="needs CUDA"))])
+def test_set_weights_while_another_lane_is_submitted(round_export, device):
+    """Decisions already submitted when the weights change are computed with, and stamped as, the old weights."""
+    import copy
+    learner = make_learner(round_export, seed=8, batch_size=16, kv_cache=True, device=device)
+    old_model = copy.deepcopy(learner.model)
+    runner = SelfPlayRunner(default_env_factory(threads=2), learner, slots=6, seed=31,
+                            start_sampler=StartSampler(0.5, CTX), lanes=2)
+    recs, crossed = [], False
+    for rec in runner.iter_games(n_games=9):
+        recs.append(rec)
+        if not crossed and any(a._begun is not None and a._begun[2] is not None for a in (learner, learner.lane(1))):
+            crossed = True
+            torch.manual_seed(1)
+            learner.set_weights({k: v + 0.05 * torch.randn_like(v) if v.is_floating_point() else v
+                                 for k, v in learner.model.state_dict().items()}, 1)
+            assert learner.lane(1).version == 1
+    assert crossed and len(recs) == 9
+    new = logprob_mismatch(learner.model.cpu(), recs, only_version=1)
+    old = logprob_mismatch(old_model.cpu(), recs, only_version=0)
+    assert new["n_rows"] > 100 and old["n_rows"] > 50
+    assert new["max_abs_joint"] < 1e-3 and old["max_abs_joint"] < 1e-3
+
+
+def test_lanes_need_agents_that_can_play_in_them(round_export):
+    learner = make_learner(round_export, kv_cache=True)
+    with pytest.raises(ValueError, match="cannot play in lanes"):
+        SelfPlayRunner(default_env_factory(threads=1), learner, {"random": PollRandomAgent(5)}, slots=4, lanes=2)
 
 
 # ------------------------------------------------------------------------------------------------------------ bf16

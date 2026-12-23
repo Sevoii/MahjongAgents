@@ -362,6 +362,33 @@ def test_no_seed_in_poll_or_state_info():
     assert list(env.privileged_game_seeds()) == [42]
 
 
+def test_live_tokenizer_without_the_omniscient_view():
+    """``omniscient=False`` changes nothing for the player views and refuses ``seat=None``; slots are used again."""
+    n = 4
+    env = X.VecEnv(n, list(range(50, 58)), record_logs=False, threads=2)
+    full, players = X.LiveTokenizer(n, format="round"), X.LiveTokenizer(n, format="round", omniscient=False)
+    finished = 0
+    for k in range(100000):
+        p = env.poll(omniscient=True)
+        np.testing.assert_array_equal(full.observe(p), players.observe(p))
+        for g in np.flatnonzero(p["done"]):
+            finished += 1
+            assert players.ended(int(g)) and players.final_scores(int(g)) == [int(x) for x in p["final_scores"][g]]
+            for s in range(4):
+                a, b = full.tokens(int(g), s), players.tokens(int(g), s)
+                assert a.keys() == b.keys() and all(np.array_equal(a[q], b[q]) for q in a)
+        if p["all_done"]:
+            break
+        a = env.random_actions(k)
+        full.set_actions(a)
+        players.set_actions(a)
+        env.step(a)
+    assert finished == 8
+    full.tokens(0)
+    with pytest.raises(ValueError, match="no omniscient view"):
+        players.tokens(0)
+
+
 def test_daiminkan_with_simultaneous_chi_and_pass():
     s2 = [2, 2, 2, 11, 14, 17, 20, 23, 26, 27, 28, 29, 31]  # three 3m
     for chi_answer, chi_outcome in ((38, X.OUT_PREEMPTED), (45, X.OUT_EXECUTED)):
