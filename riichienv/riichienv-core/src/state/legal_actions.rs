@@ -7,6 +7,16 @@ pub trait GameStateLegalActions {
     fn _get_claim_actions_for_player(&self, i: u8, pid: u8, tile: u8) -> (Vec<Action>, bool);
 }
 
+/// Shanten of a hand's closed tiles (136-ids, 3n + 1 or 3n + 2 of them) with any melds. A table lookup that rules out a win
+/// (> -1 with the winning tile, > 0 without) or tenpai after a discard (> 0) before evaluating the hand.
+fn closed_shanten(hand: &[u8]) -> i8 {
+    let mut counts = [0u8; crate::types::TILE_MAX];
+    for &t in hand {
+        counts[t as usize / 4] += 1;
+    }
+    crate::shanten::calc_shanten_from_counts(&counts, (hand.len() / 3) as u8)
+}
+
 impl GameStateLegalActions for GameState {
     fn _get_legal_actions_internal(&self, pid: u8) -> Vec<Action> {
         let mut legals = Vec::new();
@@ -24,8 +34,10 @@ impl GameStateLegalActions for GameState {
             }
 
             // 1. Tsumo
+            let shanten = closed_shanten(&self.players[pid_us].hand);
             if let Some(tile) = self.drawn_tile
                 && !self.players[pid_us].riichi_stage
+                && shanten < 0
             {
                 let cond = Conditions {
                     tsumo: true,
@@ -110,6 +122,7 @@ impl GameStateLegalActions for GameState {
                 if self.players[pid_us].score >= 1000
                     && self.wall.drawable_count >= 4
                     && self.players[pid_us].melds.iter().all(|m| !m.opened)
+                    && shanten <= 0
                 {
                     let mut can_riichi = false;
                     for skip_idx in 0..self.players[pid_us].hand.len() {
@@ -273,7 +286,7 @@ impl GameStateLegalActions for GameState {
         let in_missed = self.players[i_us].missed_agari_doujun
             || (self.players[i_us].riichi_declared && self.players[i_us].missed_agari_riichi);
 
-        if !in_discards && !in_missed {
+        if !in_discards && !in_missed && closed_shanten(hand) <= 0 {
             let calc = crate::hand_evaluator::HandEvaluator::new(hand.clone(), melds.clone());
             let p_wind = (i + 4 - self.oya) % 4;
             let cond = Conditions {
