@@ -51,14 +51,53 @@ python -m riichilab epsilon_prism --mode validate        # token: EPSILON_PRISM_
 
 Lower level: `BatchedAgent` (many mjai streams, one forward pass per step) and `EpsilonBot` (one stream) in `agent.py`.
 
+## Speed
+
+`BatchedAgent` / `EpsilonVecEnvAgent` run the *fused* network by default (`fused.py`, `graphs.py`; ideas from upstream's
+CUDA kernels, in plain PyTorch): relation-bias tables summed ahead of time, few large operations, inputs written by Rust
+(`epsilon_rs/src/batch.rs`) straight into pinned buffers, backbone and head replayed as CUDA graphs. `EpsilonPrism`
+(`model.py`) stays the readable reference: `graphs=False` runs it (add `amp="fp32"` for the exact one), and so do requests for scores (head only).
+
+Complete self-play games on an RTX 3060 and a Ryzen 7 5700X, fp16 (the default on CUDA), one process:
+
+| slots | pools (`lanes`) | engine + encoder threads | games/s |
+|---|---|---|---|
+| 256 | 1 | 8 + 1 | 35 |
+| 256 | 2 | 8 + 8 | 55 |
+| 512 | 2 | 1 + 1 | 40 |
+| 512 | 2 | 8 + 8 | 74 |
+| 1024 | 2 | 8 + 8 | 84 |
+| 2048 | 2 | 8 + 8 | 92 |
+
+    python mjagents/bench/bench_agents.py epsilon_prism --games 4096 --slots 1024 --lanes 2 --threads 8 --warmup 64 --agent-arg epsilon_prism.encode_threads=8
+
+With `play_match(..., lanes=2)` two pools of games take turns: one's engine step and encoding run while the GPU works on
+the other's decisions (`EpsilonVecEnvAgent.lane` / `submit`). The games played are the same. The GPU alone
+needs ~14.5 us a decision.
+
+Three steps run as CUDA kernels of our own (`kernels.py`: the attention biases, the candidates' attention, the embedding
+inputs), compiled at run time by torch's `torch.cuda._compile_kernel`. `Fused(kernels=False)`, bf16 and the CPU use the
+torch versions, which stay the reference.
+
+The encoder runs on one thread by default (`encode_threads`), about 13 us a decision (41 before). `NativeAgent` steps typed events and moves
+(`round/event.rs`); JSON is only parsed and written by the service (`protocol.rs`). Each stream keeps its event records,
+event tokens and running counts for the round (`EventRecords`, `RoundFacts`), so a decision reads only the new events, and
+the shape analysis reuses the suits a discard leaves alone (`DrawShanten` in `riichienv-core`). A `Workspace` holds all
+scratch state and streams share nothing, so any number of threads gives the same blocks.
+
+On 12,272 recorded decisions fp32 picks the same action as the reference every time; fp16 differs on 33, all near-ties
+(score gap <= 5e-5).
+
 ## Tests
 
 * `pytest agents/epsilon_prism/tests`: conformance vs random and self-play with exact moves (no fallbacks, inexact
-  answers or move mismatches), and a local seat-bot game. Skipped without the weights.
+  answers or move mismatches), a local seat-bot game, and the fused network against the reference (CPU, and CUDA if
+  there is one). Skipped without the weights.
 * `cargo test --release -p epsilon_rs`: protocol, tile and riichienv-gap tests. The full protocol corpus (340k
   decisions, 190 MB) is generated in EpsilonPrismPort; point `EPSILON_SERVICE_CASES` at it.
 * Parity with the Java original (oracle diffs, `backend="java"`) runs in EpsilonPrismPort. The Java backend here
   looks for that checkout at `$EPSILON_PORT_DIR` (default `../EpsilonPrismPort` next to this repository).
 
 `riichienv-core` comes from this repository's fork. Against crates.io 0.4.12, on which the Java diffs were run, it
-differs only in new wall / seeding options and one visibility change, not in anything Epsilon calls.
+differs in new wall / seeding options, one visibility change, the added `DrawShanten`, which is tested here against the
+plain shanten functions, and a faster engine step (table shanten before hand evaluation, events as values: `mjai_sink`).

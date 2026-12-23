@@ -6,7 +6,8 @@
 //! and `block` copies each tensor's region out unpadded, so this writer keeps each tensor in its own buffer and
 //! concatenates them in `Tensor` order.
 use super::schema::{
-    bf16, discard_exact, key_block, layouts, scalar, tensor_width, Axis, Coding, TokenLayout, ACTION_COLUMNS, ACTION_EXACTS,
+    bf16, discard_exact, key_block, layouts, scalar, tensor_width, Axis, Coding, EventToken, RelationToken, RoundToken, SeatToken,
+    TileToken, Token, TransitionToken, ACTION_COLUMNS, ACTION_EXACTS,
     FIXED_TOKENS, MAX_EVENT_TOKENS, MAX_LEGAL_ACTIONS, MAX_TRANSITIONS, ROW_COLUMNS, SEATS, TENSORS, TILES,
 };
 use crate::engine::DecisionKind;
@@ -15,129 +16,140 @@ type Res<T> = Result<T, String>;
 
 const NONE: i32 = -1;
 
-/// `InputWriter.TokenWriter`: the category bytes of one token type, written field by field.
-pub struct TokenWriter {
-    layout: &'static TokenLayout,
-    draft: Vec<u8>,
-    capacity: usize,
-    tokens: usize,
-    base: usize,
+/// The column of `field` (its repeat `index`), which must be coded as `expected`.
+#[inline(always)]
+fn column<T: Token>(field: usize, index: Option<usize>, expected: Coding) -> Res<usize> {
+    let spec = &T::FIELDS[field];
+    let repeats = spec.repeats as usize;
+    if spec.coding as u8 != expected as u8 || index.is_none() && repeats != 1 {
+        return Err(wrong_coding::<T>(field, expected));
+    }
+    let index = index.unwrap_or(0);
+    if index >= repeats {
+        return Err(out_of_bounds(index as i32, repeats));
+    }
+    Ok(T::FIRST[field] + index)
 }
 
-impl TokenWriter {
-    fn new(layout: &'static TokenLayout, capacity: usize) -> TokenWriter {
-        TokenWriter { layout, draft: vec![0; capacity * layout.width], capacity, tokens: 0, base: 0 }
+/// The byte of a field value: a count as it is; an id or enum ordinal one higher, 0 for a negative one.
+#[inline(always)]
+fn category<T: Token>(field: usize, value: i32) -> Res<u8> {
+    let spec = &T::FIELDS[field];
+    // (WIN_FU / WIN_YAKUMAN have theirs computed at run time)
+    let vocabulary = if spec.vocabulary == 0 { layouts().transition.fields[field].vocabulary } else { spec.vocabulary };
+    let coded = match spec.coding {
+        Coding::Flag | Coding::Count => value,
+        Coding::Id | Coding::Enum => value.max(NONE) + 1,
+    };
+    if coded < 0 || coded >= vocabulary {
+        return Err(out_of_range::<T>(field, value));
+    }
+    Ok(coded as u8)
+}
+
+#[cold]
+fn wrong_coding<T: Token>(field: usize, expected: Coding) -> String {
+    let spec = &T::FIELDS[field];
+    format!("{} is a {} field with {} repeats, written as {}", spec.name, spec.coding.name(), spec.repeats, expected.name())
+}
+#[cold]
+fn out_of_bounds(index: i32, length: usize) -> String {
+    format!("Index {index} out of bounds for length {length}")
+}
+#[cold]
+fn out_of_range<T: Token>(field: usize, value: i32) -> String {
+    format!("{}.{} out of range: {value}", T::NAME, T::FIELDS[field].name)
+}
+
+/// One token's category bytes, written field by field.
+pub struct TokenRow<'a, T> {
+    bytes: &'a mut [u8],
+    token: std::marker::PhantomData<T>,
+}
+
+impl<'a, T: Token> TokenRow<'a, T> {
+    /// `bytes`: the token's `T::WIDTH` columns.
+    pub fn new(bytes: &'a mut [u8]) -> Self {
+        TokenRow { bytes: &mut bytes[..T::WIDTH], token: std::marker::PhantomData }
+    }
+    #[inline(always)]
+    fn put(&mut self, field: usize, index: Option<usize>, coding: Coding, value: i32) -> Res<()> {
+        let c = column::<T>(field, index, coding)?;
+        self.bytes[c] = category::<T>(field, value)?;
+        Ok(())
+    }
+    #[inline(always)]
+    pub fn flag(&mut self, field: usize, value: bool) -> Res<()> {
+        self.put(field, None, Coding::Flag, value as i32)
+    }
+    #[inline(always)]
+    pub fn count(&mut self, field: usize, value: i32) -> Res<()> {
+        self.put(field, None, Coding::Count, value)
+    }
+    #[inline(always)]
+    pub fn count_at(&mut self, field: usize, index: usize, value: i32) -> Res<()> {
+        self.put(field, Some(index), Coding::Count, value)
+    }
+    /// `id`: `Ids.index(value, kinds)`, 0 for a negative value.
+    #[inline(always)]
+    pub fn id(&mut self, field: usize, value: i32) -> Res<()> {
+        self.put(field, None, Coding::Id, value)
+    }
+    /// `value`: an enum by ordinal (-1 is `null`).
+    #[inline(always)]
+    pub fn value(&mut self, field: usize, ordinal: i32) -> Res<()> {
+        self.put(field, None, Coding::Enum, ordinal)
+    }
+    #[inline(always)]
+    pub fn value_at(&mut self, field: usize, index: usize, ordinal: i32) -> Res<()> {
+        self.put(field, Some(index), Coding::Enum, ordinal)
+    }
+}
+
+/// `InputWriter.TokenWriter`: the category bytes of one token type.
+pub struct TokenWriter<T> {
+    draft: Vec<u8>,
+    tokens: usize,
+    token: std::marker::PhantomData<T>,
+}
+
+impl<T: Token> TokenWriter<T> {
+    fn new(capacity: usize) -> Self {
+        TokenWriter { draft: vec![0; capacity * T::WIDTH], tokens: 0, token: std::marker::PhantomData }
     }
 
     fn open(&mut self, tokens: usize) -> Res<()> {
-        if tokens > self.capacity {
-            return Err(format!("too many tokens: {tokens}"));
-        }
+        self.draft.get_mut(..tokens * T::WIDTH).ok_or_else(|| format!("too many tokens: {tokens}"))?.fill(0);
         self.tokens = tokens;
-        self.draft[..tokens * self.layout.width].fill(0);
-        self.base = 0;
         Ok(())
     }
 
-    fn at(&mut self, token: usize) -> Res<&mut TokenWriter> {
+    #[inline(always)]
+    fn at(&mut self, token: usize) -> Res<TokenRow<'_, T>> {
         if token >= self.tokens {
-            return Err(format!("Index {token} out of bounds for length {}", self.tokens));
+            return Err(out_of_bounds(token as i32, self.tokens));
         }
-        self.base = token * self.layout.width;
-        Ok(self)
-    }
-
-    fn column(&self, field: usize, index: Option<usize>, expected: Coding) -> Res<usize> {
-        let spec = &self.layout.fields[field];
-        let ok = match index {
-            None => spec.repeats == 1 && spec.coding == expected,
-            Some(_) => spec.coding == expected,
-        };
-        if !ok {
-            return Err(format!(
-                "{} is a {} field with {} repeats, written as {}",
-                spec.name,
-                spec.coding.name(),
-                spec.repeats,
-                expected.name()
-            ));
-        }
-        let index = index.unwrap_or(0);
-        if index >= spec.repeats as usize {
-            return Err(format!("Index {index} out of bounds for length {}", spec.repeats));
-        }
-        Ok(self.layout.first_column[field] + index)
-    }
-
-    fn checked_count(&self, field: usize, index: usize, value: i32) -> Res<u8> {
-        let spec = &self.layout.fields[field];
-        if value < 0 || value > spec.vocabulary - 1 {
-            return Err(format!("{}.{}[{index}] out of range: {value}", self.layout.name, spec.name));
-        }
-        Ok(value as u8)
-    }
-
-    pub fn flag(&mut self, field: usize, value: bool) -> Res<()> {
-        let c = self.column(field, None, Coding::Flag)?;
-        self.draft[self.base + c] = value as u8;
-        Ok(())
-    }
-    pub fn count(&mut self, field: usize, value: i32) -> Res<()> {
-        let c = self.column(field, None, Coding::Count)?;
-        self.draft[self.base + c] = self.checked_count(field, 0, value)?;
-        Ok(())
-    }
-    pub fn count_at(&mut self, field: usize, index: usize, value: i32) -> Res<()> {
-        let c = self.column(field, Some(index), Coding::Count)?;
-        self.draft[self.base + c] = self.checked_count(field, index, value)?;
-        Ok(())
-    }
-    /// `id`: `Ids.index(value, kinds)`, 0 for a negative value.
-    pub fn id(&mut self, field: usize, value: i32) -> Res<()> {
-        let c = self.column(field, None, Coding::Id)?;
-        let kinds = self.layout.fields[field].vocabulary - 1;
-        if value >= kinds {
-            return Err(format!("Index {value} out of bounds for length {kinds}"));
-        }
-        self.draft[self.base + c] = if value < 0 { 0 } else { (value + 1) as u8 };
-        Ok(())
-    }
-    /// `value`: an enum by ordinal (-1 is `null`).
-    pub fn value(&mut self, field: usize, ordinal: i32) -> Res<()> {
-        let c = self.column(field, None, Coding::Enum)?;
-        self.draft[self.base + c] = self.checked_enum(field, ordinal)?;
-        Ok(())
-    }
-    pub fn value_at(&mut self, field: usize, index: usize, ordinal: i32) -> Res<()> {
-        let c = self.column(field, Some(index), Coding::Enum)?;
-        self.draft[self.base + c] = self.checked_enum(field, ordinal)?;
-        Ok(())
-    }
-    fn checked_enum(&self, field: usize, ordinal: i32) -> Res<u8> {
-        let spec = &self.layout.fields[field];
-        let id = super::schema::ids_of(ordinal);
-        if id >= spec.vocabulary {
-            return Err(format!("{} does not take ordinal {ordinal}", spec.name));
-        }
-        Ok(id as u8)
+        Ok(TokenRow::new(&mut self.draft[token * T::WIDTH..]))
     }
 
     fn bytes(&self, tokens: usize) -> &[u8] {
-        &self.draft[..tokens * self.layout.width]
+        &self.draft[..tokens * T::WIDTH]
     }
 }
 
 /// `InputWriter` bound to the only row of a one-row batch.
 pub struct InputWriter {
-    pub round: TokenWriter,
-    pub seat: TokenWriter,
-    pub tile: TokenWriter,
-    pub event: TokenWriter,
-    pub transition: TokenWriter,
-    relation: TokenWriter,
+    round: TokenWriter<RoundToken>,
+    seat: TokenWriter<SeatToken>,
+    tile: TokenWriter<TileToken>,
+    event: TokenWriter<EventToken>,
+    transition: TokenWriter<TransitionToken>,
+    relation: TokenWriter<RelationToken>,
     round_scalars: [u16; 1],
     seat_scalars: [u16; SEATS * 2],
     event_scalars: Vec<u16>,
+    /// the age scalars of a full row of events: a shorter row's are its tail
+    ages: Vec<u16>,
     transition_scalars: Vec<u16>,
     codes: Vec<u8>,
     keys_written: Vec<u64>,
@@ -159,17 +171,18 @@ const ALL_KEYS: u64 = (1 << key_block::KEYS) - 1;
 
 impl Default for InputWriter {
     fn default() -> Self {
-        let l = layouts();
+        let age = |back: usize| bf16((MAX_EVENT_TOKENS - 1 - back) as f32 / scalar::EVENT_AGE).expect("finite");
         InputWriter {
-            round: TokenWriter::new(&l.round, 1),
-            seat: TokenWriter::new(&l.seat, SEATS),
-            tile: TokenWriter::new(&l.tile, TILES),
-            event: TokenWriter::new(&l.event, MAX_EVENT_TOKENS),
-            transition: TokenWriter::new(&l.transition, MAX_TRANSITIONS),
-            relation: TokenWriter::new(&l.relation, FIXED_TOKENS + MAX_EVENT_TOKENS),
+            round: TokenWriter::new(1),
+            seat: TokenWriter::new(SEATS),
+            tile: TokenWriter::new(TILES),
+            event: TokenWriter::new(MAX_EVENT_TOKENS),
+            transition: TokenWriter::new(MAX_TRANSITIONS),
+            relation: TokenWriter::new(FIXED_TOKENS + MAX_EVENT_TOKENS),
             round_scalars: [0; 1],
             seat_scalars: [0; SEATS * 2],
             event_scalars: vec![0; MAX_EVENT_TOKENS],
+            ages: (0..MAX_EVENT_TOKENS).map(age).collect(),
             transition_scalars: vec![0; MAX_TRANSITIONS * TRANSITION_SCALARS],
             codes: vec![0; MAX_TRANSITIONS * key_block::KEYS],
             keys_written: vec![0; MAX_TRANSITIONS],
@@ -219,7 +232,6 @@ impl InputWriter {
         self.relation.open(FIXED_TOKENS + events)?;
         self.round_scalars = [0; 1];
         self.seat_scalars = [0; SEATS * 2];
-        self.event_scalars[..events].fill(0);
         self.transition_scalars[..transitions * TRANSITION_SCALARS].fill(0);
         self.keys_written[..transitions].fill(0);
         self.discard_exact[..transitions * discard_exact::COUNT].fill(0.0);
@@ -231,23 +243,23 @@ impl InputWriter {
         Ok(())
     }
 
-    pub fn round(&mut self) -> Res<&mut TokenWriter> {
+    pub fn round(&mut self) -> Res<TokenRow<'_, RoundToken>> {
         self.round.at(0)
     }
-    pub fn seat(&mut self, relative_seat: usize) -> Res<&mut TokenWriter> {
+    pub fn seat(&mut self, relative_seat: usize) -> Res<TokenRow<'_, SeatToken>> {
         self.seat.at(relative_seat)
     }
-    pub fn tile(&mut self, canonical_tile: usize) -> Res<&mut TokenWriter> {
+    pub fn tile(&mut self, canonical_tile: usize) -> Res<TokenRow<'_, TileToken>> {
         self.tile.at(canonical_tile)
     }
-    pub fn event(&mut self, position: usize) -> Res<&mut TokenWriter> {
+    pub fn event(&mut self, position: usize) -> Res<TokenRow<'_, EventToken>> {
         self.event.at(position)
     }
-    pub fn transition(&mut self, transition: usize) -> Res<&mut TokenWriter> {
+    pub fn transition(&mut self, transition: usize) -> Res<TokenRow<'_, TransitionToken>> {
         self.transition.at(transition)
     }
     /// The relation token of a round, seat, tile or event token.
-    pub fn relation(&mut self, axis: Axis, index: usize) -> Res<&mut TokenWriter> {
+    pub fn relation(&mut self, axis: Axis, index: usize) -> Res<TokenRow<'_, RelationToken>> {
         let (start, count) = match axis {
             Axis::Row => (0, 1),
             Axis::Seat => (1, SEATS),
@@ -266,9 +278,13 @@ impl InputWriter {
         self.seat_scalars[check(relative_seat, SEATS)? * 2 + field] = bf16(value / scalar::SEAT_SCALES[field])?;
         Ok(())
     }
-    pub fn event_scalar(&mut self, position: usize, value: f32) -> Res<()> {
-        self.event_scalars[check(position, self.events)?] = bf16(value / scalar::EVENT_AGE)?;
-        Ok(())
+    /// Every event token, its relation token and its age (the last event's is 0), ready to be filled.
+    pub fn event_rows(&mut self) -> impl Iterator<Item = (&mut [u8; EventToken::WIDTH], &mut [u8; RelationToken::WIDTH])> {
+        let n = self.events;
+        self.event_scalars[..n].copy_from_slice(&self.ages[MAX_EVENT_TOKENS - n..]);
+        let events = self.event.draft[..n * EventToken::WIDTH].chunks_exact_mut(EventToken::WIDTH);
+        let relations = self.relation.draft[FIXED_TOKENS * RelationToken::WIDTH..].chunks_exact_mut(RelationToken::WIDTH);
+        events.zip(relations).map(|(e, r)| (e.try_into().expect("width"), r.try_into().expect("width")))
     }
     pub fn transition_scalar(&mut self, transition: usize, field: usize, value: f32) -> Res<()> {
         self.transition_scalars[check(transition, self.transitions)? * TRANSITION_SCALARS + field] =
@@ -316,13 +332,6 @@ impl InputWriter {
         self.prior_ukeire[action] = ukeire;
         Ok(())
     }
-    pub fn prior_shanten(&self, action: usize) -> f32 {
-        self.prior_shanten[action]
-    }
-    pub fn prior_ukeire(&self, action: usize) -> f32 {
-        self.prior_ukeire[action]
-    }
-
     /// `commit`: checks the row is complete and fills its row columns.
     pub fn commit(&mut self, kind: DecisionKind) -> Res<()> {
         if !self.bound {
@@ -394,51 +403,39 @@ impl InputWriter {
 }
 
 fn put_u16(out: &mut Vec<u8>, values: &[u16]) {
-    for v in values {
-        out.extend_from_slice(&v.to_le_bytes());
+    let start = out.len();
+    out.resize(start + 2 * values.len(), 0);
+    for (c, v) in out[start..].chunks_exact_mut(2).zip(values) {
+        c.copy_from_slice(&v.to_le_bytes());
     }
 }
 fn put_i32(out: &mut Vec<u8>, values: &[i32]) {
-    for v in values {
-        out.extend_from_slice(&v.to_le_bytes());
+    let start = out.len();
+    out.resize(start + 4 * values.len(), 0);
+    for (c, v) in out[start..].chunks_exact_mut(4).zip(values) {
+        c.copy_from_slice(&v.to_le_bytes());
     }
 }
 fn put_f32(out: &mut Vec<u8>, values: &[f32]) {
-    for v in values {
-        out.extend_from_slice(&v.to_le_bytes());
+    let start = out.len();
+    out.resize(start + 4 * values.len(), 0);
+    for (c, v) in out[start..].chunks_exact_mut(4).zip(values) {
+        c.copy_from_slice(&v.to_le_bytes());
     }
 }
 
-/// `java.util.zip.CRC32` (IEEE 802.3, reflected).
-pub struct Crc32(u32);
-
-fn crc_table() -> &'static [u32; 256] {
-    static T: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let mut table = [0u32; 256];
-        for (n, slot) in table.iter_mut().enumerate() {
-            let mut c = n as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            }
-            *slot = c;
-        }
-        table
-    })
-}
+/// `java.util.zip.CRC32` (IEEE 802.3, reflected), via `crc32fast` (table-free SIMD where available).
+pub struct Crc32(crc32fast::Hasher);
 
 impl Crc32 {
     pub fn new() -> Crc32 {
-        Crc32(0xFFFF_FFFF)
+        Crc32(crc32fast::Hasher::new())
     }
     pub fn update(&mut self, bytes: &[u8]) {
-        let table = crc_table();
-        for &b in bytes {
-            self.0 = table[((self.0 ^ b as u32) & 0xFF) as usize] ^ (self.0 >> 8);
-        }
+        self.0.update(bytes);
     }
     pub fn value(&self) -> u32 {
-        !self.0
+        self.0.clone().finalize()
     }
 }
 
@@ -470,32 +467,30 @@ pub fn view_block(
     if a != codes.len() {
         return Err(format!("encoded {a} actions for {}", codes.len()));
     }
-    let mut regions = Vec::with_capacity(1 << 16);
-    writer.regions(&mut regions);
-    let mut tail = Vec::with_capacity(12 * a);
-    put_i32(&mut tail, codes);
-    for x in 0..a {
-        tail.extend_from_slice(&writer.prior_shanten(x).to_le_bytes());
-    }
-    for x in 0..a {
-        tail.extend_from_slice(&writer.prior_ukeire(x).to_le_bytes());
-    }
+    const HEAD: usize = 4 * (4 + META_COLUMNS);
+    let regions = writer.region_bytes();
+    let mut out = Vec::with_capacity(HEAD + regions + 12 * a);
     let mut row: [i32; META_COLUMNS] =
         [seat, kind.ordinal(), CHOICE_UNOBSERVED, -1, cause_event, -1, round_index, honba, e as i32, t as i32, a as i32, 0, 0, -1, cause_event];
-    let mut crc = Crc32::new();
-    crc.update(&regions);
-    for (c, &v) in row.iter().enumerate() {
-        if c != META_EVENT_START && c != META_CRC {
-            crc.update(&v.to_le_bytes());
-        }
-    }
-    crc.update(&tail);
-    row[META_CRC] = crc.value() as i32;
-    let mut out = Vec::with_capacity(4 * (4 + META_COLUMNS) + regions.len() + tail.len());
     put_i32(&mut out, &[1, t as i32, a as i32, e as i32]);
     put_i32(&mut out, &row);
-    out.extend_from_slice(&regions);
-    out.extend_from_slice(&tail);
+    writer.regions(&mut out);
+    put_i32(&mut out, codes);
+    put_f32(&mut out, &writer.prior_shanten[..a]);
+    put_f32(&mut out, &writer.prior_ukeire[..a]);
+    let mut crc = Crc32::new();
+    crc.update(&out[HEAD..HEAD + regions]);
+    let mut covered = Vec::with_capacity(4 * META_COLUMNS);
+    for (c, &v) in row.iter().enumerate() {
+        if c != META_EVENT_START && c != META_CRC {
+            covered.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    crc.update(&covered);
+    crc.update(&out[HEAD + regions..]);
+    row[META_CRC] = crc.value() as i32;
+    let at = 4 * (4 + META_CRC);
+    out[at..at + 4].copy_from_slice(&row[META_CRC].to_le_bytes());
     Ok(out)
 }
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Live adapter: drives one [`Tokenizer`] per (game, seat) plus one omniscient tokenizer per game from
+//! Live adapter: drives one [`Tokenizer`] per (game, seat) plus (optional) one omniscient tokenizer per game from
 //! `VecEnv.poll(omniscient=True)` output, so that the live token streams equal the shard tokenization of the
 //! finished game.
 //!
@@ -51,37 +51,37 @@ struct Held {
 }
 
 struct Game {
-    /// 0..4 player views, 4 omniscient
+    /// 0..4 player views, then (if wanted) the omniscient one
     tk: Vec<Tokenizer>,
     held: [Vec<Held>; 4],
     tent: [Option<Tokenizer>; 4],
 }
 
 pub struct Live {
-    aux: bool,
-    rule_flags: u16,
-    format: Format,
     games: Vec<Game>,
     last: Vec<(usize, u8, u64, bool)>,
 }
 
-fn fresh(aux: bool, rule_flags: u16, format: Format) -> Game {
+fn fresh(aux: bool, rule_flags: u16, format: Format, omniscient: bool) -> Game {
     let mut tk: Vec<Tokenizer> = (0..4u8)
         .map(|s| Tokenizer::new(Config { view: View::Player(s), aux, rule_flags, format, tonpuusen: false }))
         .collect();
     // the omniscient view uses the same format as the player views
-    tk.push(Tokenizer::new(Config { view: View::Omni, aux: false, rule_flags, format, tonpuusen: false }));
+    if omniscient {
+        tk.push(Tokenizer::new(Config { view: View::Omni, aux: false, rule_flags, format, tonpuusen: false }));
+    }
     Game { tk, held: Default::default(), tent: Default::default() }
 }
 
 impl Live {
     pub fn new(n_games: usize, aux: bool, rule_flags: u16) -> Self {
-        Self::with_format(n_games, aux, rule_flags, Format::Game)
+        Self::with_format(n_games, aux, rule_flags, Format::Game, true)
     }
 
     /// `format` applies to all views, the omniscient one included (round format: absolute seats, `round_format_plan.md` §14).
-    pub fn with_format(n_games: usize, aux: bool, rule_flags: u16, format: Format) -> Self {
-        Live { aux, rule_flags, format, games: (0..n_games).map(|_| fresh(aux, rule_flags, format)).collect(), last: vec![] }
+    /// Without `omniscient` that view is not kept (a fifth of the work of `observe`).
+    pub fn with_format(n_games: usize, aux: bool, rule_flags: u16, format: Format, omniscient: bool) -> Self {
+        Live { games: (0..n_games).map(|_| fresh(aux, rule_flags, format, omniscient)).collect(), last: vec![] }
     }
 
     pub fn n_games(&self) -> usize {
@@ -93,7 +93,7 @@ impl Live {
     pub fn tokenizer(&self, game: usize, seat: Option<u8>) -> Result<&Tokenizer, TokError> {
         let g = self.games.get(game).ok_or_else(|| TokError(format!("bad game {game}")))?;
         Ok(match seat {
-            None => &g.tk[4],
+            None => g.tk.get(4).ok_or_else(|| TokError("this LiveTokenizer keeps no omniscient view".into()))?,
             Some(s) if s < 4 => g.tent[s as usize].as_ref().unwrap_or(&g.tk[s as usize]),
             _ => return Err(TokError("bad seat".into())),
         })
@@ -118,10 +118,10 @@ impl Live {
         }
         for (g, &ng) in p.new_game.iter().enumerate() {
             if ng {
-                self.games[g] = fresh(self.aux, self.rule_flags, self.format);
-            } else {
-                self.games[g].tent = Default::default();
+                self.games[g].tk.iter_mut().for_each(Tokenizer::reset);
+                self.games[g].held.iter_mut().for_each(Vec::clear);
             }
+            self.games[g].tent = Default::default();
         }
         // resolutions of the previous step
         for i in 0..p.res_game.len() {

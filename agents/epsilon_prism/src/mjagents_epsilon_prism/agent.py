@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from . import tables as T
-from .batch import collate, collate_view, collate_views
+from .batch import collate, collate_view
 from .model import EpsilonPrism, Precision, greedy_pick
 from .service import EpsilonService, StepItem
 
@@ -57,12 +57,12 @@ class BatchedAgent:
 
     def __init__(self, model=None, service=None, device="cpu", max_batch=256, return_scores=False,
                  return_embeddings=False, threads=None, followup_timeout=None, ryukyoku_actor=True, ryukyoku_reason=None,
-                 graphs=True, amp=None):
+                 graphs=True, amp="fp16"):
         """followup_timeout: seconds after which a pending riichi discard is forgotten (None = never).
         ryukyoku_actor / ryukyoku_reason shape the kyushu kyuhai reply: the service sends {"type":"ryukyoku","actor":seat};
         `ryukyoku_actor=False` drops the actor, `ryukyoku_reason="kyushu_kyuhai"` adds a reason field.
-        graphs: on CUDA, replay the encoder backbone as CUDA graphs (graphs.BackboneGraphs; max_batch <= 256).
-        amp: None (fp32) | "tf32" | "fp16" | "bf16" (``model.Precision``; CUDA only, ignored on the CPU)."""
+        graphs: run the fused network (graphs.GraphNet: CUDA graphs on a GPU; max_batch <= 256), not the reference.
+        amp: "fp16" | "bf16" | "tf32" | "fp32" / None (``model.Precision``; CUDA only: the CPU always runs fp32)."""
         if threads:
             torch.set_num_threads(threads)
         self.device = device
@@ -71,10 +71,10 @@ class BatchedAgent:
         self.prec = Precision(amp if str(device).startswith("cuda") else None)
         if str(device).startswith("cuda"):   # id checks on the host batch: on the device each one is a sync
             self.model.check_ids, self.model.check_ids_on_host = False, True
-            if graphs:
-                from .graphs import BackboneGraphs
-                self.graphs = BackboneGraphs(self.model, amp=self.prec.amp)
-                max_batch = min(max_batch, self.graphs.max_rows())
+        if graphs:
+            from .graphs import GraphNet
+            self.graphs = GraphNet(self.model, amp=self.prec.amp)
+            max_batch = min(max_batch, self.graphs.max_rows())
         self.service = service or EpsilonService()
         self._own_service = service is None
         self.max_batch = max_batch
@@ -86,8 +86,9 @@ class BatchedAgent:
         self.held = {}                 # stream -> events not yet applied (a window was answered first)
         self.timing = dict(collate=0.0, forward=0.0, decisions=0, steps=0)
         self.merged = True             # rust service: one multi-decision block per step (collate_view), no per-decision parse
-        self.pipeline = 4              # CUDA graphs: split a step into up to this many groups (service || GPU) ...
+        self.pipeline = 2              # CUDA graphs: split a step into up to this many groups (service || GPU) ...
         self.pipeline_min = 16         # ... of at least this many streams each
+        self.encode_threads = 1        # `submit_native`: threads that encode a group (streams share nothing)
 
     # ------------------------------------------------------------------ streams
     def open(self, stream, seat, **kw):
@@ -131,9 +132,10 @@ class BatchedAgent:
             sent[s] = evs
             items.append(StepItem(s, evs, s in reach_allowed, possible_actions.get(s), s in assume_reach_accepted))
         # pipelined: the service encodes group g+1 while the GPU runs group g's network; one sync at the end
-        k = max(1, min(self.pipeline, len(items) // self.pipeline_min)) if self.graphs is not None else 1
+        k = max(1, min(self.pipeline, len(items) // self.pipeline_min)) if self._gpu_graphs() else 1
         out, launched = {}, []
-        if self.graphs is not None and self.merged and self.service.backend == "rust":
+        if self.graphs is not None and self.merged and self.service.backend == "rust" and not (
+                self.return_scores or self.return_embeddings):
             self._step_graphs(items, sent, out, k)
             self.timing["steps"] += 1
             return out
@@ -158,108 +160,81 @@ class BatchedAgent:
         self.timing["steps"] += 1
         return out
 
+    def _gpu_graphs(self):
+        return self.graphs is not None and self.graphs.cuda
+
     def _step_graphs(self, items, sent, out, k):
-        """CUDA-graph path: per group of streams, the service step (CPU) then the backbone graph replay (GPU, queued,
-        so it runs while the next group is encoded), its states copied into one buffer; then one head pass over every
-        decision of the step and a single wait for the picks."""
-        segments, decided, off = [], [], 0
+        """Fused network: per group of streams, the service step (CPU) then the backbone graph replay (GPU, queued,
+        so it runs while the next group is encoded); then one head pass over every decision of the step and a single
+        wait for the picks."""
+        decided = []
+        self.graphs.reset()
         for g in range(k):
             todo = self._service_step(items[g * len(items) // k:(g + 1) * len(items) // k], sent, out)
-            for i in range(0, len(todo), self.max_batch):
-                chunk = todo[i:i + self.max_batch]
-                t0 = time.perf_counter()
-                view, r0 = chunk[0][0].view, chunk[0][0].row
-                if [r.row for r, _ in chunk] != list(range(r0, r0 + len(chunk))) or any(r.view is not view for r, _ in chunk):
-                    raise RuntimeError("merged decisions are not consecutive rows of one view")
-                batch = collate_view(view, r0, r0 + len(chunk))
-                if self.model.check_ids_on_host:
-                    self.model.check_batch_ids(batch)
-                self.graphs.load(batch)
-                t1 = time.perf_counter()
-                with torch.inference_mode(), self.prec:
-                    st, _ = self.graphs.run()
-                    self._states(off + len(chunk))[off:off + len(chunk)].copy_(st)
-                off += len(chunk)
-                segments.append((view, r0, r0 + len(chunk)))
-                decided += chunk
-                self.timing["collate"] += t1 - t0
-                self.timing["forward"] += time.perf_counter() - t1
-        if not decided:
-            return
+            if not todo:
+                continue
+            view = todo[0][0].view
+            order = sorted(range(len(todo)), key=lambda i: todo[i][0].row)
+            if [todo[i][0].row for i in order] != list(range(view.D)) or any(r.view is not view for r, _ in todo):
+                raise RuntimeError("merged decisions are not the rows of one view")
+            t0 = time.perf_counter()
+            self.graphs.add(view.block, self.max_batch)
+            self.timing["forward"] += time.perf_counter() - t0
+            decided += [todo[i] for i in order]
         t0 = time.perf_counter()
-        batch = collate_views(segments).to(self.device)
-        t1 = time.perf_counter()
-        with torch.inference_mode(), self.prec:
-            res = self.model(batch, states=self._states_buf[:off])
-            picks = res["greedy"].cpu().numpy()                 # the one wait for the GPU
-            scores = [x.cpu().numpy() for x in res["scores_ragged"]] if self.return_scores else None
-            emb = res["round_state"].cpu().numpy() if self.return_embeddings else None
-        self.timing["collate"] += t1 - t0
-        self.timing["forward"] += time.perf_counter() - t1
+        picks = self.graphs.finish()
+        self.timing["forward"] += time.perf_counter() - t0
         self.timing["decisions"] += len(decided)
         for j, (r, common) in enumerate(decided):
-            out[r.stream] = self._reply(r, int(picks[j]), scores[j] if scores else None,
-                                        emb[j] if emb is not None else None, common)
+            out[r.stream] = self._reply(r, int(picks[j]), None, None, common)
 
     def decide_native(self, native, n_req):
         """The network's pick (Epsilon legal-list index) of every request of an ``epsilon_rs.NativeAgent`` poll that needs
-        one: requests are encoded in groups (Rust, parallel), each group's backbone queued on the GPU (CUDA graphs)
-        while the next is encoded, then one head pass over all of them and one wait. Returns int64 picks in row order."""
+        one: requests are encoded in groups (Rust), each group's backbone queued on the GPU (CUDA graphs) while the next is
+        encoded, then one head pass over all of them and one wait. Returns int64 picks in row order."""
+        return self.collect_native(self.submit_native(native, n_req))
+
+    def submit_native(self, native, n_req, groups=None):
+        """``decide_native`` up to the wait: everything is encoded and queued. The result goes to ``collect_native``; other
+        steps (of other ``NativeAgent``s) may be submitted before that. ``groups``: instead of up to ``pipeline`` (1: when
+        the GPU has another step to work on meanwhile, one large batch is cheaper than starting early)."""
         from .encoded import View
-        k = max(1, min(self.pipeline, n_req // self.pipeline_min)) if self.graphs is not None else 1
-        segments, off, picks = [], 0, []
+        k = max(1, min(groups or self.pipeline, n_req // self.pipeline_min)) if self._gpu_graphs() else 1
+        picks = []
+        if self.graphs is not None:
+            self.graphs.reset()
         for g in range(k):
             t0 = time.perf_counter()
-            block, rows = native.encode(g * n_req // k, (g + 1) * n_req // k)
-            self.timing["service"] = self.timing.get("service", 0.0) + time.perf_counter() - t0
+            block, rows = native.encode(g * n_req // k, (g + 1) * n_req // k, self.encode_threads)
+            t1 = time.perf_counter()
+            self.timing["service"] = self.timing.get("service", 0.0) + t1 - t0
             if not rows:
                 continue
-            view = View(self.service._shard, None, block, raw=True)
-            if self.model.check_ids_on_host:
-                self.model.check_view_ids(view)       # every row of the view, once (before anything reaches the GPU)
-            if self.graphs is None:
-                spans = [(r0, min(rows, r0 + self.max_batch)) for r0 in range(0, rows, self.max_batch)]
-            else:   # rows come sorted by event count: replays of similar length (little padding)
-                spans = self.graphs.split(view.arrays["ROW_COLUMN"][:, T.ROW_COL["EVENTS"]], self.max_batch)
-            for r0, r1 in spans:
-                t0 = time.perf_counter()
-                if self.graphs is None:               # eager (CPU): whole forward per chunk
+            self.timing["decisions"] += rows
+            if self.graphs is not None:
+                self.graphs.add(block, self.max_batch)      # (its range checks replace check_view_ids)
+            else:                                           # reference network: whole forward per chunk
+                view = View(self.service._shard, None, block, raw=True)
+                if self.model.check_ids_on_host:
+                    self.model.check_view_ids(view)
+                for r0 in range(0, rows, self.max_batch):
                     with torch.inference_mode(), self.prec:
-                        picks.append(self.model(collate_view(view, r0, r1).to(self.device))["greedy"])
-                    continue
-                self.graphs.load_view(view, r0, r1)
-                t1 = time.perf_counter()
-                with torch.inference_mode(), self.prec:
-                    st, _ = self.graphs.run()
-                    self._states(off + r1 - r0)[off:off + r1 - r0].copy_(st)
-                off += r1 - r0
-                segments.append((view, r0, r1))
-                self.timing["collate"] += t1 - t0
-                self.timing["forward"] += time.perf_counter() - t1
-        if self.graphs is None:
-            return torch.cat(picks).cpu().numpy().astype(np.int64) if picks else np.zeros(0, np.int64)
-        if not segments:
-            return np.zeros(0, np.int64)
+                        batch = collate_view(view, r0, min(rows, r0 + self.max_batch)).to(self.device)
+                        picks.append(self.model(batch)["greedy"])
+            self.timing["forward"] += time.perf_counter() - t1
         t0 = time.perf_counter()
-        batch = collate_views(segments).to(self.device)
-        t1 = time.perf_counter()
-        with torch.inference_mode(), self.prec:
-            out = self.model(batch, states=self._states_buf[:off])["greedy"].cpu().numpy().astype(np.int64)
-        self.timing["collate"] += t1 - t0
-        self.timing["forward"] += time.perf_counter() - t1
-        self.timing["decisions"] += off
-        return out
+        job = self.graphs.submit() if self.graphs is not None else picks
+        self.timing["forward"] += time.perf_counter() - t0
+        return job
 
-    def _states(self, n):
-        """The step's backbone-states buffer, at least `n` rows (grown keeping its contents)."""
-        buf = getattr(self, "_states_buf", None)
-        if buf is None or buf.shape[0] < n:
-            new = torch.empty(max(n, 2 * (0 if buf is None else buf.shape[0]), 256), T.FIXED_TOKENS, self.model.hidden,
-                              device=self.device)
-            if buf is not None:
-                new[:buf.shape[0]].copy_(buf)
-            self._states_buf = buf = new
-        return buf
+    def collect_native(self, job):
+        t0 = time.perf_counter()
+        if self.graphs is not None:
+            out = self.graphs.collect(job)
+        else:
+            out = torch.cat(job).cpu().numpy().astype(np.int64) if job else np.zeros(0, np.int64)
+        self.timing["forward"] += time.perf_counter() - t0
+        return out
 
     def _service_step(self, items, sent, out):
         """One service step for `items`; non-decisions go to `out`, decisions are returned as (reply, common)."""
@@ -300,14 +275,13 @@ class BatchedAgent:
             batch = collate([r.decision for r, _ in chunk])
         if self.model.check_ids_on_host:
             self.model.check_batch_ids(batch)        # on the CPU: the device-side check would sync every pack
-        if self.graphs is not None:
-            self.graphs.load(batch)                  # backbone inputs, padded, from the host batch
+        view, states = chunk[0][0].view, None
+        if self.graphs is not None and view is not None:
+            states = self.graphs.states(view.block, r0, r0 + len(chunk))
         batch = batch.to(self.device)
         t1 = time.perf_counter()
         with torch.inference_mode(), self.prec:
-            res = self.model(batch, graphs=self.graphs)
-            if self.return_embeddings and self.graphs is not None:   # a view of the graph's output: the next replay reuses it
-                res["round_state"] = res["round_state"].clone()
+            res = self.model(batch, states=states)
         self.timing["collate"] += t1 - t0
         self.timing["forward"] += time.perf_counter() - t1
         self.timing["decisions"] += len(chunk)

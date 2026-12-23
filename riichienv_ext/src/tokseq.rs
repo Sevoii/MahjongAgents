@@ -302,8 +302,9 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
             out.dec_round.push((tk.round_starts.partition_point(|&s| s <= pos) - 1) as u32);
         }
         out.dec_kan_select.push(d.kan_select);
-        out.dec_class.push(d.class);
-        out.dec_weight.push(f16_bits(d.weight as f32));
+        let grade = d.graded();
+        out.dec_class.push(grade.class);
+        out.dec_weight.push(f16_bits(grade.weight as f32));
         if aux {
             out.aux_opp_tenpai.extend_from_slice(&d.opp_tenpai);
             for k in 0..3 {
@@ -312,7 +313,7 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
                     out.aux_waits.push((w >> t & 1) as u8);
                 }
             }
-            out.aux_shanten.push(d.shanten);
+            out.aux_shanten.push(grade.shanten);
             out.aux_outcome.push(d.outcome);
         }
     }

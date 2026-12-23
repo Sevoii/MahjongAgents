@@ -17,7 +17,7 @@ from mjagents import default_env_factory, load_agent, play_match
 
 
 def bench(name: str, games: int, slots: int, device: str, threads, seed: int, agent_args: dict,
-          warmup: int = 8) -> dict:
+          warmup: int = 8, lanes: int = 1) -> dict:
     t = time.perf_counter()
     kw = dict(agent_args)
     if name not in ("random", "first", "passive"):
@@ -27,7 +27,7 @@ def bench(name: str, games: int, slots: int, device: str, threads, seed: int, ag
     try:
         if warmup:   # first use: CUDA graph captures, cuBLAS / allocator warm-up (not counted)
             play_match(default_env_factory(threads=threads), {name: agent}, [[name] * 4], warmup, seed=seed + 10_000,
-                       slots=warmup)
+                       slots=warmup, lanes=lanes)
         rounds = [0]
 
         def count_rounds(p, _actions):   # one start_kyoku row per round in every game's seat-0 stream
@@ -35,7 +35,7 @@ def bench(name: str, games: int, slots: int, device: str, threads, seed: int, ag
             rounds[0] += int((ky[1::4] - ky[0:-1:4]).sum())
 
         res = play_match(default_env_factory(threads=threads), {name: agent}, [[name] * 4], games, seed=seed,
-                         slots=slots, on_poll=count_rounds)
+                         slots=slots, on_poll=count_rounds, lanes=lanes)
     finally:
         if hasattr(agent, "close"):
             agent.close()
@@ -52,6 +52,7 @@ def main(argv=None):
     ap.add_argument("agents", nargs="+")
     ap.add_argument("--games", type=int, default=64)
     ap.add_argument("--slots", type=int, default=None, help="games at once (default: --games)")
+    ap.add_argument("--lanes", type=int, default=1, help="pools the slots are split into, taking turns on the GPU")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--seed", type=int, default=0)
@@ -70,7 +71,7 @@ def main(argv=None):
         cfg.setdefault(n, {})[k] = val
     rows = []
     for n in a.agents:
-        r = bench(n, a.games, a.slots or a.games, a.device, a.threads, a.seed, cfg.get(n, {}), a.warmup)
+        r = bench(n, a.games, a.slots or a.games, a.device, a.threads, a.seed, cfg.get(n, {}), a.warmup, a.lanes)
         rows.append(r)
         print(f"{r['agent']:>14} {r['device']:>5} {r['games']:>4} games / {r['slots']:>3} slots  "
               f"{r['seconds']:>8.1f} s  {r['games_per_s']:>7.3f} games/s  {r['rounds_per_s']:>7.2f} rounds/s "

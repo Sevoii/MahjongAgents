@@ -216,6 +216,7 @@ impl Slot {
         self.finished_log = None;
         self.error = None;
         self.scheduled = None;
+        self.state.mjai_sink = Some(Vec::new());
         self.advance(cfg);
     }
 
@@ -224,7 +225,7 @@ impl Slot {
         self.begin(cfg, seed, game_id);
     }
 
-    /// Move the engine's new mjai lines into the encoder (and the game log).
+    /// Move the engine's new events into the encoder (and the game log): text from before `begin`, then values.
     fn drain(&mut self, cfg: &Config) -> Result<(), String> {
         let lines = std::mem::take(&mut self.state.mjai_log);
         for line in lines {
@@ -234,6 +235,14 @@ impl Slot {
                 self.game_log.push(line);
             }
         }
+        let mut events = self.state.mjai_sink.take().unwrap_or_default();
+        for v in events.drain(..) {
+            self.enc.push(&v).map_err(|e| format!("event encoder: {e} (event {v})"))?;
+            if cfg.record_logs {
+                self.game_log.push(v.to_string());
+            }
+        }
+        self.state.mjai_sink = Some(events);
         // The engine mirrors every event into four per-seat logs; nobody reads them here.
         for l in self.state.mjai_log_per_player.iter_mut() {
             l.clear();

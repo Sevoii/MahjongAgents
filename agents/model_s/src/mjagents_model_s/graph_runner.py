@@ -17,6 +17,9 @@ Here every forward has one of a few *static* shapes ``(Bq, Np, W)`` instead:
   shape, which is what lets the captured graph read them directly. The graph includes the heads and the pick
   (``pick.pick_round``); its output is one float32 array per row (see ``pick``).
 
+With ``compile`` (see ``CompiledForward``) the forward + pick goes through ``torch.compile`` first, once per shape, and the
+graph records the compiled kernels: replays cost what they always do, without the per-call checks of ``torch.compile``.
+
 With ``cuda_graph=False`` the same static-shape computation runs eagerly (used on CPU and as the graph's reference).
 Captures happen lazily, one graph per shape, all in one memory pool; ``max_graphs`` bounds them (eager beyond that).
 
@@ -30,7 +33,7 @@ import numpy as np
 import torch
 
 from . import pick as P
-from .model.kv_cache import AttnGroup
+from .model.kv_cache import AttnGroup, KVCache
 
 from .model.stage import TOKEN_SECTIONS  # noqa: E402,F401
 
@@ -45,6 +48,57 @@ class StaticPlan:
     def __init__(self, tok_rows, tok_pos, last, groups, gather, n_rows, length, B, N):
         self.tok_rows, self.tok_pos, self.last, self.groups, self.gather = tok_rows, tok_pos, last, groups, gather
         self.n_rows, self.length, self.B, self.N = n_rows, length, B, N
+
+
+def static_plan(t, Ws, n_rows=0):
+    """The plan over the index tensors ``t`` of a staged batch; ``Ws``: key positions of each group of rows."""
+    G, (Bq, S), Np = len(Ws), t["q_idx"].shape, t["tok_rows"].size(0)
+    Bg = Bq // G
+    groups = [AttnGroup(0, Np, S, W, *(t[k][i * Bg:(i + 1) * Bg] for k in ("g_rows", "g_past", "q_idx")), None)
+              for i, W in enumerate(Ws)]
+    return StaticPlan(t["tok_rows"], t["tok_pos"], t["last"], groups, t["gather"], n_rows, max(Ws) if n_rows else 0, Bq, Np)
+
+
+def compile_options(spec):
+    """Keywords for ``torch.compile`` from an agent's ``compile`` argument: None / False (off: None), True (the defaults), the
+    name of a backend, or a dict of keywords."""
+    if spec is None or spec is False:
+        return None
+    opts = {} if spec is True else {"backend": spec} if isinstance(spec, str) else dict(spec)
+    if opts.get("mode") in ("reduce-overhead", "max-autotune"):
+        raise ValueError(f"compile mode {opts['mode']!r} makes CUDA graphs of its own; the agent already does "
+                         "(use 'default' or 'max-autotune-no-cudagraphs')")
+    return opts
+
+
+class CompiledForward:
+    """The static-shape forward + pick under ``torch.compile``, shared by the lanes of an agent.
+
+    Every shape is compiled once, by itself, when it first comes up (a 256-game run has ~15); with ``dynamic=True`` in the
+    options one compilation serves all shapes. All tensors that differ between lanes (staged batch, KV cache) are
+    arguments, so another lane reuses the code; the weights are read in place, so new weights do too."""
+
+    def __init__(self, net, options):
+        self.net, self.options, self.fns = net, {"fullgraph": True, "dynamic": False, **options}, {}
+
+    def __call__(self, key, t, layers, precision, temperature, greedy, with_logp):
+        dynamic = self.options["dynamic"]
+        which = (None if dynamic else key, temperature, greedy, with_logp)
+        fn = self.fns.get(which)
+        if fn is None:
+            net = self.net
+
+            def forward(t, layers, Ws):
+                cache = KVCache(len(layers))
+                cache.layers = list(layers)
+                dec = {k: t[k] for k in t if k.startswith("dec_")}
+                dec["dec_kan_select"] = t["ks"] != 0
+                out = net.decide_packed({**t, **dec}, cache, static_plan(t, Ws))
+                return P.pick_round(out, dec, temperature, greedy, with_logp)
+            limit = {"recompile_limit": 64} if dynamic else {}   # the few shapes that need code of their own (sizes of 1, ...)
+            fn = self.fns[which] = torch.compile(forward, isolate_recompiles=True, **{**limit, **self.options})
+        with torch.no_grad(), precision:
+            return fn(t, layers, key[2:])
 
 
 def split_rows(past, lens, S):
@@ -64,18 +118,19 @@ class Entry:
 
     def __init__(self, key):
         self.key, self.graph, self.res = key, None, None
-        self.batch = self.plan = self.dec = None
+        self.batch = self.plan = self.dec = self.tensors = None
 
 
 class GraphRunner:
     def __init__(self, agent, stage, cache, S=8, row_mult=64, tok_mult=256, w_mult=64, groups=4, cuda_graph=True,
-                 max_graphs=256):
+                 max_graphs=256, compiled=None):
         self.agent, self.stage, self.cache = agent, stage, cache
         self.S, self.row_mult, self.tok_mult, self.w_mult, self.G = S, row_mult, tok_mult, w_mult, groups
         if row_mult % groups:
             raise ValueError("row_mult must be a multiple of the number of width groups")
         self.cuda_graph = cuda_graph and agent.device.type == "cuda"
         self.max_graphs = max_graphs
+        self.compiled = compiled
         self.entries = {}
         self.pool = torch.cuda.graph_pool_handle() if self.cuda_graph else None
         self.gen = stage.generation
@@ -103,12 +158,12 @@ class GraphRunner:
         if ent is not None:
             return ent
         ent = Entry(key)
-        ent.batch, ent.plan, ent.dec = self._views(key, lay)
+        ent.batch, ent.plan, ent.dec, ent.tensors = self._views(key, lay)
         return ent
 
     def _views(self, key, lay):
         Bq, Np, *Ws = key
-        S, G, st = self.S, self.G, self.stage
+        S, st = self.S, self.stage
         off, n_i64, o_i64, o_u, _ = lay
         import riichienv_ext as X
         offs = X.packed_layout(Np)[0]
@@ -120,30 +175,39 @@ class GraphRunner:
         def a(name, n):
             return blk[off[name]:off[name] + n]
 
-        Bg = Bq // G
-        rows, past, q_idx = a("g_rows", Bq), a("g_past", Bq), a("q_idx", Bq * S).view(Bq, S)
-        groups = [AttnGroup(0, Np, S, Ws[i], rows[i * Bg:(i + 1) * Bg], past[i * Bg:(i + 1) * Bg],
-                            q_idx[i * Bg:(i + 1) * Bg], None) for i in range(G)]
-        plan = StaticPlan(a("tok_rows", Np), a("tok_pos", Np), a("last", Bq), groups, a("gather", Np), self.cache.n_rows,
-                          max(Ws), Bq, Np)
+        idx = {"tok_rows": a("tok_rows", Np), "tok_pos": a("tok_pos", Np), "last": a("last", Bq), "gather": a("gather", Np),
+               "g_rows": a("g_rows", Bq), "g_past": a("g_past", Bq), "q_idx": a("q_idx", Bq * S).view(Bq, S)}
+        plan = static_plan(idx, Ws, self.cache.n_rows)
         dec = {"dec_mask": a("mask", Bq), "dec_turn_m": a("turn_m", Bq), "dec_disc_m": a("disc_m", Bq),
                "dec_resp_m": a("resp_m", Bq), "ks": a("ks", Bq), "dec_batch": a("dec_batch", Bq)}
         u = st.dev_view(o_u, torch.float32, (Bq, 5))
         if not self.agent.greedy:
             dec["dec_u"] = u
         batch.update(dec)
-        return batch, plan, dec
+        return batch, plan, dec, {**batch, **idx}
 
     # -- one forward -----------------------------------------------------------------------------------------
     def _forward(self, ent):
         ag = self.agent
+        if self.compiled is not None:
+            if self.cache.layers[0] is None:    # allocates the cache, as ordinary (not inference) tensors
+                with torch.inference_mode(False), torch.no_grad():
+                    self._eager(ent)
+            if ent.key in self.entries:         # (not beyond max_graphs)
+                return self.compiled(ent.key, ent.tensors, self.cache.layers, ag.precision(), ag.temperature or 1.0,
+                                     ag.greedy, ag._want_logp)
+        with torch.inference_mode():
+            return self._eager(ent)
+
+    def _eager(self, ent):
+        ag = self.agent
         for grp in ent.plan.groups:
             grp.reset_masks()  # a plan is reused for every batch of its shape: masks depend on this batch's `past`
-        with torch.inference_mode(), ag.precision():
+        with ag.precision():
             # derived inputs are computed here, inside the graph (not once when the views are made)
             dec = dict(ent.dec)
             dec["dec_kan_select"] = dec.pop("ks") != 0
-            out = ag.infer_model.decide_packed(ent.batch | dec, self.cache, ent.plan)
+            out = ag.static_model.decide_packed(ent.batch | dec, self.cache, ent.plan)
             return P.pick_round(out, dec, ag.temperature or 1.0, ag.greedy, ag._want_logp)
 
     def _capture(self, ent, lay):
@@ -165,7 +229,7 @@ class GraphRunner:
                 self._forward(ent)
         torch.cuda.current_stream().wait_stream(s)
         torch.cuda.synchronize()
-        ent.batch, ent.plan, ent.dec = self._views(ent.key, lay)  # fresh plan: its cached masks must be built inside the graph
+        ent.batch, ent.plan, ent.dec, ent.tensors = self._views(ent.key, lay)  # fresh plan: its cached masks must be built inside the graph
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, pool=self.pool, stream=s):
             ent.res = self._forward(ent)
@@ -175,7 +239,8 @@ class GraphRunner:
     def run(self, live, g, s, shift, start, lens, row, dec, u):
         """One forward over B streams (arrays over the streams): `row` cache rows (>= 1), `start` cached positions,
         `lens` suffix lengths, `shift` round starts; `dec` = dict of mask / turn_m / disc_m / resp_m / ks arrays [B];
-        `u` [B, 5] or None. Returns the float32 pick result [B, 1 or 12] on the host (see ``pick.pick_round``)."""
+        `u` [B, 5] or None. Queues the work and returns a function that waits for the float32 pick result [B, 1 or 12]
+        on the host (see ``pick.pick_round``); more forwards may be queued before it is called."""
         st, S = self.stage, self.S
         B = len(lens)
         stream, pr_past, pr_len, pr_start, fin = split_rows(start, lens, S)
@@ -247,7 +312,18 @@ class GraphRunner:
         self.stats["rows_padded"] += Bq
         self.stats["kv_width"] += sum(Ws) * Bg
         res = self._execute(ent)
-        return res.cpu().numpy()[inv[fin]]
+        rows = inv[fin]
+        if res.device.type != "cuda":
+            return lambda: res.numpy()[rows]
+        host = torch.empty(res.shape, dtype=res.dtype, pin_memory=True)
+        host.copy_(res, non_blocking=True)    # a graph's next replay overwrites `res`
+        done = torch.cuda.Event()
+        done.record()
+
+        def wait():
+            done.synchronize()
+            return host.numpy()[rows]
+        return wait
 
     def _execute(self, ent):
         """Run the forward + pick of a staged batch (graph replay or eager); returns the device result."""

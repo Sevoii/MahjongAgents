@@ -73,6 +73,8 @@ pub struct GameState {
     pub mode: GameModeConfig,
     pub game_mode: u8,
     pub skip_mjai_logging: bool,
+    /// When set, new events are appended here as values, and not written as text to `mjai_log` / `mjai_log_per_player`.
+    pub mjai_sink: Option<Vec<Value>>,
     /// How the mjai log is written; the default leaves it unchanged.
     pub mjai_options: MjaiOptions,
     pub seed: Option<u64>,
@@ -156,6 +158,7 @@ impl GameState {
             game_mode,
             skip_mjai_logging,
             mjai_options: MjaiOptions::default(),
+            mjai_sink: None,
             seed,
             rule,
             last_error: None,
@@ -2303,6 +2306,10 @@ impl GameState {
             return;
         }
         self.mjai_options.restrict(&mut event);
+        if let Some(sink) = &mut self.mjai_sink {
+            sink.push(event);
+            return;
+        }
         let json_str = serde_json::to_string(&event).expect("valid JSON");
         self.mjai_log.push(json_str.clone());
 

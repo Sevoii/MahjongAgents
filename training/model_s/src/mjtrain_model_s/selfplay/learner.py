@@ -44,19 +44,25 @@ class LearnerAgent(ModelAgent):
 
     def set_weights(self, state_dict, version: int) -> None:
         """Load new weights (a ``MahjongModel.state_dict()``, any device, ``_orig_mod.`` prefixes tolerated) and stamp
-        the following decisions with `version`. Safe between any two polls, also while games are in flight: only the
+        the following decisions with `version`. Safe between any two polls, also while games are in flight (decisions already
+        submitted to the GPU finish with, and are stamped as, the weights they started with): only the
         weights and the version change; the live tokenizers (token history of every game) are kept and the KV cache is
         invalidated, so the next decision of every stream recomputes its round prefix under the new weights."""
         sd = {(k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k): v for k, v in state_dict.items()}
         self.model.load_state_dict(sd)
         self.refresh_inference_model()
-        self.version = int(version)
+        for a in (self, *self._lanes.values()):  # (the lanes of an agent share its weights)
+            a.version = int(version)
         self.invalidate_cache()
 
-    def act(self, poll) -> np.ndarray:
+    def _begin(self, poll):
         n = int(poll["n_decisions"])
+        # the version of the weights the rows are computed with: `set_weights` may come between ``submit`` and ``act``
         self._beh = {"logp_heads": np.zeros((n, 5), np.float32), "used": np.zeros((n, 5), bool),
-                     "entropy": np.zeros(n, np.float32)}
+                     "entropy": np.zeros(n, np.float32), "version": np.full(n, self.version, np.int32)}
+        return super()._begin(poll)
+
+    def act(self, poll) -> np.ndarray:
         out = super().act(poll)
         m = np.asarray(poll["mask"]).astype(np.uint64)
         forced = (m != 0) & ((m & (m - np.uint64(1))) == 0)
@@ -71,7 +77,6 @@ class LearnerAgent(ModelAgent):
             raise FloatingPointError(f"{bad} non-finite behaviour log-probs / entropies (amp={self.amp_dtype}); "
                                      "fp16 overflow? rerun with --amp bf16")
         b["forced"] = forced
-        b["version"] = np.full(n, self.version, np.int32)
         self.behaviour, self._beh = b, None
         return out
 

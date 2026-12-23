@@ -7,7 +7,7 @@
 //! win's public consequences from `WinSettlementProjection`. Events are copied from the engine's public event log.
 //! The record starts zeroed and a zero field reads its minimum, so minimums are never written (Java's `header` /
 //! `write` / `flag` helpers); one-word records are packed and stored whole.
-use super::event_records::{self, relative};
+use super::event_records::{relative, EventRecords};
 use super::public::PublicObservation;
 use super::reader::Observation;
 use super::schema::{
@@ -77,11 +77,13 @@ impl ObservationWriter {
     }
 
     /// `capture`: writes O for `o` and `legal` (engine order, 1 to 32 actions) into `into`; returns its start.
+    /// `events` are the observer's records of the round so far.
     pub fn capture(
         &mut self,
         o: &PublicObservation,
         kind: DecisionKind,
         legal: &[Action],
+        events: &mut EventRecords,
         into: &mut ObservationArena,
     ) -> Res<usize> {
         if legal.is_empty() {
@@ -100,7 +102,7 @@ impl ObservationWriter {
         words[base..base + 2].copy_from_slice(&self.header_draft);
         self.write_seats(o, words, base)?;
         self.write_hand(o, words, base)?;
-        event_records::write_observation(o.events(), self.observer, words, self.at(base, Section::Event))?;
+        events.write(o.events(), self.observer, &mut words[self.at(base, Section::Event)..])?;
         self.write_legal(legal, words, base)?;
         self.write_wins(o, legal, words, base)?;
 
@@ -108,11 +110,12 @@ impl ObservationWriter {
             let written = Observation::bind(into.words(), base)?;
             (written.count_transitions()?, written.kan_dora_indicators()?)
         };
-        let words = &mut into.words[..];
-        write(words, base, 0, header::TRANSITIONS, transitions, &schema().header)?;
-        let written = Observation::bind(into.words(), base)?;
-        for kan in 0..kans {
-            written.kan_dora_event(kan)?;
+        write(&mut into.words, base, 0, header::TRANSITIONS, transitions, &schema().header)?;
+        if kans > 0 {
+            let written = Observation::bind(into.words(), base)?;
+            for kan in 0..kans {
+                written.kan_dora_event(kan)?;
+            }
         }
         Ok(base)
     }

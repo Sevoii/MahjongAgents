@@ -22,7 +22,6 @@ use crate::tile::{NUM_TILE_TYPES, TON};
 
 type Res<T> = Result<T, String>;
 
-const ALL_SEATS: i32 = (1 << NUM_PLAYERS) - 1;
 
 /// `Twins`: two discards of the same type, tile and red choice are the same move (the network sees one of them).
 pub mod twins {
@@ -80,8 +79,6 @@ pub struct Observation<'a> {
     wins: i32,
     legal: Vec<Action>,
     representatives: Vec<usize>,
-    discarded_seats: i32,
-    meld_made: bool,
 }
 
 impl<'a> Observation<'a> {
@@ -113,11 +110,8 @@ impl<'a> Observation<'a> {
             wins,
             legal,
             representatives: Vec::with_capacity(MAX_LEGAL_ACTIONS),
-            discarded_seats: 0,
-            meld_made: false,
         };
         o.find_representatives();
-        o.scan_events()?;
         Ok(o)
     }
 
@@ -163,14 +157,6 @@ impl<'a> Observation<'a> {
     /// Live wall left (dead wall excluded).
     pub fn remaining_wall(&self) -> Res<i32> {
         self.header(header::WALL)
-    }
-    /// Some seat has not discarded yet.
-    pub fn first_cycle(&self) -> bool {
-        self.discarded_seats != ALL_SEATS
-    }
-    /// A meld (ankan included) was made this round.
-    pub fn call_made(&self) -> bool {
-        self.meld_made
     }
     pub fn furiten_temporary(&self) -> Res<bool> {
         Ok(self.header(header::FURITEN_TEMPORARY)? != 0)
@@ -263,11 +249,6 @@ impl<'a> Observation<'a> {
     }
     pub fn ippatsu(&self, seat: i32) -> Res<bool> {
         Ok(self.seat(seat, seat_bits::IPPATSU)? != 0)
-    }
-    /// The seat has not discarded yet this round.
-    pub fn before_first_discard(&self, seat: i32) -> Res<bool> {
-        check_index(seat, NUM_PLAYERS)?;
-        Ok(self.discarded_seats & (1 << seat) == 0)
     }
     pub fn hand_count(&self, tile: i32) -> Res<i32> {
         schema().hand.get_at(self.words, self.at(Section::Hand), 0, hand_bits::COUNT, tile)
@@ -486,26 +467,6 @@ impl<'a> Observation<'a> {
             }
             self.representatives.push(found);
         }
-    }
-
-    fn scan_events(&mut self) -> Res<()> {
-        let s = schema();
-        let at = self.at(Section::Event);
-        let mut seats = 0;
-        let mut melds = false;
-        let mut e = 0;
-        while e < self.events && (seats != ALL_SEATS || !melds) {
-            let word = s.event.record(self.words, at, e as usize)?;
-            if s.event.get_word(word, event::KIND)? == EventKind::Discard as i32 {
-                seats |= 1 << s.event.get_word(word, event::AUTHOR)?;
-            } else {
-                melds = true;
-            }
-            e += 1;
-        }
-        self.discarded_seats = seats;
-        self.meld_made = melds;
-        Ok(())
     }
 
     fn own_draw(&self) -> Res<bool> {

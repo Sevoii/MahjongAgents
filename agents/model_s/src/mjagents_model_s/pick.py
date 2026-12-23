@@ -52,7 +52,7 @@ def row_flags(mask, ks, turn_m):
     return is_turn, is_resp, is_turn & ((turn_m & ~1) != 0)
 
 
-@torch.inference_mode()
+@torch.no_grad()    # (not inference_mode: torch.compile cannot trace into that)
 def pick_round(out, d, temperature=1.0, greedy=True, with_logp=False):
     """Masked head outputs ``out`` of N decision rows + the rows' ``d`` (``dec_mask`` int64, ``dec_kan_select`` bool,
     ``dec_turn_m``, and ``dec_u`` float32 [N, 5] unless greedy; all on the logits' device) -> float32 ``[N, 1]`` /

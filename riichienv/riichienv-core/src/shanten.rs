@@ -201,53 +201,116 @@ pub fn calc_normal_shanten(tiles: &[u8; TILE_MAX], len_div3: u8) -> i8 {
     calc_normal(tiles, len_div3)
 }
 
-/// The nyanten keys of a hand's four suits, for re-evaluating the standard-form shanten after changing the counts of
-/// one suit without rehashing the other three (ukeire / improving-tile loops: one suit hash + up to three table reads
-/// per candidate tile instead of four hashes).
-#[derive(Clone, Copy, Debug)]
-pub struct NormalKeys {
-    m: usize,
-    p: usize,
-    s: usize,
-    z: usize,
-    k1: usize,
-    k2: usize,
+/// One suit's nyanten key and its key after drawing each of its ranks (`NO_DRAW` for a rank held four times,
+/// and in a suit of 14 tiles).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SuitDraws {
+    hash: u32,
+    key: u8,
+    draws: [u8; 9],
 }
 
-impl NormalKeys {
-    pub fn new(tiles: &[u8; TILE_MAX]) -> Self {
-        let m = SHUPAI_KEYS[hash_shupai(&tiles[0..9])] as usize;
-        let p = SHUPAI_KEYS[hash_shupai(&tiles[9..18])] as usize;
-        let s = SHUPAI_KEYS[hash_shupai(&tiles[18..27])] as usize;
-        let z = ZIPAI_KEYS[hash_zipai(&tiles[27..34])] as usize;
+const NO_DRAW: u8 = u8::MAX;
+const EMPTY_SUIT: SuitDraws = SuitDraws { hash: u32::MAX, key: 0, draws: [NO_DRAW; 9] };
+
+impl SuitDraws {
+    fn new(tiles: &[u8], hash: usize, honors: bool) -> Self {
+        let (keys, hash_of): (&[u8], fn(&[u8]) -> usize) =
+            if honors { (ZIPAI_KEYS, hash_zipai) } else { (SHUPAI_KEYS, hash_shupai) };
+        let mut c = [0u8; 9];
+        let c = &mut c[..tiles.len()];
+        c.copy_from_slice(tiles);
+        let mut draws = [NO_DRAW; 9];
+        let room = c.iter().sum::<u8>() < 14; // (the hash tables end at 14 tiles)
+        for (r, draw) in draws.iter_mut().enumerate().take(tiles.len()) {
+            if room && c[r] < 4 {
+                c[r] += 1;
+                *draw = keys[hash_of(c)];
+                c[r] -= 1;
+            }
+        }
+        SuitDraws { hash: hash as u32, key: keys[hash], draws }
+    }
+}
+
+/// The standard-form shanten of a hand and, if it has room for one, after each draw. It keeps the suits of the
+/// last hand and a small table of suits seen before, so a run of hands that differ in a tile or two (the hands after
+/// each discard) costs table reads only. One per thread.
+#[derive(Clone, Debug)]
+pub struct DrawShanten {
+    tiles: [u8; TILE_MAX],
+    suits: [SuitDraws; 4],
+    seen: [Vec<SuitDraws>; 2], // number suits, honors
+}
+
+const SEEN_BITS: u32 = 12;
+
+impl Default for DrawShanten {
+    fn default() -> Self {
+        let empty = [0u8; 9];
+        let (suit, honors) = (SuitDraws::new(&empty, 0, false), SuitDraws::new(&empty[..7], 0, true));
+        let seen = || vec![EMPTY_SUIT; 1 << SEEN_BITS];
+        DrawShanten { tiles: [0; TILE_MAX], suits: [suit, suit, suit, honors], seen: [seen(), seen()] }
+    }
+}
+
+impl DrawShanten {
+    pub fn load(&mut self, tiles: &[u8; TILE_MAX]) {
+        for suit in 0..4 {
+            let honors = suit == 3;
+            let range = 9 * suit..if honors { TILE_MAX } else { 9 * suit + 9 };
+            let now = &tiles[range.clone()];
+            if self.tiles[range] == *now {
+                continue;
+            }
+            let hash = if honors { hash_zipai(now) } else { hash_shupai(now) };
+            let slot = (hash as u32).wrapping_mul(0x9E37_79B1) >> (32 - SEEN_BITS);
+            let entry = &mut self.seen[honors as usize][slot as usize];
+            if entry.hash != hash as u32 {
+                *entry = SuitDraws::new(now, hash, honors);
+            }
+            self.suits[suit] = *entry;
+        }
+        self.tiles = *tiles;
+    }
+
+    /// `calc_normal_shanten` of the loaded hand.
+    pub fn shanten(&self, len_div3: u8) -> i8 {
+        let [m, p, s, z] = self.suits.map(|x| x.key as usize);
+        let k2 = KEYS2[KEYS1[m * 126 + p] as usize * 126 + s] as usize;
+        (KEYS3[(k2 * 55 + z) * 5 + len_div3 as usize] as i8) - 1
+    }
+
+    /// The tile types (held fewer than four times) after whose draw `calc_normal_shanten` is below `threshold`.
+    pub fn draws_below(&self, len_div3: u8, threshold: i8) -> u64 {
+        let [m, p, s, z] = self.suits.map(|x| x.key as usize);
         let k1 = KEYS1[m * 126 + p] as usize;
         let k2 = KEYS2[k1 * 126 + s] as usize;
-        NormalKeys { m, p, s, z, k1, k2 }
-    }
-
-    /// `calc_normal_shanten` of the hand these keys were built from.
-    pub fn shanten(&self, len_div3: u8) -> i8 {
-        (KEYS3[(self.k2 * 55 + self.z) * 5 + len_div3 as usize] as i8) - 1
-    }
-
-    /// `calc_normal_shanten(tiles, len_div3)` where `tiles` differs from the keys' hand only in the suit of tile type
-    /// `changed` (0..34).
-    pub fn shanten_changed(&self, tiles: &[u8; TILE_MAX], changed: usize, len_div3: u8) -> i8 {
-        let (k2, z) = match changed / 9 {
-            0 => {
-                let m = SHUPAI_KEYS[hash_shupai(&tiles[0..9])] as usize;
-                let k1 = KEYS1[m * 126 + self.p] as usize;
-                (KEYS2[k1 * 126 + self.s] as usize, self.z)
+        let shanten = |k2: usize, z: usize| (KEYS3[(k2 * 55 + z) * 5 + len_div3 as usize] as i8) - 1;
+        let same = shanten(k2, z) < threshold; // of a draw that leaves its suit's key as it is
+        let mut mask = 0u64;
+        for (suit, x) in self.suits.iter().enumerate() {
+            let ranks = if suit == 3 { 7 } else { 9 };
+            for (rank, &key) in x.draws[..ranks].iter().enumerate() {
+                if key == NO_DRAW {
+                    continue;
+                }
+                let below = if key == x.key {
+                    same
+                } else {
+                    let k = key as usize;
+                    threshold
+                        > match suit {
+                            0 => shanten(KEYS2[KEYS1[k * 126 + p] as usize * 126 + s] as usize, z),
+                            1 => shanten(KEYS2[KEYS1[m * 126 + k] as usize * 126 + s] as usize, z),
+                            2 => shanten(KEYS2[k1 * 126 + k] as usize, z),
+                            _ => shanten(k2, k),
+                        }
+                };
+                mask |= (below as u64) << (9 * suit + rank);
             }
-            1 => {
-                let p = SHUPAI_KEYS[hash_shupai(&tiles[9..18])] as usize;
-                let k1 = KEYS1[self.m * 126 + p] as usize;
-                (KEYS2[k1 * 126 + self.s] as usize, self.z)
-            }
-            2 => (KEYS2[self.k1 * 126 + SHUPAI_KEYS[hash_shupai(&tiles[18..27])] as usize] as usize, self.z),
-            _ => (self.k2, ZIPAI_KEYS[hash_zipai(&tiles[27..34])] as usize),
-        };
-        (KEYS3[(k2 * 55 + z) * 5 + len_div3 as usize] as i8) - 1
+        }
+        mask
     }
 }
 

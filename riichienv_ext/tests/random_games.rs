@@ -215,3 +215,50 @@ fn engine_perspective_logs_match_masking() {
         assert_eq!(enc.table, masked, "engine's own per-seat log (\"?\" tiles) != perspective masking, seat {seat}");
     }
 }
+
+/// The engine skips evaluating a hand for tenpai / a win when its table shanten rules both out
+/// (`state/legal_actions.rs`): that must agree with the evaluator on hands of every size, near-complete ones included.
+#[test]
+fn shanten_rules_out_only_hands_that_cannot_win() {
+    use rand::{rngs::StdRng, RngExt, SeedableRng};
+    use riichienv_core::{agari::is_agari, shanten::calc_shanten_from_counts, types::Hand};
+    let mut rng = StdRng::seed_from_u64(1);
+    let (mut tenpai, mut hopeless) = (0, 0);
+    for i in 0..60_000 {
+        let sets = i % 5; // closed sets still to make
+        let mut c = [0u8; 34];
+        let mut n = 0;
+        let mut add = |tiles: &[usize], c: &mut [u8; 34]| {
+            if n + tiles.len() <= 3 * sets + 1 && tiles.iter().all(|&t| c[t] as usize + tiles.iter().filter(|&&u| u == t).count() <= 4) {
+                tiles.iter().for_each(|&t| c[t] += 1);
+                n += tiles.len();
+            }
+        };
+        match i % 7 {
+            0 if sets == 4 => (0..60).for_each(|_| { let t = rng.random_range(0..34); if c[t] == 0 { add(&[t, t], &mut c) } }), // pairs
+            1 if sets == 4 => (0..60).for_each(|_| { let t = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33][rng.random_range(0..13)]; if c[t] == 0 { add(&[t], &mut c) } }),
+            2..=5 => (0..8).for_each(|_| {
+                let t = rng.random_range(0..34);
+                if t < 27 && t % 9 < 7 && rng.random_range(0..3) > 0 { add(&[t, t + 1, t + 2], &mut c) } else { add(&[t, t, t], &mut c) }
+            }),
+            _ => {}
+        }
+        for _ in 0..500 {
+            add(&[rng.random_range(0..34)], &mut c);
+        }
+        assert_eq!(c.iter().sum::<u8>() as usize, 3 * sets + 1);
+        let wins = (0..34).any(|t| {
+            let mut h = Hand::default();
+            h.counts = c;
+            h.counts[t] += 1;
+            let win = c[t] < 4 && is_agari(&mut h);
+            assert!(!win || calc_shanten_from_counts(&h.counts, sets as u8) < 0, "{:?}", h.counts);
+            win
+        });
+        let shanten = calc_shanten_from_counts(&c, sets as u8);
+        assert!(!wins || shanten <= 0, "{c:?}: tenpai, shanten {shanten}");
+        tenpai += wins as u32;
+        hopeless += (shanten > 0) as u32;
+    }
+    assert!(tenpai > 5_000 && hopeless > 5_000, "{tenpai} {hopeless}");
+}

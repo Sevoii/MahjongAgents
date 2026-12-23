@@ -9,6 +9,7 @@
 //! bindings in `py` (feature `python`).
 pub mod action;
 pub mod aka_tile_mask;
+pub mod batch;
 pub mod dora;
 pub mod engine;
 pub mod hand;

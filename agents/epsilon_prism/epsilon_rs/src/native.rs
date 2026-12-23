@@ -14,17 +14,13 @@
 //!   engine's exact legal entry; `out` / `exact` then hold the poll's answers.
 use crate::input::merge_blocks;
 use crate::service::{Legal, StepOptions, StepResult, Stream, Workspace};
+use crate::round::event::{self, Body, CallKind, Consumed, Event, EventKind, Move, MoveKind, StartKyoku, HIDDEN};
 use serde_json::{json, Map, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Mutex;
 
 type Res<T> = Result<T, String>;
 
-const HIDDEN: u8 = 255;
-const TILES: [&str; 37] = [
-    "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m", "1p", "2p", "3p", "4p", "5p", "6p", "7p", "8p", "9p", "1s", "2s",
-    "3s", "4s", "5s", "6s", "7s", "8s", "9s", "E", "S", "W", "N", "P", "F", "C", "5mr", "5pr", "5sr",
-];
-const BAKAZE: [&str; 4] = ["E", "S", "W", "N"];
 // VecEnv event row types
 const T_START_GAME: u8 = 0;
 const T_START_KYOKU: u8 = 1;
@@ -55,29 +51,15 @@ const L_ANKAN: u8 = 8;
 const L_KAKAN: u8 = 9;
 const L_KYUSHU: u8 = 10;
 
-fn tname(x: u8) -> &'static str {
-    TILES.get(x as usize).copied().unwrap_or("?")
-}
-
-/// 136-id -> mjai name (red fives 16 / 52 / 88 -> 5mr / 5pr / 5sr).
-fn name136(t: u8) -> &'static str {
+/// 136-id -> tile code (red fives 16 / 52 / 88).
+fn code136(t: u8) -> u8 {
     match t {
-        16 => "5mr",
-        52 => "5pr",
-        88 => "5sr",
-        _ => TILES[(t / 4) as usize],
+        HIDDEN => HIDDEN,
+        16 => 34,
+        52 => 35,
+        88 => 36,
+        _ => t / 4,
     }
-}
-
-/// Tile name -> type 0-33 (red fives -> their five).
-fn name_kind(t: &str) -> Option<usize> {
-    let i = TILES.iter().position(|x| *x == t)?;
-    Some(match i {
-        34 => 4,
-        35 => 13,
-        36 => 22,
-        _ => i,
-    })
 }
 
 /// The poll arrays the agent reads (`riichienv_ext.VecEnv.poll()`, perspective streams `k = 4 * game + seat`).
@@ -117,42 +99,30 @@ pub struct Poll {
 }
 
 /// One engine legal action as `EpsilonVecEnvAgent._legal` sees it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct EngineLegal {
     ty: u8,
-    tile: Option<&'static str>,
-    cons: Vec<&'static str>, // sorted
+    tile: u8,      // code; HIDDEN: none
+    cons: [u8; 4], // codes, sorted, padded with HIDDEN
     tsumogiri: bool,
-}
-
-/// `vecenv.ScoreTracker`.
-#[derive(Clone)]
-struct Scores {
-    scores: [i64; 4],
-    kyotaku: i64,
-}
-
-impl Default for Scores {
-    fn default() -> Self {
-        Scores { scores: [25000; 4], kyotaku: 0 }
-    }
 }
 
 /// One controlled (game, seat): the service stream plus what `EpsilonVecEnvAgent` / `BatchedAgent` kept for it.
 struct Seat {
     stream: Stream,
-    scores: Scores,
-    events: Vec<Value>,
+    /// `vecenv.ScoreTracker`
+    scores: [i32; 4],
+    events: Vec<Event>,
     riichi_pending: bool,
-    sent: Option<Value>,
-    pending_discard: Option<Value>,
+    sent: Option<Move>,
+    pending_discard: Option<Move>,
 }
 
 impl Seat {
     fn new(id: String, seat: i32) -> Seat {
         Seat {
             stream: Stream::new(&id, seat, true, true),
-            scores: Scores::default(),
+            scores: [25000; 4],
             events: Vec::new(),
             riichi_pending: false,
             sent: None,
@@ -167,7 +137,7 @@ enum Reply {
     /// error, or a window Epsilon does not see ("none"): fallback
     Fail { error: bool },
     /// an mjai move to play (forced in Epsilon's list, or the riichi follow-up discard)
-    Move(Value),
+    Move(Move),
     /// needs the network: Epsilon's legal list (the block went into the merged block)
     Net(Vec<Legal>),
 }
@@ -202,9 +172,10 @@ pub struct Stats {
 
 #[derive(Default)]
 pub struct NativeAgent {
-    seats: Vec<Option<Seat>>,
+    seats: Vec<Option<Box<Seat>>>, // boxed: `encode` takes them out and puts them back
     gen: u64,
-    ws: Workspace,
+    /// one per encoding thread
+    workspaces: Vec<Workspace>,
     reqs: Vec<Request>,
     net: Vec<usize>, // requests waiting for a network pick, in block-row order
     leg_idx: Vec<u8>,
@@ -214,6 +185,11 @@ pub struct NativeAgent {
     pub stats: Stats,
     pub strict: bool,
 }
+
+/// Requests below which another thread costs more than it saves.
+const MIN_PER_THREAD: usize = 8;
+/// Requests a thread takes at a time.
+const CHUNK: usize = 4;
 
 /// `fallback`: win > pass > lowest legal bit (kan-select rows: lowest bit).
 fn fallback(mask: u64, kan_select: bool) -> i16 {
@@ -227,67 +203,32 @@ fn fallback(mask: u64, kan_select: bool) -> i16 {
     mask.trailing_zeros() as i16
 }
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
-}
-
-fn sorted_names(v: Option<&Value>) -> Vec<String> {
-    let mut c: Vec<String> = v.and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-    c.sort();
-    c
-}
-
 /// `legal_entry`: the engine action that is exactly the mjai `m`.
-fn legal_entry(m: &Value, legal: &[EngineLegal]) -> Option<usize> {
-    let t = s(m, "type")?;
-    let types: &[u8] = match t.as_str() {
-        "dahai" => &[L_DISCARD],
-        "chi" => &[L_CHI],
-        "pon" => &[L_PON],
-        "daiminkan" => &[L_DAIMINKAN],
-        "ankan" => &[L_ANKAN],
-        "kakan" => &[L_KAKAN],
-        "reach" => &[L_RIICHI],
-        "hora" => &[L_RON, L_TSUMO],
-        "ryukyoku" => &[L_KYUSHU],
-        "none" => &[L_PASS],
-        _ => return None,
+fn legal_entry(m: &Move, legal: &[EngineLegal]) -> Option<usize> {
+    let types: &[u8] = match m.kind {
+        MoveKind::Dahai => &[L_DISCARD],
+        MoveKind::Chi => &[L_CHI],
+        MoveKind::Pon => &[L_PON],
+        MoveKind::Daiminkan => &[L_DAIMINKAN],
+        MoveKind::Ankan => &[L_ANKAN],
+        MoveKind::Kakan => &[L_KAKAN],
+        MoveKind::Reach => &[L_RIICHI],
+        MoveKind::Hora => &[L_RON, L_TSUMO],
+        MoveKind::Ryukyoku => &[L_KYUSHU],
+        MoveKind::None => &[L_PASS],
     };
-    let pai = s(m, "pai");
-    for (i, e) in legal.iter().enumerate() {
-        if !types.contains(&e.ty) {
-            continue;
-        }
-        match t.as_str() {
-            "dahai" => {
-                let ts = m.get("tsumogiri").and_then(Value::as_bool).unwrap_or(false);
-                if e.tile.map(str::to_string) == pai && e.tsumogiri == ts {
-                    return Some(i);
-                }
+    let cons = m.consumed.sorted();
+    let same_kind = |a: u8, b: u8| a != HIDDEN && b != HIDDEN && event::kind_of(a) == event::kind_of(b);
+    legal.iter().position(|e| {
+        types.contains(&e.ty)
+            && match m.kind {
+                MoveKind::Dahai => e.tile == m.pai && e.tsumogiri == m.tsumogiri,
+                MoveKind::Chi | MoveKind::Pon => e.tile == m.pai && e.cons == cons,
+                MoveKind::Daiminkan | MoveKind::Kakan => same_kind(e.tile, m.pai),
+                MoveKind::Ankan => same_kind(e.cons[0], cons[0]),
+                _ => true,
             }
-            "chi" | "pon" => {
-                let cons: Vec<String> = e.cons.iter().map(|x| x.to_string()).collect();
-                if e.tile.map(str::to_string) == pai && cons == sorted_names(m.get("consumed")) {
-                    return Some(i);
-                }
-            }
-            "daiminkan" | "kakan" => {
-                if e.tile.and_then(name_kind).is_some() && e.tile.and_then(name_kind) == pai.as_deref().and_then(name_kind) {
-                    return Some(i);
-                }
-            }
-            "ankan" => {
-                let mc = m.get("consumed").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str);
-                if let (Some(c0), Some(mc)) = (e.cons.first(), mc) {
-                    if name_kind(c0).is_some() && name_kind(c0) == name_kind(mc) {
-                        return Some(i);
-                    }
-                }
-            }
-            _ => return Some(i),
-        }
-    }
-    None
+    })
 }
 
 /// `mortal_pick`: the entry riichienv_ext's Mortal-46 path would play for entry `e`'s id.
@@ -298,7 +239,7 @@ fn mortal_pick(legal: &[EngineLegal], lidx: &[u8], lkan: &[u8], e: usize) -> usi
         if lidx[i] != lidx[e] || lkan[i] != lkan[e] {
             continue;
         }
-        let reds = x.cons.iter().chain(x.tile.iter()).filter(|t| t.ends_with('r')).count();
+        let reds = x.cons.iter().chain([&x.tile]).filter(|&&t| event::is_red(t)).count();
         let sc = (reds, x.tsumogiri);
         if score.map_or(true, |s0| sc > s0) {
             best = i;
@@ -308,92 +249,79 @@ fn mortal_pick(legal: &[EngineLegal], lidx: &[u8], lkan: &[u8], e: usize) -> usi
     best
 }
 
-/// `_same_move`.
-fn same_move(m: &Value, ev: &Value) -> bool {
-    if s(m, "type").as_deref() == Some("dahai") {
-        return s(ev, "pai") == s(m, "pai")
-            && ev.get("tsumogiri").and_then(Value::as_bool).unwrap_or(false) == m.get("tsumogiri").and_then(Value::as_bool).unwrap_or(false);
+/// `_same_move`: `ev` is what the engine played for our `m` (of the same kind).
+fn same_move(m: &Move, ev: &Event) -> bool {
+    match &ev.body {
+        Body::Discard { pai, tsumogiri } => *pai == m.pai && *tsumogiri == m.tsumogiri,
+        Body::Call { pai, consumed, .. } => *pai == m.pai && consumed.sorted() == m.consumed.sorted(),
+        _ => false,
     }
-    s(ev, "pai") == s(m, "pai") && sorted_names(ev.get("consumed")) == sorted_names(m.get("consumed"))
 }
 
-fn names(xs: &[u8]) -> Value {
-    Value::Array(xs.iter().filter(|&&x| x != HIDDEN).map(|&x| json!(tname(x))).collect())
-}
-
-/// `poll_events`: the new rows of perspective stream `k` as the service's event objects.
-fn poll_events(p: &Poll, k: usize, sc: &mut Scores) -> Res<Vec<Value>> {
+/// `poll_events`: the new rows of perspective stream `k` (seat `k % 4`) as the service's events, appended to `out`.
+fn poll_events(p: &Poll, k: usize, sc: &mut [i32; 4], out: &mut Vec<Event>) -> Res<()> {
     let (r0, r1) = (p.ev_offsets[k] as usize, p.ev_offsets[k + 1] as usize);
     let (mut ki, mut oi) = (p.ky_offsets[k] as usize, p.oc_offsets[k] as usize);
-    let mut out = Vec::with_capacity(r1 - r0);
+    out.reserve(r1 - r0);
     for r in r0..r1 {
-        let (a, g, pai) = (p.ev_actor[r] as i64, p.ev_target[r] as i64, p.ev_pai[r]);
-        let cons = &p.ev_consumed[4 * r..4 * r + 4];
-        let e = match p.ev_type[r] {
-            T_TSUMO => json!({"type": "tsumo", "actor": a, "pai": tname(pai)}),
-            T_DAHAI => json!({"type": "dahai", "actor": a, "pai": tname(pai), "tsumogiri": p.ev_flags[r] & 1 == 1}),
+        let (a, g, pai) = (p.ev_actor[r] as i32, p.ev_target[r] as i32, p.ev_pai[r]);
+        let call = |kind: CallKind| Body::Call { kind, target: g, pai, consumed: Consumed::of_row(&p.ev_consumed[4 * r..4 * r + 4]) };
+        out.push(match p.ev_type[r] {
+            T_TSUMO => Event::new(EventKind::Tsumo, a, Body::Draw { pai }),
+            T_DAHAI => Event::new(EventKind::Dahai, a, Body::Discard { pai, tsumogiri: p.ev_flags[r] & 1 == 1 }),
             T_START_KYOKU => {
-                let scores: Vec<i64> = p.ky_scores[4 * ki..4 * ki + 4].iter().map(|&x| x as i64).collect();
-                let tehais: Vec<Value> = (0..4)
-                    .map(|j| Value::Array(p.ky_tehais[52 * ki + 13 * j..52 * ki + 13 * j + 13].iter().map(|&x| json!(tname(x))).collect()))
-                    .collect();
-                let kyotaku = p.ky_kyotaku[ki] as i64;
-                sc.scores.copy_from_slice(&scores);
-                sc.kyotaku = kyotaku;
-                let e = json!({"type": "start_kyoku", "bakaze": BAKAZE[p.ky_bakaze[ki] as usize], "dora_marker": tname(p.ky_dora_marker[ki]),
-                    "kyoku": p.ky_kyoku[ki] as i64, "honba": p.ky_honba[ki] as i64, "kyotaku": kyotaku, "oya": p.ky_oya[ki] as i64,
-                    "scores": scores, "tehais": tehais});
+                sc.copy_from_slice(&p.ky_scores[4 * ki..4 * ki + 4]);
+                let hand = 52 * ki + 13 * (k % 4);
+                let start = StartKyoku {
+                    bakaze: 27 + p.ky_bakaze[ki],
+                    kyoku: p.ky_kyoku[ki] as i32,
+                    honba: p.ky_honba[ki] as i32,
+                    kyotaku: p.ky_kyotaku[ki] as i32,
+                    oya: p.ky_oya[ki] as i32,
+                    dora_marker: p.ky_dora_marker[ki],
+                    scores: *sc,
+                    hand: p.ky_tehais[hand..hand + 13].to_vec(),
+                };
                 ki += 1;
-                e
+                Event::new(EventKind::StartKyoku, -1, Body::Start(Box::new(start)))
             }
-            t @ (T_CHI | T_PON | T_DAIMINKAN) => {
-                let ty = ["chi", "pon", "daiminkan"][(t - T_CHI) as usize];
-                json!({"type": ty, "actor": a, "target": g, "pai": tname(pai), "consumed": names(cons)})
-            }
-            T_KAKAN => json!({"type": "kakan", "actor": a, "pai": tname(pai), "consumed": names(cons)}),
-            T_ANKAN => json!({"type": "ankan", "actor": a, "consumed": names(cons)}),
-            T_DORA => json!({"type": "dora", "dora_marker": tname(pai)}),
-            T_REACH => json!({"type": "reach", "actor": a}),
+            T_CHI => Event::new(EventKind::Chi, a, call(CallKind::Chi)),
+            T_PON => Event::new(EventKind::Pon, a, call(CallKind::Pon)),
+            T_DAIMINKAN => Event::new(EventKind::Daiminkan, a, call(CallKind::Daiminkan)),
+            T_KAKAN => Event::new(EventKind::Kakan, a, call(CallKind::Kakan)),
+            T_ANKAN => Event::new(EventKind::Ankan, a, call(CallKind::Ankan)),
+            T_DORA => Event::new(EventKind::Dora, -1, Body::Marker { pai }),
+            T_REACH => Event::new(EventKind::Reach, a, Body::Empty),
             T_REACH_ACC => {
-                sc.scores[a as usize] -= 1000;
-                sc.kyotaku += 1;
-                let deltas: Vec<i64> = (0..4).map(|i| if i == a { -1000 } else { 0 }).collect();
-                json!({"type": "reach_accepted", "actor": a, "deltas": deltas, "scores": sc.scores.to_vec()})
+                sc[a as usize] -= 1000;
+                Event::new(EventKind::ReachAccepted, a, Body::Scores(Some(*sc)))
             }
             t @ (T_HORA | T_RYUKYOKU) => {
-                let deltas: Vec<i64> = p.oc_deltas[4 * oi..4 * oi + 4].iter().map(|&x| x as i64).collect();
-                let ura = names(&p.oc_ura_markers[5 * oi..5 * oi + 5]);
+                for (s, d) in sc.iter_mut().zip(&p.oc_deltas[4 * oi..4 * oi + 4]) {
+                    *s += d;
+                }
                 oi += 1;
-                for i in 0..4 {
-                    sc.scores[i] += deltas[i];
-                }
-                if deltas.iter().any(|&d| d > 0) {
-                    sc.kyotaku = 0;
-                }
-                if t == T_HORA {
-                    json!({"type": "hora", "actor": a, "target": g, "deltas": deltas, "ura_markers": ura, "scores": sc.scores.to_vec()})
-                } else {
-                    json!({"type": "ryukyoku", "deltas": deltas, "scores": sc.scores.to_vec()})
-                }
+                let (kind, actor) = if t == T_HORA { (EventKind::Hora, a) } else { (EventKind::Ryukyoku, -1) };
+                Event::new(kind, actor, Body::Scores(Some(*sc)))
             }
-            T_START_GAME => json!({"type": "start_game", "names": ["p0", "p1", "p2", "p3"]}),
-            T_END_KYOKU => json!({"type": "end_kyoku"}),
-            T_END_GAME => json!({"type": "end_game"}),
+            T_START_GAME => Event::new(EventKind::StartGame, -1, Body::Empty),
+            T_END_KYOKU => Event::new(EventKind::EndKyoku, -1, Body::Empty),
+            T_END_GAME => Event::new(EventKind::Other, -1, Body::Empty),
             t => return Err(format!("unknown event type {t}")),
-        };
-        out.push(e);
+        });
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `BatchedAgent.step` + `_decide`'s held-window loop for one stream: step its buffered events, re-step the events
 /// left over after a window until none are left; the last reply counts. Returns (reply, stale windows).
 fn step_seat(ws: &mut Workspace, seat: &mut Seat) -> (Reply, Option<Vec<u8>>, u64) {
     let opts = StepOptions::default();
-    let mut todo = std::mem::take(&mut seat.events);
+    let mut events = std::mem::take(&mut seat.events);
+    let mut from = 0;
     let mut stale = 0;
     loop {
-        let r: StepResult = match catch_unwind(AssertUnwindSafe(|| ws.step_inner(&mut seat.stream, &todo, &opts))) {
+        let mut r: StepResult = match catch_unwind(AssertUnwindSafe(|| ws.step_inner(&mut seat.stream, &events[from..], &opts))) {
             Ok(r) => r,
             Err(_) => {
                 let (id, st) = (seat.stream.id.clone(), seat.stream.seat);
@@ -403,8 +331,8 @@ fn step_seat(ws: &mut Workspace, seat: &mut Seat) -> (Reply, Option<Vec<u8>>, u6
                 StepResult::error(&id, "panic".into())
             }
         };
-        let rest: Vec<Value> = if r.kind != "error" { todo.get(r.consumed.max(0) as usize..).unwrap_or(&[]).to_vec() } else { Vec::new() };
-        let (reply, block) = match r.kind.as_str() {
+        from = if r.kind == "error" { events.len() } else { (from + r.consumed.max(0) as usize).min(events.len()) };
+        let (reply, block) = match r.kind {
             "error" => {
                 seat.pending_discard = None;
                 (Reply::Fail { error: true }, None)
@@ -415,12 +343,14 @@ fn step_seat(ws: &mut Workspace, seat: &mut Seat) -> (Reply, Option<Vec<u8>>, u6
             },
             "forced" => {
                 let e = &r.legal.as_ref().expect("forced reply has a legal list")[0];
-                seat.pending_discard = e.followup.clone();
-                (Reply::Move(e.mjai.clone()), None)
+                seat.pending_discard = e.followup;
+                (Reply::Move(e.mjai), None)
             }
-            _ => (Reply::Net(r.legal.clone().unwrap_or_default()), r.block),
+            _ => (Reply::Net(r.legal.take().unwrap_or_default()), r.block.take()),
         };
-        if rest.is_empty() {
+        if from == events.len() {
+            events.clear();
+            seat.events = events; // (its capacity)
             return (reply, block, stale);
         }
         // a window the engine went past: its answer is never played. (BatchedAgent ran the network on a stale decision
@@ -429,7 +359,6 @@ fn step_seat(ws: &mut Workspace, seat: &mut Seat) -> (Reply, Option<Vec<u8>>, u6
         if matches!(reply, Reply::Net(_)) {
             seat.pending_discard = None;
         }
-        todo = rest;
     }
 }
 
@@ -444,25 +373,25 @@ impl NativeAgent {
         self.net.clear();
     }
 
-    fn check_moves(stats: &mut Stats, seat: &mut Seat, events: &[Value], strict: bool) -> Res<()> {
-        let Some(sent) = seat.sent.as_ref() else { return Ok(()) };
-        let me = seat.stream.seat as i64;
-        for ev in events {
-            let ty = s(ev, "type").unwrap_or_default();
-            if ev.get("actor").and_then(Value::as_i64) != Some(me) || ty == "reach" || ty == "reach_accepted" {
-                continue;
-            }
-            if Some(ty.as_str()) == s(sent, "type").as_deref() {
-                stats.moves_checked += 1;
-                if !same_move(sent, ev) {
-                    stats.move_mismatch += 1;
-                    if strict {
-                        return Err(format!("sent {sent}, engine played {ev}"));
-                    }
+    /// Our last discard / chi / pon against what the engine played (the seat's new events are `seat.events[from..]`).
+    fn check_moves(stats: &mut Stats, seat: &mut Seat, from: usize, strict: bool) -> Res<()> {
+        let Some(sent) = seat.sent else { return Ok(()) };
+        let me = seat.stream.seat;
+        let own = |ev: &&Event| ev.actor == me && !matches!(ev.kind, EventKind::Reach | EventKind::ReachAccepted);
+        let Some(ev) = seat.events[from..].iter().find(own) else { return Ok(()) };
+        seat.sent = None;
+        let same_kind = matches!(
+            (sent.kind, ev.kind),
+            (MoveKind::Dahai, EventKind::Dahai) | (MoveKind::Chi, EventKind::Chi) | (MoveKind::Pon, EventKind::Pon)
+        );
+        if same_kind {
+            stats.moves_checked += 1;
+            if !same_move(&sent, ev) {
+                stats.move_mismatch += 1;
+                if strict {
+                    return Err(format!("sent {}, engine played {ev:?}", sent.to_json()));
                 }
             }
-            seat.sent = None;
-            return Ok(());
         }
         Ok(())
     }
@@ -485,13 +414,13 @@ impl NativeAgent {
                         self.stats.new_games += 1;
                     }
                     self.gen += 1;
-                    self.seats[key] = Some(Seat::new(format!("{g}_{s_}_{}", self.gen), s_ as i32));
+                    self.seats[key] = Some(Box::new(Seat::new(format!("{g}_{s_}_{}", self.gen), s_ as i32)));
                 }
                 let seat = self.seats[key].as_mut().unwrap();
-                let evs = poll_events(p, key, &mut seat.scores)?;
-                self.stats.events += evs.len() as u64;
-                Self::check_moves(&mut self.stats, seat, &evs, self.strict)?;
-                seat.events.extend(evs);
+                let from = seat.events.len();
+                poll_events(p, key, &mut seat.scores, &mut seat.events)?;
+                self.stats.events += (seat.events.len() - from) as u64;
+                Self::check_moves(&mut self.stats, seat, from, self.strict)?;
             }
         }
         let n = p.game_idx.len();
@@ -515,15 +444,9 @@ impl NativeAgent {
             } else {
                 (lo..hi)
                     .map(|j| {
-                        let mut cons: Vec<&'static str> =
-                            p.leg_consumed[4 * j..4 * j + 4].iter().filter(|&&c| c != HIDDEN).map(|&c| name136(c)).collect();
-                        cons.sort();
-                        EngineLegal {
-                            ty: p.leg_type[j],
-                            tile: (p.leg_tile[j] != HIDDEN).then(|| name136(p.leg_tile[j])),
-                            cons,
-                            tsumogiri: p.leg_tsumogiri[j] != 0,
-                        }
+                        let mut cons: [u8; 4] = std::array::from_fn(|c| code136(p.leg_consumed[4 * j + c]));
+                        cons.sort_unstable();
+                        EngineLegal { ty: p.leg_type[j], tile: code136(p.leg_tile[j]), cons, tsumogiri: p.leg_tsumogiri[j] != 0 }
                     })
                     .collect()
             };
@@ -545,21 +468,39 @@ impl NativeAgent {
         Ok(self.reqs.len())
     }
 
-    /// Step requests `i0 .. i1` (disjoint streams, one thread: single-core work is made faster, not spread). Resolves the ones that need
-    /// no network; returns the merged block of the others (empty: none) and their count.
-    pub fn encode(&mut self, i0: usize, i1: usize) -> Res<(Vec<u8>, usize)> {
+    /// Step requests `i0 .. i1` (disjoint streams) on `threads` threads, this one included. Resolves the ones that need no
+    /// network; returns the merged block of the others (empty: none) and their count, the same for any number of threads.
+    pub fn encode(&mut self, i0: usize, i1: usize, threads: usize) -> Res<(Vec<u8>, usize)> {
         let i1 = i1.min(self.reqs.len());
         if i0 >= i1 {
             return Ok((Vec::new(), 0));
         }
-        let mut work: Vec<(usize, Seat)> = (i0..i1).map(|r| (r, self.seats[self.reqs[r].key].take().expect("requested stream"))).collect();
-        let results: Vec<(Reply, Option<Vec<u8>>, u64)> = work.iter_mut().map(|(_, seat)| step_seat(&mut self.ws, seat)).collect();
-        for ((r, seat), res) in work.into_iter().zip(results) {
-            let key = self.reqs[r].key;
-            self.seats[key] = Some(seat);
-            self.stats.stale_windows += res.2;
-            self.reqs[r].reply = res.0;
-            self.reqs[r].block = res.1;
+        type Stepped = (Reply, Option<Vec<u8>>, u64);
+        let mut work: Vec<(usize, Box<Seat>, Option<Stepped>)> =
+            (i0..i1).map(|r| (r, self.seats[self.reqs[r].key].take().expect("requested stream"), None)).collect();
+        let threads = threads.min(work.len() / MIN_PER_THREAD).max(1);
+        self.workspaces.resize_with(threads.max(self.workspaces.len()), Workspace::default);
+        {
+            // a few requests at a time, as threads get to them: hands differ a lot in cost
+            let parts = Mutex::new(work.chunks_mut(if threads > 1 { CHUNK } else { i1 - i0 }));
+            let run = |ws: &mut Workspace| loop {
+                let Some(part) = parts.lock().expect("step_seat catches panics").next() else { return };
+                part.iter_mut().for_each(|(_, seat, out)| *out = Some(step_seat(ws, seat)));
+            };
+            let (own, others) = self.workspaces.split_first_mut().expect("at least one thread");
+            std::thread::scope(|s| {
+                others.iter_mut().take(threads - 1).for_each(|ws| {
+                    s.spawn(|| run(ws));
+                });
+                run(own);
+            });
+        }
+        for (r, seat, out) in work {
+            let (reply, block, stale) = out.expect("every request was stepped");
+            self.seats[self.reqs[r].key] = Some(seat);
+            self.stats.stale_windows += stale;
+            self.reqs[r].reply = reply;
+            self.reqs[r].block = block;
         }
         let mut net = Vec::new();
         for r in i0..i1 {
@@ -617,8 +558,8 @@ impl NativeAgent {
             Reply::Move(m) => Some(m),
             Reply::Net(legal) => {
                 let e = legal.get(pick.ok_or("network row without a pick")?).ok_or("pick outside the legal list")?;
-                seat.pending_discard = e.followup.clone();
-                Some(e.mjai.clone())
+                seat.pending_discard = e.followup;
+                Some(e.mjai)
             }
             Reply::Pending => return Err("request was not stepped".into()),
         };
@@ -629,9 +570,8 @@ impl NativeAgent {
             match e {
                 None => self.stats.inexact += 1,
                 Some(_) => {
-                    let ty = s(m, "type").unwrap_or_default();
-                    seat.riichi_pending = ty == "reach";
-                    seat.sent = matches!(ty.as_str(), "dahai" | "chi" | "pon").then(|| m.clone());
+                    seat.riichi_pending = m.kind == MoveKind::Reach;
+                    seat.sent = matches!(m.kind, MoveKind::Dahai | MoveKind::Chi | MoveKind::Pon).then_some(*m);
                 }
             }
         }
@@ -650,7 +590,7 @@ impl NativeAgent {
         self.exact[rq.row] = e as i32;
         let m = mortal_pick(&rq.legal, &self.leg_idx[rq.lo..], &self.leg_kan[rq.lo..], e);
         let (a, b) = (&rq.legal[m], &rq.legal[e]);
-        if (a.tile, &a.cons, a.tsumogiri) != (b.tile, &b.cons, b.tsumogiri) {
+        if (a.tile, a.cons, a.tsumogiri) != (b.tile, b.cons, b.tsumogiri) {
             self.stats.beyond_mortal += 1;
         }
         Ok(())

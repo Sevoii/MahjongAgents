@@ -36,11 +36,17 @@ struct Entry {
 pub struct PublicEventLog {
     entries: Vec<Entry>,
     melds: i32,
+    round: u64,
 }
 
 impl PublicEventLog {
     pub fn size(&self) -> i32 {
         self.entries.len() as i32
+    }
+    /// Changes when the log starts over. Until then events are only appended, and only the last one can still change (a
+    /// call marks the discard it takes), so what was read from the earlier ones can be kept.
+    pub fn round(&self) -> u64 {
+        self.round
     }
     fn at(&self, event: i32) -> Res<&Entry> {
         if event < 0 || event as usize >= self.entries.len() {
@@ -144,6 +150,7 @@ impl PublicEventLog {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.melds = 0;
+        self.round += 1;
     }
 
     fn mark_called(&mut self, caller: i32, meld: &Meld) -> Res<()> {
