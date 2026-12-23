@@ -15,6 +15,9 @@ the same network with
 * residual linears as one in-place ``addmm`` into the fp32 residual (accumulated in fp32, no separate cast and add);
   the FFN's relu^2 stays in the GEMM dtype (on the fp16 path the down projection reads fp16 anyway, and the square of
   an fp16 value rounds the same either way);
+* fp16 only: the embedding, the norms, the split into heads (with rotation and ring writes) and the temporal attention
+  are CUDA kernels (``kernels.py``; ``kernels=False`` runs the torch versions). The attention reads each stream's
+  history where it lies in the ring instead of copying all ``window`` slots of it out first;
 * no host synchronization inside ``step`` (resets via ``torch.where``), so it can be captured;
 * ``step(..., n_out=n)`` returns logits for the first ``n`` rows only: the other rows (frames whose logits nobody
   reads) stop after the last layer has written its k / v, skipping the rest of that layer and the readout;
@@ -61,7 +64,7 @@ class FastMikiri:
     kept). ``graphs=False`` runs eagerly (on CPU use the reference instead)."""
 
     def __init__(self, net: MikiriNet, n_streams: int = 0, graphs: Optional[bool] = None,
-                 buckets=BUCKETS, precision: str = "tf32"):
+                 buckets=BUCKETS, precision: str = "tf32", kernels: bool = True):
         if precision not in ("tf32", "fp16"):
             raise ValueError(f"precision must be 'tf32' or 'fp16', got {precision!r}")
         self.precision = precision
@@ -88,6 +91,15 @@ class FastMikiri:
         self.gain = {k: v.to(mdt) for k, v in net.w.items() if k.endswith("_norm") and v.dim() == 1
                      and k != "actor.output_norm"}
         self.cap = a["window"]
+        self.kernels = bool(kernels) and precision == "fp16" and self.dev.type == "cuda"
+        if self.kernels:
+            from .kernels import Embed, Heads, RingAttention, RmsNorm
+            K, eps, Hq, Hk = a["keys"], a["rms_eps"], a["temporal_heads"], a["temporal_kv_heads"]
+            self.ring_attention = RingAttention(K * Hk, Hq // Hk, self.cap, a["temporal_head_dim"])
+            self.norm = RmsNorm(D, eps)
+            self.spatial_heads = Heads(K, a["spatial_heads"], a["spatial_heads"], a["spatial_head_dim"], eps)
+            self.temporal_heads = Heads(K, Hq, Hk, a["temporal_head_dim"], eps, self.cap)
+            self.embed = Embed(K, a["slots"], D)
         self.n_streams = 0
         self.kv = None
         self.pos = None
@@ -125,7 +137,7 @@ class FastMikiri:
 
     def _norm(self, x):
         """Pre-norm (no gain), in the residual dtype (= the GEMM input dtype)."""
-        return _rms(x, self.a["rms_eps"])
+        return self.norm(x) if self.kernels else _rms(x, self.a["rms_eps"])
 
     def _res(self, x, h, name):
         """x += h @ W^T in place, one GEMM with fp32 accumulation (the sum is rounded to the residual dtype)."""
@@ -138,9 +150,13 @@ class FastMikiri:
         B, K, D = x.shape
         H, d = a["spatial_heads"], a["spatial_head_dim"]
         g = self.gain
-        q, k, v = (self._norm(x) @ self.wb[p + ".qkv.weight"].t()).unflatten(-1, (3, H, d)).unbind(2)
-        q = _rms(q, a["rms_eps"], g[p + ".q_norm"]).transpose(1, 2)      # [B, H, K, d]
-        k = _rms(k, a["rms_eps"], g[p + ".k_norm"]).transpose(1, 2)
+        qkv = self._norm(x) @ self.wb[p + ".qkv.weight"].t()
+        q, k, v = qkv.unflatten(-1, (3, H, d)).unbind(2)
+        if self.kernels:
+            self.spatial_heads.spatial(qkv, w[p + ".q_norm"], w[p + ".k_norm"])
+        else:
+            q, k = _rms(q, a["rms_eps"], g[p + ".q_norm"]), _rms(k, a["rms_eps"], g[p + ".k_norm"])
+        q, k = q.transpose(1, 2), k.transpose(1, 2)                       # [B, H, K, d]
         o = F.scaled_dot_product_attention(q, k, v.transpose(1, 2))
         return self._res(x, o.transpose(1, 2).reshape(B, K, H * d), p + ".output.weight")
 
@@ -148,12 +164,21 @@ class FastMikiri:
         h = torch.relu_(self._norm(x) @ self.wb[p + ".up.weight"].t())
         return self._res(x, h.mul_(h), p + ".down.weight")
 
-    def _temporal(self, x, p, layer, idx, slot, rope, valid, n=None):
+    def _temporal(self, x, p, layer, idx, slot, rope, count, n=None):
         a, g = self.a, self.gain
         B, K, D = x.shape
         Hq, Hk, d = a["temporal_heads"], a["temporal_kv_heads"], a["temporal_head_dim"]
         G = Hq // Hk                                                      # q head h uses kv head h // G
         qkv = self._norm(x) @ self.wb[p + ".qkv.weight"].t()
+        if self.kernels:
+            keys, values = self.kv[layer, 0], self.kv[layer, 1]
+            q = self.temporal_heads.temporal_(qkv, self.w[p + ".q_norm"], self.w[p + ".k_norm"], rope, keys, values, idx, slot)
+            if n is not None:
+                x, q, idx, count, B = x[:n], q[:n], idx[:n], count[:n], n
+            if B == 0:
+                return x
+            o = self.ring_attention(q.view(B, K * Hk, G, d), keys, values, idx, count)
+            return self._res(x, o.view(B, K, Hq * d), p + ".output.weight")
         q = _rms(qkv[..., :Hq * d].unflatten(-1, (Hq, d)), a["rms_eps"], g[p + ".q_norm"])
         k = _rms(qkv[..., Hq * d:(Hq + Hk) * d].unflatten(-1, (Hk, d)), a["rms_eps"], g[p + ".k_norm"])
         v = qkv[..., (Hq + Hk) * d:]
@@ -164,9 +189,12 @@ class FastMikiri:
         ring_k[idx[:, None], heads[None], slot[:, None]] = k.to(bf).to(rdt)                         # bf16-rounded
         ring_v[idx[:, None], heads[None], slot[:, None]] = v.reshape(B, K * Hk, d).to(bf).to(rdt)
         if n is not None:   # only the first n rows go on (their leading slice is a view): the others stop here
-            x, q, idx, valid, B = x[:n], q[:n], idx[:n], valid[:n], n
+            x, q, idx, count, B = x[:n], q[:n], idx[:n], count[:n], n
             rope = tuple(r[:n] for r in rope)
+            if n == 0:
+                return x
         q = self._rotate_heads(q.view(B, K * Hq, d), rope).view(B, K * Hk, G, d)
+        valid = torch.arange(self.cap, device=x.device)[None] < count[:, None]
         hk, hv = ring_k[idx], ring_v[idx]                                 # [B, K*Hk, cap, d]
         md = self.mdt
         if hk.dtype != md:
@@ -187,7 +215,7 @@ class FastMikiri:
         past the reference's tolerance)."""
         ang = pos.float()[:, None] * self.net.t_inv[None]                  # [B, d/2]
         c, s = torch.cos(ang), torch.sin(ang)
-        if self.mdt != torch.float16:
+        if self.kernels or self.mdt != torch.float16:
             return c, s
         h = c.shape[1]
         r = torch.zeros(pos.shape[0], 2 * h, 2 * h, device=pos.device)
@@ -213,19 +241,22 @@ class FastMikiri:
         B, K, S = cells.shape
         V = a["cell_vocab"]
         pos = torch.where(reset, torch.zeros_like(idx), self.pos[idx])
-        flat = torch.where(cells >= 0, cells, torch.full_like(cells, V)).view(B * K, S)
-        x = (F.embedding_bag(flat, self.table, mode="sum", padding_idx=V).view(B, K, -1)
-             + self.key_emb[None]).to(self.xdt)
+        if self.kernels:
+            x = self.embed(cells, self.table, self.key_emb)
+        else:
+            flat = torch.where(cells >= 0, cells, torch.full_like(cells, V)).view(B * K, S)
+            x = (F.embedding_bag(flat, self.table, mode="sum", padding_idx=V).view(B, K, -1)
+                 + self.key_emb[None]).to(self.xdt)
         rope = self._rope(pos)
         slot = pos % self.cap
-        valid = torch.arange(self.cap, device=self.dev)[None] <= torch.clamp(pos, max=self.cap - 1)[:, None]
+        count = torch.clamp(pos + 1, max=self.cap)                         # slots of the ring in use, this frame's included
         L = a["layers"]
         n = B if n_out is None else n_out
         for i in range(L):
             p = f"actor.blocks.{i}"
             x = self._spatial(x, p + ".pre_spatial")
             x = self._ffn(x, p + ".pre_ffn")
-            x = self._temporal(x, p + ".temporal", i, idx, slot, rope, valid, n if i == L - 1 else None)
+            x = self._temporal(x, p + ".temporal", i, idx, slot, rope, count, n if i == L - 1 else None)
             if n == 0:
                 break
             x = self._ffn(x, p + ".mid_ffn")

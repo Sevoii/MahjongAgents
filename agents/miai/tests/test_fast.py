@@ -18,11 +18,11 @@ NOOP = 683
 TIE = 0.05      # a greedy flip is accepted only where the oracle's top-2 gap is below this (rounding)
 
 
-def run(graphs: bool, paths, precision="tf32"):
+def run(graphs: bool, paths, precision="tf32", kernels=True):
     from mjagents_miai.fast import FastMikiri
     net = MikiriNet.from_safetensors(DEFAULT_WEIGHTS, "cuda")
     streams = [oracle.load_stream(p) for p in paths]
-    fm = FastMikiri(net, len(streams), graphs=graphs, precision=precision)
+    fm = FastMikiri(net, len(streams), graphs=graphs, precision=precision, kernels=kernels)
     outs = [np.zeros((s.n_frames, 684), np.float32) for s in streams]
     for f in range(max(s.n_frames for s in streams)):
         live = [i for i, s in enumerate(streams) if f < s.n_frames]
@@ -55,11 +55,77 @@ def test_fast_tf32_matches_oracle_greedy():
     assert worst <= 0.05      # the reference's own gate (test_model_parity.TOL)
 
 
-def test_fast_fp16_matches_oracle_greedy():
-    _, worst, dec, agree, ties = run(True, STREAMS, "fp16")
-    print(f"fp16: max_abs_diff={worst:.3f} decisions={dec} agree={agree} near_tie_flips={ties}")
+@pytest.mark.parametrize("kernels", (True, False))
+def test_fast_fp16_matches_oracle_greedy(kernels):
+    outs, worst, dec, agree, ties = run(True, STREAMS, "fp16", kernels)
+    err = np.concatenate([np.abs(o - s.logits)[s.masks.astype(bool)] for o, s in zip(outs, map(oracle.load_stream, STREAMS))])
+    rms, high = float(np.sqrt((err ** 2).mean())), float(np.quantile(err, 0.999))
+    print(f"fp16, kernels={kernels}: rms={rms:.4f} p99.9={high:.4f} max={worst:.3f} decisions={dec} agree={agree} near_tie_flips={ties}")
     assert agree + ties == dec
-    assert np.isfinite(worst) and worst <= 0.1   # measured 0.066; fp16 also rounds the attention inputs
+    # rms / p99.9 measured: 0.0050 / 0.025 with the kernels, 0.0053 / 0.029 without. The maximum is one frame's luck: noise
+    # in the last bit of the norms alone moves the worst frame (stream 20, frame 333) between 0.01 and 0.10
+    assert rms <= 0.006 and high <= 0.035
+    assert worst <= 0.2
+
+
+def test_kernels_match_torch():
+    """Each kernel against the torch operations it replaces, in fp32: within fp16 rounding of the output."""
+    import torch.nn.functional as F
+
+    from mjagents_miai.fast import FastMikiri, _rms
+    from mjagents_miai.model import _rotate
+    net = MikiriNet.from_safetensors(DEFAULT_WEIGHTS, "cuda")
+    fm = FastMikiri(net, 40, precision="fp16")
+    torch.manual_seed(0)
+    B, keys, cap = 13, 39, fm.cap
+
+    def rand(*shape):
+        return 3 * torch.randn(*shape, device="cuda", dtype=torch.half)
+
+    def close(got, want, tol=6e-4):
+        assert float(((got.float() - want.float()).abs() / (want.float().abs() + 0.01)).max()) < tol
+
+    with torch.no_grad():
+        x = rand(B, keys, 512)
+        close(fm.norm(x), _rms(x.float(), 1e-6))
+
+        gq, gk = (net.w[f"actor.blocks.0.pre_spatial.{n}_norm"] for n in "qk")
+        qkv = rand(B, keys, 768)
+        raw = qkv.float().view(B, keys, 12, 64)
+        fm.spatial_heads.spatial(qkv, gq, gk)
+        got = qkv.view(B, keys, 12, 64)
+        close(got[:, :, :4], _rms(raw[:, :, :4], 1e-6, gq))
+        close(got[:, :, 4:8], _rms(raw[:, :, 4:8], 1e-6, gk))
+        assert torch.equal(got[:, :, 8:].float(), raw[:, :, 8:])
+
+        gq, gk = (net.w[f"actor.blocks.0.temporal.{n}_norm"] for n in "qk")
+        qkv = rand(B, keys, 640)
+        raw = qkv.float().view(B, keys, 10, 64)
+        idx, pos = torch.randperm(40, device="cuda")[:B], torch.randint(0, 3 * cap, (B,), device="cuda")
+        slot, rope = pos % cap, fm._rope(pos)
+        cos, sin = (r[:, None, None] for r in rope)
+        fm.kv.fill_(7)
+        q = fm.temporal_heads.temporal_(qkv, gq, gk, rope, fm.kv[0, 0], fm.kv[0, 1], idx, slot)
+        close(q, _rotate(_rms(raw[:, :, :6], 1e-6, gq), cos, sin))
+        k, v = (fm.kv[0, i][idx, :, slot].view(B, keys, 2, 64) for i in (0, 1))
+        close(k, _rotate(_rms(raw[:, :, 6:8], 1e-6, gk), cos, sin), 5e-3)    # rounded to bf16
+        assert torch.equal(v, raw[:, :, 8:].to(torch.bfloat16).half())
+        assert int((fm.kv[0] != 7).any(-1).sum()) == 2 * B * keys * 2 and bool((fm.kv[1:] == 7).all())   # nothing else written
+
+        cells = torch.randint(0, 1451, (B, keys, 72), device="cuda")
+        cells[torch.rand(cells.shape, device="cuda") < 0.3] = -1
+        flat = torch.where(cells < 0, 1451, cells).view(-1, 72)
+        close(fm.embed(cells, fm.table, fm.key_emb),
+              F.embedding_bag(flat, fm.table, mode="sum", padding_idx=1451).view(B, keys, 512) + fm.key_emb)
+
+        fm.kv.normal_()
+        q = rand(B, 78, 3, 64) / 3
+        count = torch.tensor([1, 2, 63, 64, 65, 100, cap - 1, cap, cap, 5, 17, 33, 90], device="cuda")
+        fm.kv[0, :, idx[0], :, 1:] = float("nan")      # slots past the count are not read
+        mask = (torch.arange(cap, device="cuda")[None] < count[:, None])[:, None, None]
+        hist = torch.nan_to_num(fm.kv[0][:, idx].float())
+        want = F.scaled_dot_product_attention(q.float(), hist[0], hist[1], attn_mask=mask)
+        assert float((fm.ring_attention(q, fm.kv[0, 0], fm.kv[0, 1], idx, count).float() - want).abs().max()) < 3e-3
 
 
 def test_graphs_equal_eager():
