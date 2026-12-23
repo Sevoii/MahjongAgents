@@ -13,6 +13,8 @@ every pair from per-token values, looks it up once, and adds the event distance.
 so there is no separate mask. Attention is one
 ``scaled_dot_product_attention`` call per layer.
 
+On a GPU ``kernels.py`` replaces three parts by CUDA kernels of our own (``bias``, ``pack``, ``FusedHead._attend``).
+
 The head returns one value per transition and one delta per gate; ``epsilon_rs.GraphInputs`` writes the inputs
 (``layout`` / ``head_layout``; Rust, ``batch.rs``) and composes those values into scores and picks on the host.
 """
@@ -37,17 +39,17 @@ def layout(R: int, E: int):
     """(name, numpy dtype, shape) of the inputs for ``R`` rows padded to ``E`` events."""
     out = []
     for kind, _, per_row in _KINDS:
-        cfg, n = T.PACKS[kind], R * (E if per_row is None else per_row)
-        out.append((kind + "_ids", np.int32, (n, len(cfg["embedded"]))))
-        out.append((kind + "_dense", np.float32, (n, len(cfg["flags"]) + _SCALARS[kind])))
+        n = R * (E if per_row is None else per_row)
+        out.append((kind + "_category", np.uint8, (n, len(T.VOCAB[kind]))))
+        out.append((kind + "_scalar", np.uint16, (n, _SCALARS[kind])))                      # bfloat16 bits
     return out + [
-        ("safety", np.int32, (R, 34, 3)),        # RELATION.SAFETY of the tile tokens
-        ("ev_tile_owner", np.int32, (R, E)),     # tile * 5 + owner
-        ("ev_key", np.int32, (R, E)),            # riichi phase * 4 + age step, PAD_KEY for padding
-        ("ev_discard", np.int32, (R, E)),        # event number of the owner's last discard (large: none)
-        ("ev_link", np.int32, (R, E)),           # event number the event links to (-1: none)
-        ("seat_key", np.int32, (R, 4, E)),       # key event's riichi phase * 2 + (after the seat's last discard)
-        ("seat_phase", np.int32, (R, E, 4)),     # riichi phase of each seat at a query event
+        ("safety", np.uint8, (R, 34, 3)),        # RELATION.SAFETY of the tile tokens
+        ("ev_tile_owner", np.uint8, (R, E)),     # tile * 5 + owner
+        ("ev_key", np.uint8, (R, E)),            # riichi phase * 4 + age step, PAD_KEY for padding
+        ("ev_discard", np.int16, (R, E)),        # event number of the owner's last discard (large: none)
+        ("ev_link", np.int16, (R, E)),           # event number the event links to (-1: none)
+        ("seat_key", np.uint8, (R, 4, E)),       # key event's riichi phase * 2 + (after the seat's last discard)
+        ("seat_phase", np.uint8, (R, E, 4)),     # riichi phase of each seat at a query event
     ]
 
 
@@ -69,14 +71,14 @@ def head_layout(Tb: int, Kb: int, Gb: int, width: int):
     """(name, numpy dtype, shape) of the head's inputs: ``Tb`` transitions in ``Kb`` groups of up to 8 of the same row, ``Gb``
     gates over <= ``width`` transitions."""
     import epsilon_rs
-    cfg, W = T.PACKS["TRANSITION"], T.TENSORS
-    n = len(cfg["flags"]) + W["TRANSITION_SCALAR"]["width"] + W["DISCARD_EXACT"]["width"]
+    W = T.TENSORS
     return [
-        ("ids", np.int32, (Tb, len(cfg["embedded"]))),
-        ("dense", np.float32, (Tb, n)),          # flags, scalars, DISCARD_EXACT
+        ("category", np.uint8, (Tb, len(T.VOCAB["TRANSITION"]))),
+        ("scalar", np.uint16, (Tb, W["TRANSITION_SCALAR"]["width"])),       # bfloat16 bits
+        ("exact", np.float32, (Tb, W["DISCARD_EXACT"]["width"])),
         ("row", np.int32, (Tb,)),
         ("tile", np.int32, (Tb,)),               # discard after a call, else the main tile (0: none)
-        ("code", np.int32, (Tb, FX)),
+        ("code", np.uint8, (Tb, FX)),
         ("group_row", np.int32, (Kb,)),
         ("members", np.int32, (Kb, epsilon_rs.GraphInputs.GROUP)),   # the group's transitions
         ("slot", np.int32, (Tb,)),               # where a transition is in `members`
@@ -100,7 +102,7 @@ class Fused:
     """The backbone on ``fill``-ed inputs. ``dtype``: float32, bfloat16 or float16, for everything (norms sum their squares in
     float32 inside)."""
 
-    def __init__(self, model, dtype=torch.float32):
+    def __init__(self, model, dtype=torch.float32, kernels: bool = True):
         if model.depth != 2:
             raise NotImplementedError("written for 2 encoder layers")
         self.m, self.dtype, self.device = model, dtype, model.p["04finalNorm_gain"].device
@@ -122,6 +124,12 @@ class Fused:
                            torch.where(ok > 0, ok + 4, torch.where(oq > 0, oq + 8, 0)))
         self._pair = seg(1, first * (rel + 1)) + seg(2, second * (rel - half + 1)) + seg(3, seat)   # [175, 175, 2h]
         self._tables(torch.from_numpy(_FIXED_TILE_OWNER))
+        self.columns = {k: [torch.tensor(T.PACKS[k][c], device=self.device) for c in ("embedded", "offsets", "flags")]
+                        for k in ("ROUND", "SEAT", "TILE", "EVENT", "TRANSITION")}
+        self.bias_kernel = self.attend_kernel = self.pack_kernel = None
+        if kernels and self.device.type == "cuda" and dtype != torch.bfloat16:
+            from .kernels import AttendKernel, BiasKernel, PackKernel
+            self.bias_kernel, self.attend_kernel, self.pack_kernel = BiasKernel(self), AttendKernel(self), PackKernel(self)
 
     def _tables(self, fx):
         """One table with the bias of every kind of token pair, all but the distance between two events: a row of 2h (layers 0
@@ -148,6 +156,8 @@ class Fused:
         small = seg(4, ph[:, None] + 1 + 4 * a[None]) + seg(6, torch.where(fwd > 0, 1, 2 * bwd))[None]
         small = torch.cat([small.reshape(32, -1), torch.full((8, 2 * h), inf)])
         ee = seg(0, 15) + pair[:, :, None] + small
+        self.parts = dict(ff=ff, fe=seg(0, kind * 4 + 3)[:, None] + seg(6, 0) + pair[fx], key=key, after=after[:, 0], ef=ef,
+                          phase=phase, ee=seg(0, 15) + pair, small=small)      # the summands, for `kernels.BiasKernel`
         rows, at = [], 0
 
         def put(x):
@@ -184,6 +194,7 @@ class Fused:
     def bias(self, d, R: int, E: int):
         """The attention biases of both layers: [R, h, S, S] and [R, h, 39, S] (-inf at padded keys)."""
         distance, number = self._bias_static(E)
+        d = {k: d[k].int() for k in ("ev_tile_owner", "ev_key", "ev_discard", "ev_link", "seat_key", "seat_phase", "safety")}
         to, key, safety = d["ev_tile_owner"], d["ev_key"], d["safety"]
         at = torch.empty(R, FX + E, FX + E, dtype=torch.int32, device=self.device)          # rows of the table
         at[:, :FX, :FX] = self.at_ff
@@ -207,13 +218,18 @@ class Fused:
         b1 = _pick(self.rows1, at[:, :FX], self.dtype).permute(0, 3, 1, 2).contiguous()
         return b0, b1
 
+    def pack(self, kind: str, table, category, scalar, exact=None):
+        """What a token's (transition's) embedding projects: the table rows of its embedded columns, its flags and scalars."""
+        embedded, offsets, flags = self.columns[kind]
+        parts = [F.embedding(category[:, embedded].int() + offsets, table).flatten(1), category[:, flags], scalar.view(torch.bfloat16)]
+        return torch.cat([x.to(self.dtype) for x in parts + ([] if exact is None else [exact])], 1)
+
     def embed(self, d, R: int, E: int):
         out = []
         for kind, suffix, per_row in _KINDS:
-            e = F.embedding(d[kind + "_ids"], self.r["01stateEmbedding_table" + suffix]).flatten(1)
+            x = (self.pack_kernel or self.pack)(kind, self.r["01stateEmbedding_table" + suffix], d[kind + "_category"], d[kind + "_scalar"])
             w = "01stateEmbedding_project" + suffix
-            out.append(F.linear(torch.cat([e, d[kind + "_dense"].to(self.dtype)], 1), self.r[w], self.r[w + "Bias"])
-                       .view(R, per_row or E, -1))
+            out.append(F.linear(x, self.r[w], self.r[w + "Bias"]).view(R, per_row or E, -1))
         return torch.cat(out, 1)
 
     def layer(self, n: str, x, bias, Q: int):
@@ -236,7 +252,7 @@ class Fused:
     def __call__(self, d, R: int, E: int):
         """Final states [R, 39, H] and the head's keys and values of them [R, 39, 2A], in ``dtype``."""
         from .model import _rms_norm
-        b0, b1 = self.bias(d, R, E)
+        b0, b1 = (self.bias_kernel or self.bias)(d, R, E)
         x = self.layer("02encoder0_", self.embed(d, R, E), b0, FX + E)
         x = self.layer("03encoder1_", x, b1, FX)
         states = _rms_norm(x, self.r["04finalNorm_gain"], self.m.eps)
@@ -283,12 +299,12 @@ class FusedHead:
         from .model import _rms_norm
         # sums over transitions (softmax weights, values, deltas) in float32, the rest in `dtype`
         p, w, dt, eps, c = self.f.p, self.f.r, self.f.dtype, self.f.m.eps, "05candidate_"
-        row, tile, exact = d["row"], d["tile"], d["dense"][:, -T.TENSORS["DISCARD_EXACT"]["width"]:]
-        packed = torch.cat([F.embedding(d["ids"], w[c + "table"]).flatten(1), d["dense"].to(dt)], 1)
+        row, tile, exact = d["row"], d["tile"], d["exact"]
+        packed = (self.f.pack_kernel or self.f.pack)("TRANSITION", w[c + "table"], d["category"], d["scalar"], exact)
         own = F.embedding(row * FX + TILE0 - 1 + tile.clamp(min=1), states.flatten(0, 1)) * (tile > 0)[:, None]
         z = F.linear(packed, w[c + "project"], w[c + "projectBias"]) + F.linear(own, w[c + "tileEntry"])
         q = F.linear(_rms_norm(z, w[c + "queryNorm"], eps), w[c + "query"], w[c + "queryBias"])
-        z = z + F.linear(self._attend(q, d, memory), w[c + "output"], w[c + "outputBias"])
+        z = z + F.linear((self.f.attend_kernel or self._attend)(q, d, memory), w[c + "output"], w[c + "outputBias"])
         y = F.silu(F.linear(_rms_norm(z, w[c + "ffnNorm"], eps), w[c + "up"], w[c + "upBias"]))
         z = z + F.linear(y, w[c + "down"], w[c + "downBias"])
         n = "06discardValue_"

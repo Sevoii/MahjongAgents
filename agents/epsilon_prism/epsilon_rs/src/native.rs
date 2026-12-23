@@ -17,6 +17,7 @@ use crate::service::{Legal, StepOptions, StepResult, Stream, Workspace};
 use crate::round::event::{self, Body, CallKind, Consumed, Event, EventKind, Move, MoveKind, StartKyoku, HIDDEN};
 use serde_json::{json, Map, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Mutex;
 
 type Res<T> = Result<T, String>;
 
@@ -171,7 +172,7 @@ pub struct Stats {
 
 #[derive(Default)]
 pub struct NativeAgent {
-    seats: Vec<Option<Seat>>,
+    seats: Vec<Option<Box<Seat>>>, // boxed: `encode` takes them out and puts them back
     gen: u64,
     /// one per encoding thread
     workspaces: Vec<Workspace>,
@@ -187,6 +188,8 @@ pub struct NativeAgent {
 
 /// Requests below which another thread costs more than it saves.
 const MIN_PER_THREAD: usize = 8;
+/// Requests a thread takes at a time.
+const CHUNK: usize = 4;
 
 /// `fallback`: win > pass > lowest legal bit (kan-select rows: lowest bit).
 fn fallback(mask: u64, kan_select: bool) -> i16 {
@@ -411,7 +414,7 @@ impl NativeAgent {
                         self.stats.new_games += 1;
                     }
                     self.gen += 1;
-                    self.seats[key] = Some(Seat::new(format!("{g}_{s_}_{}", self.gen), s_ as i32));
+                    self.seats[key] = Some(Box::new(Seat::new(format!("{g}_{s_}_{}", self.gen), s_ as i32)));
                 }
                 let seat = self.seats[key].as_mut().unwrap();
                 let from = seat.events.len();
@@ -472,25 +475,32 @@ impl NativeAgent {
         if i0 >= i1 {
             return Ok((Vec::new(), 0));
         }
-        let mut work: Vec<(usize, Seat)> = (i0..i1).map(|r| (r, self.seats[self.reqs[r].key].take().expect("requested stream"))).collect();
+        type Stepped = (Reply, Option<Vec<u8>>, u64);
+        let mut work: Vec<(usize, Box<Seat>, Option<Stepped>)> =
+            (i0..i1).map(|r| (r, self.seats[self.reqs[r].key].take().expect("requested stream"), None)).collect();
         let threads = threads.min(work.len() / MIN_PER_THREAD).max(1);
         self.workspaces.resize_with(threads.max(self.workspaces.len()), Workspace::default);
-        let per = work.len().div_ceil(threads);
-        let run = |ws: &mut Workspace, part: &mut [(usize, Seat)]| part.iter_mut().map(|(_, s)| step_seat(ws, s)).collect::<Vec<_>>();
-        let mut parts = work.chunks_mut(per).zip(&mut self.workspaces);
-        let (part0, ws0) = parts.next().expect("at least one request");
-        let results: Vec<(Reply, Option<Vec<u8>>, u64)> = std::thread::scope(|s| {
-            let others: Vec<_> = parts.map(|(part, ws)| s.spawn(move || run(ws, part))).collect();
-            let mut all = run(ws0, part0);
-            all.extend(others.into_iter().flat_map(|h| h.join().expect("step_seat catches panics")));
-            all
-        });
-        for ((r, seat), res) in work.into_iter().zip(results) {
-            let key = self.reqs[r].key;
-            self.seats[key] = Some(seat);
-            self.stats.stale_windows += res.2;
-            self.reqs[r].reply = res.0;
-            self.reqs[r].block = res.1;
+        {
+            // a few requests at a time, as threads get to them: hands differ a lot in cost
+            let parts = Mutex::new(work.chunks_mut(if threads > 1 { CHUNK } else { i1 - i0 }));
+            let run = |ws: &mut Workspace| loop {
+                let Some(part) = parts.lock().expect("step_seat catches panics").next() else { return };
+                part.iter_mut().for_each(|(_, seat, out)| *out = Some(step_seat(ws, seat)));
+            };
+            let (own, others) = self.workspaces.split_first_mut().expect("at least one thread");
+            std::thread::scope(|s| {
+                others.iter_mut().take(threads - 1).for_each(|ws| {
+                    s.spawn(|| run(ws));
+                });
+                run(own);
+            });
+        }
+        for (r, seat, out) in work {
+            let (reply, block, stale) = out.expect("every request was stepped");
+            self.seats[self.reqs[r].key] = Some(seat);
+            self.stats.stale_windows += stale;
+            self.reqs[r].reply = reply;
+            self.reqs[r].block = block;
         }
         let mut net = Vec::new();
         for r in i0..i1 {

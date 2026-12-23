@@ -18,6 +18,7 @@ On the CPU the same functions run directly, on exact shapes.
 """
 from __future__ import annotations
 
+import gc
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -78,8 +79,15 @@ class _Graph:
                 fn(d)
         torch.cuda.current_stream().wait_stream(stream)
         self.graph = torch.cuda.CUDAGraph()
-        with torch.no_grad(), prec, torch.cuda.graph(self.graph, pool=pool, stream=stream):
-            self.out = fn(d)
+        # no garbage collection meanwhile: it may free another network's graphs, which invalidates a capture
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            with torch.no_grad(), prec, torch.cuda.graph(self.graph, pool=pool, stream=stream):
+                self.out = fn(d)
+        finally:
+            if collecting:
+                gc.enable()
 
     def replay(self, write):
         """``write(numpy uint8 buffer)`` the inputs, queue their copy and the graph. The output is overwritten by the next
@@ -123,7 +131,8 @@ class GraphNet:
         self._backbones: Dict[Tuple[int, int], _Graph] = {}
         self._heads: Dict[Tuple[int, int, int, int], _Graph] = {}
         self._pools: Dict[str, tuple] = {}
-        self._stream = self._states = self._memory = None
+        self._streams: Dict[str, torch.cuda.Stream] = {}
+        self._states = self._memory = None
         self._idle: List[_Pending] = []             # collected ones, for reuse
         self._blocks: List[bytes] = []
         self._n = 0                                 # rows added since the last finish
@@ -150,28 +159,8 @@ class GraphNet:
             raise ValueError("rows are not sorted by event count")
         top = min(max_rows or self.rows[-1], self.rows[-1], *(() if self.cuda else (self.CPU_ROWS,)))
         fixed, per_token, per_pair = self.COST.get(self.fused.dtype, self.COST_HALF) if self.cuda else self.COST_CPU
-        unit = self.rows[0]
-        m = -(-R // unit)                                   # cuts at R - k * unit
-        at = np.maximum(R - unit * np.arange(m, -1, -1), 0)
-        S = T.FIXED_TOKENS + self._padded(n_events[at[1:] - 1])
-        row_cost = S * (per_token + per_pair * S)           # of a row in a replay that ends at at[j + 1]
-        size = np.array([r // unit for r in self.rows if r <= max(top, unit) and r % unit == 0])
-        best, prev = np.zeros(m + 1), np.zeros(m + 1, int)
-        for j in range(1, m + 1):
-            fits = size[:np.searchsorted(size, j, "right")]
-            # (the first replay may also be a bucket with rows to spare)
-            total = best[j - fits] + fixed + fits * unit * row_cost[j - 1]
-            k = int(total.argmin())
-            best[j], prev[j] = total[k], j - fits[k]
-            if j <= size[-1]:
-                whole = fixed + size[np.searchsorted(size, j)] * unit * row_cost[j - 1]
-                if whole < best[j]:
-                    best[j], prev[j] = whole, 0
-        out, j = [], m
-        while j > 0:
-            out.append((int(at[prev[j]]), int(at[j])))
-            j = prev[j]
-        return out[::-1]
+        sizes = [r for r in self.rows if r <= max(top, self.rows[0]) and r % self.rows[0] == 0]
+        return self.inputs.split((T.FIXED_TOKENS + self._padded(n_events)).tolist(), sizes, fixed, per_token, per_pair)
 
     def _padded(self, events):
         """Events padded so that 39 + E is a multiple of ``event_step`` (E >= 1)."""
@@ -184,12 +173,12 @@ class GraphNet:
     def _capture(self, pool: str, layout, fn):
         if pool not in self._pools:
             self._pools[pool] = torch.cuda.graph_pool_handle()
-        if self._stream is None:
-            # warm-up and capture on this object's own stream: cuBLAS keeps one workspace per stream, and a graph replays
-            # with the workspace it was captured with. On torch's shared default capture stream that workspace can live in
-            # another library's graph pool (e.g. a Model S graph captured earlier in the process) and be freed under us.
-            self._stream = torch.cuda.Stream()
-        return _Graph(layout, fn, self.fused.device, self._pools[pool], self._stream, self.amp)
+        if pool not in self._streams:
+            # warm-up and capture on streams of this object's own: cuBLAS keeps one workspace per stream, a graph replays with
+            # the workspace it was captured with, and torch frees a stream's workspace when a graph captured on it is
+            # destroyed. So graphs that go at different times (heads when the buffers grow, other networks') need their own.
+            self._streams[pool] = torch.cuda.Stream()
+        return _Graph(layout, fn, self.fused.device, self._pools[pool], self._streams[pool], self.amp)
 
     def _backbone(self, block, events, r0: int, r1: int):
         """Queue the backbone of rows ``r0 .. r1-1``: (states, memory), valid until the next replay."""

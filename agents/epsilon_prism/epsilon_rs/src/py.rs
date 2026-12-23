@@ -180,6 +180,18 @@ impl GraphInputs {
         crate::batch::row_events(block).map_err(PyValueError::new_err)
     }
 
+    /// `crate::batch::split` of rows with `tokens` (padded) each, by fixed + rows * (S * per_token + S^2 * per_pair).
+    #[staticmethod]
+    fn split(tokens: Vec<i64>, sizes: Vec<usize>, fixed: f64, per_token: f64, per_pair: f64) -> PyResult<Vec<(usize, usize)>> {
+        if sizes.first().is_none_or(|&u| u == 0 || sizes.iter().any(|s| s % u != 0)) {
+            return Err(PyValueError::new_err("row buckets must be multiples of the first"));
+        }
+        Ok(crate::batch::split(tokens.len(), &sizes, |rows, end| {
+            let s = tokens[end - 1] as f64;
+            fixed + rows as f64 * s * (per_token + per_pair * s)
+        }))
+    }
+
     /// Rows `r0 .. r1` of `block` into `dst` (`fused.layout(rows, events)`).
     fn backbone(&self, block: &[u8], r0: usize, r1: usize, rows: usize, events: usize, dst: pyo3::buffer::PyBuffer<u8>) -> PyResult<()> {
         self.config.backbone(block, r0, r1, rows, events, writable(&dst)?).map_err(PyValueError::new_err)

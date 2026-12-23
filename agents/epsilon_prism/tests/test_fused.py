@@ -196,6 +196,67 @@ def test_overlapping_steps_and_growing_buffers(blocks, overlap):
     assert len(grown) >= 3
 
 
+@cuda
+@pytest.mark.parametrize("dtype,atol", [(torch.float32, 1e-5), (torch.float16, 1.6e-2)])
+def test_kernels_match_torch(blocks, dtype, atol):
+    """Each CUDA kernel (kernels.py) against the torch operations it replaces, padding included."""
+    from mjagents_epsilon_prism.model import EpsilonPrism
+    f = F.Fused(EpsilonPrism.load(device="cuda"), dtype)
+    head, gi, rng = F.FusedHead(f), F.graph_inputs(), torch.Generator("cuda").manual_seed(0)
+    errors = {1: [], 30: []}
+    same = lambda a, b: torch.testing.assert_close(a, b, rtol=0, atol=atol)     # noqa: E731  (-inf must match too)
+    with torch.inference_mode():
+        for i, block in enumerate(blocks):
+            ev = gi.row_events(block)
+            R, E = len(ev) + i % 3, max(ev) + 1 + i % 9
+            d = {k: v.cuda() for k, v in _inputs(F.layout(R, E), lambda b: gi.backbone(block, 0, len(ev), R, E, b)).items()}
+            for a, b in zip(f.bias_kernel(d, R, E), f.bias(d, R, E)):
+                same(a, b)
+            for kind, suffix, _ in F._KINDS:
+                args = kind, f.r["01stateEmbedding_table" + suffix], d[kind + "_category"], d[kind + "_scalar"]
+                assert torch.equal(f.pack_kernel(*args), f.pack(*args))
+            t, k, g, w = gi.head_prepare([block])
+            key = t + 5, k + 2, g + 3, w + 2
+            h = {k: v.cuda() for k, v in _inputs(F.head_layout(*key), lambda b: gi.head_write(*key, b)).items()}
+            args = "TRANSITION", f.r["05candidate_table"], h["category"], h["scalar"], h["exact"]
+            assert torch.equal(f.pack_kernel(*args), f.pack(*args))
+            memory = torch.randn(R, F.FX, 256, generator=rng, device="cuda", dtype=dtype)
+            for scale in (1, 30):                       # (30: one key far above the first, the kernel's rescaling)
+                q = scale * torch.randn(key[0], 128, generator=rng, device="cuda", dtype=dtype)
+                row, code = h["row"].long(), h["code"].long()
+                key_, value = (memory.view(R, F.FX, 2, 8, 16)[row] + torch.stack([f.r["05candidate_codeKey"], f.r["05candidate_codeValue"]], 1)
+                               .view(-1, 2, 8, 16)[code].double()).unbind(2)
+                w_ = torch.softmax(torch.einsum("thd,tkhd->thk", q.view(-1, 8, 16).double(), key_) / 4, 2)
+                exact = torch.einsum("thk,tkhd->thd", w_, value).flatten(1)[:t]
+                off = [float((x[:t] - exact).abs().max()) for x in (f.attend_kernel(q, h, memory), head._attend(q, h, memory))]
+                errors[scale].append(off)
+    # attention: against the exact result, as softmax magnifies the rounding of large logits (30) for both
+    worst = {scale: [max(x) for x in zip(*e)] for scale, e in errors.items()}
+    print(worst)
+    assert worst[1][0] <= atol and worst[30][0] <= max(2 * worst[30][1], atol), worst
+
+
+@cuda
+def test_dropping_head_graphs_keeps_the_backbones_memory(blocks):
+    """Growing buffers drop the head graphs, and torch then frees cuBLAS's workspace of the stream they were captured on:
+    the backbone graphs, which stay, must not have been captured with that one."""
+    from mjagents_epsilon_prism.graphs import GraphNet
+    from mjagents_epsilon_prism.model import EpsilonPrism
+    net = GraphNet(EpsilonPrism.load(device="cuda"), amp="fp16")
+
+    def held():     # bytes in use outside the graph pools on the backbones' capture stream
+        return sum(b["size"] for s in torch.cuda.memory_snapshot() for b in s["blocks"]
+                   if s["stream"] == stream and tuple(s["segment_pool_id"]) == (0, 0) and b["state"] == "active_allocated")
+
+    net.add(blocks[0])
+    net.finish()
+    stream = net._streams["backbone"].cuda_stream
+    before = held()
+    assert before > 0 and net._heads
+    net._reserve(len(net._states) + 1)
+    assert not net._heads and held() == before
+
+
 def test_encode_threads_give_the_same_blocks():
     import epsilon_rs
     import riichienv_ext as X

@@ -62,18 +62,22 @@ Complete self-play games on an RTX 3060 and a Ryzen 7 5700X, fp16 (the default o
 
 | slots | pools (`lanes`) | engine + encoder threads | games/s |
 |---|---|---|---|
-| 256 | 1 | 8 + 1 | 30 |
-| 256 | 2 | 8 + 8 | 38 |
-| 512 | 2 | 1 + 1 | 34 |
-| 512 | 2 | 8 + 8 | 48 |
-| 1024 | 2 | 8 + 8 | 56 |
-| 2048 | 2 | 8 + 8 | 59 |
+| 256 | 1 | 8 + 1 | 35 |
+| 256 | 2 | 8 + 8 | 55 |
+| 512 | 2 | 1 + 1 | 40 |
+| 512 | 2 | 8 + 8 | 74 |
+| 1024 | 2 | 8 + 8 | 84 |
+| 2048 | 2 | 8 + 8 | 92 |
 
-    python mjagents/bench/bench_agents.py epsilon_prism --games 3072 --slots 1024 --lanes 2 --threads 8 --warmup 64 --agent-arg epsilon_prism.encode_threads=8
+    python mjagents/bench/bench_agents.py epsilon_prism --games 4096 --slots 1024 --lanes 2 --threads 8 --warmup 64 --agent-arg epsilon_prism.encode_threads=8
 
 With `play_match(..., lanes=2)` two pools of games take turns: one's engine step and encoding run while the GPU works on
-the other's decisions (`EpsilonVecEnvAgent.lane` / `submit`). The games played are the same. From about 1,000 slots the GPU
-is the limit: alone it needs ~21 us a decision.
+the other's decisions (`EpsilonVecEnvAgent.lane` / `submit`). The games played are the same. The GPU alone
+needs ~14.5 us a decision.
+
+Three steps run as CUDA kernels of our own (`kernels.py`: the attention biases, the candidates' attention, the embedding
+inputs), compiled at run time by torch's `torch.cuda._compile_kernel`. `Fused(kernels=False)`, bf16 and the CPU use the
+torch versions, which stay the reference.
 
 The encoder runs on one thread by default (`encode_threads`), about 13 us a decision (41 before). `NativeAgent` steps typed events and moves
 (`round/event.rs`); JSON is only parsed and written by the service (`protocol.rs`). Each stream keeps its event records,
@@ -81,8 +85,8 @@ event tokens and running counts for the round (`EventRecords`, `RoundFacts`), so
 the shape analysis reuses the suits a discard leaves alone (`DrawShanten` in `riichienv-core`). A `Workspace` holds all
 scratch state and streams share nothing, so any number of threads gives the same blocks.
 
-On 12,272 recorded decisions fp32 picks the same action as the reference every time; fp16 differs on 30, all near-ties
-(score gap <= 1e-5).
+On 12,272 recorded decisions fp32 picks the same action as the reference every time; fp16 differs on 33, all near-ties
+(score gap <= 5e-5).
 
 ## Tests
 

@@ -12,8 +12,8 @@ type Res<T> = Result<T, String>;
 const META: usize = crate::input::writer::META_COLUMNS;
 const ALIGN: usize = 16;
 const TILE0: usize = 1 + SEATS;
-const PAD_KEY: i32 = 16;
-const NEVER: i32 = 1 << 20;
+const PAD_KEY: u8 = 16;
+const NEVER: i16 = i16::MAX;
 /// Transitions per attention group of the head: a row's transitions share its keys and values (`fused.FusedHead`).
 pub const GROUP: usize = 8;
 // indices into TENSORS (checked in `Block::parse` by name)
@@ -59,9 +59,6 @@ fn i32_at(b: &[u8], i: usize) -> i32 {
 }
 fn f32_at(b: &[u8], i: usize) -> f32 {
     f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())
-}
-fn bf16_at(b: &[u8], i: usize) -> f32 {
-    f32::from_bits((u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) as u32) << 16)
 }
 
 impl<'a> Block<'a> {
@@ -150,6 +147,11 @@ impl<'a> Arrays<'a> {
         self.rest = b;
         Ok(&mut a[..len])
     }
+    fn i16(&mut self, n: usize) -> Res<&'a mut [i16]> {
+        // SAFETY: as in `i32`.
+        let (a, b, c) = unsafe { self.bytes(2 * n)?.align_to_mut::<i16>() };
+        if a.is_empty() && c.is_empty() { Ok(b) } else { Err("misaligned input array".into()) }
+    }
     fn i32(&mut self, n: usize) -> Res<&'a mut [i32]> {
         // SAFETY: every bit pattern is a valid i32, and `new` / ALIGN keep the arrays 4-byte aligned (checked below).
         let (a, b, c) = unsafe { self.bytes(4 * n)?.align_to_mut::<i32>() };
@@ -166,26 +168,21 @@ impl<'a> Arrays<'a> {
 }
 
 impl Pack {
-    /// One token's embedding rows and flags (the scalars after the flags are the caller's).
-    fn write(&self, cat: &[u8], ids: &mut [i32], dense: &mut [f32]) -> Res<()> {
-        for (c, (&x, &v)) in cat.iter().zip(&self.vocabulary).enumerate() {
-            if x as i32 >= v {
-                return Err(format!("category column {c} has id {x} >= vocabulary {v}"));
+    /// Category rows into `dst`, every id checked against its column's vocabulary (the GPU does not check).
+    fn copy(&self, cat: &[u8], dst: &mut [u8]) -> Res<()> {
+        for row in cat.chunks_exact(self.vocabulary.len()) {
+            if !row.iter().zip(&self.vocabulary).fold(true, |ok, (&x, &v)| ok & ((x as i32) < v)) {
+                return Err(format!("category ids {row:?} outside the vocabularies {:?}", self.vocabulary));
             }
         }
-        for ((o, &c), &off) in ids.iter_mut().zip(&self.embedded).zip(&self.offsets) {
-            *o = cat[c] as i32 + off;
-        }
-        for (o, &c) in dense.iter_mut().zip(&self.flags) {
-            *o = cat[c] as f32;
-        }
+        dst.copy_from_slice(cat);
         Ok(())
     }
 }
 
 /// 0 without a riichi, else 1 / 2 / 3: event `number` is before / at / after it.
-fn phase(number: i32, riichi: i32) -> i32 {
-    if riichi > 0 { 1 + (number >= riichi) as i32 + (number > riichi) as i32 } else { 0 }
+fn phase(number: i32, riichi: i32) -> u8 {
+    if riichi > 0 { 1 + (number >= riichi) as u8 + (number > riichi) as u8 } else { 0 }
 }
 
 impl Config {
@@ -215,36 +212,26 @@ impl Config {
         }
         let mut arr = Arrays::new(dst)?;
         for (k, (cat_i, scalar_i, per_row)) in [(0, Some(1), 1), (2, Some(3), SEATS), (4, None, TILES)].into_iter().enumerate() {
-            let (p, w) = (&self.packs[k], tensor_width(cat_i));
-            let ns = scalar_i.map_or(0, tensor_width);
-            let (ni, nf) = (p.embedded.len(), p.flags.len());
-            let (ids, dense) = (arr.i32(rb * per_row * ni)?, arr.f32(rb * per_row * (nf + ns))?);
+            let (w, ns) = (tensor_width(cat_i), 2 * scalar_i.map_or(0, tensor_width));
+            let (cat, scalar) = (arr.bytes(rb * per_row * w)?, arr.bytes(rb * per_row * ns)?);
             let n = (r1 - r0) * per_row;
-            for x in 0..n {
-                let src = r0 * per_row + x;
-                let d = &mut dense[x * (nf + ns)..(x + 1) * (nf + ns)];
-                p.write(&b.regions[cat_i][src * w..(src + 1) * w], &mut ids[x * ni..(x + 1) * ni], d)?;
-                if let Some(s) = scalar_i {
-                    for (j, o) in d[nf..].iter_mut().enumerate() {
-                        *o = bf16_at(b.regions[s], src * ns + j);
-                    }
-                }
+            self.packs[k].copy(&b.regions[cat_i][r0 * per_row * w..][..n * w], &mut cat[..n * w])?;
+            cat[n * w..].fill(0);
+            if let Some(s) = scalar_i {
+                scalar[..n * ns].copy_from_slice(&b.regions[s][r0 * per_row * ns..][..n * ns]);
+                scalar[n * ns..].fill(0);
             }
-            ids[n * ni..].fill(0);
-            dense[n * (nf + ns)..].fill(0.0);
         }
-        let (p, w, ns) = (&self.packs[3], tensor_width(5), tensor_width(6));
-        let (ni, nd) = (p.embedded.len(), p.flags.len() + ns);
-        let (ids, dense) = (arr.i32(rb * eb * ni)?, arr.f32(rb * eb * nd)?);
-        let safety = arr.i32(rb * TILES * 3)?;
-        let (tile_owner, key) = (arr.i32(rb * eb)?, arr.i32(rb * eb)?);
-        let (discard, link) = (arr.i32(rb * eb)?, arr.i32(rb * eb)?);
-        let (seat_key, seat_phase) = (arr.i32(rb * SEATS * eb)?, arr.i32(rb * eb * SEATS)?);
+        let (w, ns) = (tensor_width(5), 2 * tensor_width(6));
+        let (cat, scalar) = (arr.bytes(rb * eb * w)?, arr.bytes(rb * eb * ns)?);
+        let safety = arr.bytes(rb * TILES * 3)?;
+        let (tile_owner, key) = (arr.bytes(rb * eb)?, arr.bytes(rb * eb)?);
+        let (discard, link) = (arr.i16(rb * eb)?, arr.i16(rb * eb)?);
+        let (seat_key, seat_phase) = (arr.bytes(rb * SEATS * eb)?, arr.bytes(rb * eb * SEATS)?);
         arr.end()?;
-        for a in [&mut *ids, &mut *safety, &mut *tile_owner, &mut *seat_key, &mut *seat_phase] {
+        for a in [&mut *cat, &mut *scalar, &mut *safety, &mut *tile_owner, &mut *seat_key, &mut *seat_phase] {
             a.fill(0);
         }
-        dense.fill(0.0);
         key.fill(PAD_KEY);
         discard.fill(NEVER);
         link.fill(-1);
@@ -272,7 +259,7 @@ impl Config {
                         if v > 3 {
                             return Err(structure());
                         }
-                        safety[(r * TILES + t - TILE0) * 3 + o] = v as i32;
+                        safety[(r * TILES + t - TILE0) * 3 + o] = v;
                     }
                 }
             }
@@ -280,29 +267,26 @@ impl Config {
                 let x = fixed(1 + s);
                 (x[rf::OWNER_RIICHI_EVENT] as i32, x[rf::OWNER_LAST_DISCARD_EVENT] as i32)
             });
+            self.packs[3].copy(&b.regions[5][first * w..][..n * w], &mut cat[r * eb * w..][..n * w])?;
+            scalar[r * eb * ns..][..n * ns].copy_from_slice(&b.regions[6][first * ns..][..n * ns]);
             for j in 0..n {
                 let (at, src, number) = (r * eb + j, first + j, j as i32 + 1);
-                let d = &mut dense[at * nd..(at + 1) * nd];
-                p.write(&b.regions[5][src * w..(src + 1) * w], &mut ids[at * ni..(at + 1) * ni], d)?;
-                for (k, o) in d[nd - ns..].iter_mut().enumerate() {
-                    *o = bf16_at(b.regions[6], src * ns + k);
-                }
                 let x = &b.event_relation[src * rw..(src + 1) * rw];
                 if x[rf::EVENT] as i32 != number || x[rf::TILE] as usize > TILES || x[rf::OWNER] as usize > SEATS {
                     return Err(structure());
                 }
                 let ph = phase(number, x[rf::OWNER_RIICHI_EVENT] as i32);
                 let age = n - j;
-                tile_owner[at] = x[rf::TILE] as i32 * 5 + x[rf::OWNER] as i32;
-                key[at] = ph * 4 + (age >= 5) as i32 + (age >= 9) as i32 + (age >= 17) as i32;
+                tile_owner[at] = x[rf::TILE] * 5 + x[rf::OWNER]; // (<= 34 * 5 + 4)
+                key[at] = ph * 4 + (age >= 5) as u8 + (age >= 9) as u8 + (age >= 17) as u8;
                 if x[rf::OWNER_LAST_DISCARD_EVENT] > 0 {
-                    discard[at] = x[rf::OWNER_LAST_DISCARD_EVENT] as i32;
+                    discard[at] = x[rf::OWNER_LAST_DISCARD_EVENT] as i16;
                 }
                 if x[rf::LINK] > 0 {
-                    link[at] = x[rf::LINK] as i32;
+                    link[at] = x[rf::LINK] as i16;
                 }
                 for (s, &(_, last)) in seats.iter().enumerate() {
-                    seat_key[(r * SEATS + s) * eb + j] = ph * 2 + (last > 0 && number > last) as i32;
+                    seat_key[(r * SEATS + s) * eb + j] = ph * 2 + (last > 0 && number > last) as u8;
                 }
             }
             for j in 0..eb {
@@ -328,11 +312,12 @@ enum Score {
 /// The head pass over every row of a step: transitions of all blocks in order, and the gates.
 #[derive(Default)]
 pub struct Head {
-    ids: Vec<i32>,
-    dense: Vec<f32>,
+    category: Vec<u8>,
+    scalar: Vec<u8>, // bfloat16
+    exact: Vec<u8>,  // float32
     row: Vec<i32>,
     tile: Vec<i32>,
-    code: Vec<i32>,
+    code: Vec<u8>,
     // up to GROUP transitions of one row: the row, and the first transition and their number
     groups: Vec<(i32, i32, usize)>,
     gate_kind: Vec<i32>,
@@ -351,26 +336,21 @@ const GATE_KIND: [i32; 8] = [-1, 0, 1, 2, 3, 4, 5, -1]; // by role: RIICHI, CALL
 impl Head {
     /// Collect the blocks' rows; returns (transitions, attention groups, gates, longest aggregation).
     pub fn prepare(&mut self, cfg: &Config, blocks: &[&[u8]]) -> Res<(usize, usize, usize, usize)> {
-        *self = Head::default();
-        let (p, w) = (&cfg.packs[4], tensor_width(8));
-        let (ni, nf, ns, ne, nx) = (p.embedded.len(), p.flags.len(), tensor_width(9), tensor_width(11), tensor_width(13));
-        let nd = nf + ns + ne;
+        let Head { category, scalar, exact, row, tile, code, groups, gate_kind, gate_row, gate_exact, lists, chosen, base, scores, row_actions } = self;
+        [category, scalar, exact, code].into_iter().for_each(|x| x.clear());
+        [row, tile, gate_kind, gate_row, lists].into_iter().for_each(|x| x.clear());
+        [chosen, base].into_iter().for_each(|x| x.clear());
+        (groups.clear(), gate_exact.clear(), scores.clear(), row_actions.clear());
+        let (w, nx) = (tensor_width(8), tensor_width(13));
         let mut row0 = 0;
         for block in blocks {
             let b = Block::parse(block)?;
             let (t, t0) = (b.tr[b.rows], self.row.len());
-            self.ids.resize((t0 + t) * ni, 0);
-            self.dense.resize((t0 + t) * nd, 0.0);
-            for x in 0..t {
-                let cat = &b.regions[8][x * w..(x + 1) * w];
-                let d = &mut self.dense[(t0 + x) * nd..(t0 + x + 1) * nd];
-                p.write(cat, &mut self.ids[(t0 + x) * ni..(t0 + x + 1) * ni], d)?;
-                for j in 0..ns {
-                    d[nf + j] = bf16_at(b.regions[9], x * ns + j);
-                }
-                for j in 0..ne {
-                    d[nf + ns + j] = f32_at(b.regions[11], x * ne + j);
-                }
+            self.category.resize((t0 + t) * w, 0);
+            cfg.packs[4].copy(b.regions[8], &mut self.category[t0 * w..])?;
+            self.scalar.extend_from_slice(b.regions[9]);
+            self.exact.extend_from_slice(b.regions[11]);
+            for cat in b.regions[8].chunks_exact(w) {
                 let tile = if cat[cfg.call_discard] > 0 { cat[cfg.call_discard] } else { cat[cfg.main_tile] };
                 if tile as usize > TILES {
                     return Err("transition tile out of range".into());
@@ -380,7 +360,7 @@ impl Head {
             if b.regions[10].iter().any(|&c| c >= cfg.code_count) {
                 return Err(format!("TRANSITION_CODE has a code >= {}", cfg.code_count));
             }
-            self.code.extend(b.regions[10].iter().map(|&c| c as i32));
+            self.code.extend_from_slice(b.regions[10]);
             for r in 0..b.rows {
                 let n = b.tr[r + 1] - b.tr[r];
                 self.row.extend(std::iter::repeat_n((row0 + r) as i32, n));
@@ -487,11 +467,12 @@ impl Head {
             dst[src.len()..].fill(X::default());
         }
         let mut arr = Arrays::new(dst)?;
-        put(arr.i32(tb * (self.ids.len() / t))?, &self.ids);
-        put(arr.f32(tb * (self.dense.len() / t))?, &self.dense);
+        for x in [&self.category, &self.scalar, &self.exact] {
+            put(arr.bytes(tb * (x.len() / t))?, x);
+        }
         put(arr.i32(tb)?, &self.row);
         put(arr.i32(tb)?, &self.tile);
-        put(arr.i32(tb * FIXED_TOKENS)?, &self.code);
+        put(arr.bytes(tb * FIXED_TOKENS)?, &self.code);
         let (group_row, members, slot) = (arr.i32(kb)?, arr.i32(kb * GROUP)?, arr.i32(tb)?);
         for a in [&mut *group_row, &mut *members, &mut *slot] {
             a.fill(0);
@@ -557,6 +538,35 @@ impl Head {
         }
         Ok(out)
     }
+}
+
+/// How to cut rows sorted by event count into replays: [(r0, r1)] covering all of them, the cheapest by `cost(rows, r1)`
+/// seconds. `sizes`: the row buckets, ascending multiples of the first. Every replay but the first fills a bucket exactly.
+pub fn split(rows: usize, sizes: &[usize], cost: impl Fn(usize, usize) -> f64) -> Vec<(usize, usize)> {
+    let unit = sizes[0];
+    let m = rows.div_ceil(unit); // cuts at rows - k * unit
+    let at = |j: usize| rows.saturating_sub(unit * (m - j));
+    let mut best = vec![(0.0, 0); m + 1]; // (cost of the rows before cut j, the cut before it)
+    for j in 1..=m {
+        best[j] = (f64::INFINITY, 0);
+        for &size in sizes {
+            let k = size / unit;
+            let total = best[j.saturating_sub(k)].0 + cost(size, at(j));
+            if total < best[j].0 {
+                best[j] = (total, j.saturating_sub(k));
+            }
+            if k >= j {
+                break; // the first replay: a bucket with rows to spare
+            }
+        }
+    }
+    let (mut out, mut j) = (Vec::new(), m);
+    while j > 0 {
+        out.push((at(best[j].1), at(j)));
+        j = best[j].1;
+    }
+    out.reverse();
+    out
 }
 
 /// Events of every row of a merged block.
