@@ -24,6 +24,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from mjagents.cuda import without_kernels
+
 from . import tables as T
 
 FX = T.FIXED_TOKENS
@@ -129,7 +131,10 @@ class Fused:
         self.bias_kernel = self.attend_kernel = self.pack_kernel = None
         if kernels and self.device.type == "cuda" and dtype != torch.bfloat16:
             from .kernels import AttendKernel, BiasKernel, PackKernel
-            self.bias_kernel, self.attend_kernel, self.pack_kernel = BiasKernel(self), AttendKernel(self), PackKernel(self)
+            try:
+                self.bias_kernel, self.attend_kernel, self.pack_kernel = BiasKernel(self), AttendKernel(self), PackKernel(self)
+            except (OSError, RuntimeError) as e:
+                without_kernels("epsilon_prism", e)
 
     def _tables(self, fx):
         """One table with the bias of every kind of token pair, all but the distance between two events: a row of 2h (layers 0

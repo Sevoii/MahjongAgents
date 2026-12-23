@@ -14,7 +14,7 @@ from pathlib import Path
 
 from mjagents.registry import SEAT_GROUP, available, load_seat_bot
 
-from .client import URLS, RiichiLabClient
+from .client import URLS, RiichiLabClient, RiichiLabError
 
 
 def _load_dotenv(path: Path = Path(".env")) -> None:
@@ -63,12 +63,10 @@ def main(argv=None) -> None:
     if not token:
         ap.error(f"no token: set {a.bot.upper()}_TOKEN or RIICHILAB_TOKEN (environment or .env)")
     client = RiichiLabClient(bot, token, mode=a.mode)
-    if a.games:
-        import asyncio
-        for g in range(a.games):
-            asyncio.run(client.run(label=f"Game {g + 1} ({a.mode})"))
-    else:
-        client.run_forever()
+    try:
+        client.run_forever(a.games)
+    except RiichiLabError as e:
+        ap.exit(1, f"{e}\n")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,15 @@ python -m riichilab model_s --mode ranked --games 10
 python -m riichilab model_s --bot-arg device=cpu
 ```
 
+[`validate_bot.py`](validate_bot.py) is the same as a script to edit and run.
+
+**When something fails.** After a lost connection the client reconnects up to 3 times in a row (after 5, 30 and 120 s; a
+finished game resets the count), then exits with the error. RiichiLab does not let a bot back into a game it dropped out
+of: the server plays default moves for the rest of it, and the client queues for the next one, waiting if the server says
+the bot is still in a game. A refused token is not retried. If a bot raises, the traceback is printed and a default move
+(win, else pass, else tsumogiri) is played; on a GPU error `model_s` and `epsilon_prism` go on with the same game on the
+CPU, until the process is restarted.
+
 Token: `$<BOT>_TOKEN` (e.g. `MODEL_S_TOKEN`), else `$RIICHILAB_TOKEN`, from the environment or a `.env` file in the
 working directory (`.env` is gitignored).
 

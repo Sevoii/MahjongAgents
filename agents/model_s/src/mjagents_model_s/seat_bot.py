@@ -12,6 +12,7 @@ import json
 import numpy as np
 import riichienv_ext as X
 import torch
+from mjagents.cuda import abandon, is_cuda_error
 from riichienv import Action, ActionType, Observation
 
 from .agent import ModelAgent
@@ -107,14 +108,29 @@ class ModelSSeatBot:
 
     def __init__(self, checkpoint=None, device=None):
         checkpoint = default_checkpoint() if checkpoint is None else checkpoint
+        self.checkpoint = str(checkpoint)
         device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.agent = ModelAgent(str(checkpoint), device=device, greedy=True, kv_cache=False,
-                                amp="fp16" if device.startswith("cuda") else None)
+        try:
+            self.agent = self._load(device)
+        except Exception as e:
+            self._to_cpu(e, None)
         if not self.agent.round:
             raise ValueError(f"{checkpoint} is not a round-format checkpoint")
         self.seats = {}
 
     # -- model ---------------------------------------------------------------------------------------------------
+    def _load(self, device):
+        return ModelAgent(self.checkpoint, device=device, greedy=True, kv_cache=False,
+                          amp="fp16" if device.startswith("cuda") else None)
+
+    def _to_cpu(self, error, agent):
+        """Replace the network by one on the CPU if `error` is the GPU's (else raise it). The seats' streams are not on
+        the GPU, so the game goes on where it was."""
+        if not is_cuda_error(error):
+            raise error
+        abandon(self.name, error, agent)
+        self.agent = self._load("cpu")
+
     def _decide(self, tk, mask, kan_select=False):
         """Mortal-46 action (or de-red kan tile type) for the decision at the end of `tk`'s stream."""
         if mask & (mask - 1) == 0:  # forced
@@ -129,7 +145,11 @@ class ModelSSeatBot:
         s["dec_turn_m"] = leg["turn"].astype(np.int8)
         s["dec_disc_m"] = leg["disc"].astype(np.int64)
         s["dec_resp_m"] = leg["resp"].astype(np.int8)
-        return int(self.agent._decide([s])[0])
+        try:
+            return int(self.agent._decide([s])[0])
+        except Exception as e:
+            self._to_cpu(e, self.agent)
+            return int(self.agent._decide([s])[0])
 
     # -- seat-bot protocol --------------------------------------------------------------------------------------
     def act(self, seat: int, obs: Observation) -> Action:

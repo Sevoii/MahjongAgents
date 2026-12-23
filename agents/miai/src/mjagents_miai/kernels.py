@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import torch
 
+from mjagents.cuda import compile_kernel
+
 _COMMON = r"""
 typedef unsigned short half_t;
 static __device__ __forceinline__ float wide(half_t x) { float y; asm("cvt.f32.f16 %0, %1;" : "=f"(y) : "h"(x)); return y; }
@@ -162,7 +164,7 @@ extern "C" __global__ void embed(half_t* __restrict__ out, const float* __restri
 
 
 def _compile(source: str, name: str, **defines):
-    return torch.cuda._compile_kernel("".join(f"#define {k} {v}\n" for k, v in defines.items()) + _COMMON + source, name)
+    return compile_kernel(_COMMON + source, name, **defines)
 
 
 class RingAttention:

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
+from mjagents.cuda import abandon, is_cuda_error
 from riichienv import Action, ActionType, Observation
 
 from .agent import BatchedAgent
@@ -52,11 +54,62 @@ def match_action(move: dict, legal: list, drawn_tile=None):
     return None
 
 
+class _CpuFallback:
+    """``GraphNet`` of a GPU agent that answers from a CPU one once the GPU fails, starting with the step that failed."""
+
+    def __init__(self, net):
+        self.net, self.blocks, self.error = net, [], None
+
+    def __getattr__(self, name):
+        return getattr(self.net, name)
+
+    def reset(self):
+        self.blocks, self.error = [], None
+        self.net.reset()
+
+    def add(self, block, max_rows=None):
+        self.blocks.append((bytes(block), max_rows))    # the encoder's streams have moved on: a retry needs the block
+        if self.error is None:
+            try:
+                self.net.add(block, max_rows)
+            except Exception as e:
+                self._failed(e)
+
+    def finish(self) -> np.ndarray:
+        if self.error is None:
+            try:
+                return self.net.finish()
+            except Exception as e:
+                self._failed(e)
+        from .graphs import GraphNet
+        from .model import EpsilonPrism
+
+        abandon(EpsilonSeatBot.name, self.error, self.net)
+        self.net = GraphNet(EpsilonPrism.load(device="cpu"))
+        for block, max_rows in self.blocks:
+            self.net.add(block, max_rows)
+        self.error = None
+        return self.net.finish()
+
+    def _failed(self, error):
+        if not self.net.cuda or not is_cuda_error(error):
+            raise error
+        self.error = error
+
+
 class EpsilonSeatBot:
     name = "epsilon_prism"
 
     def __init__(self, device: str = "cpu", agent: BatchedAgent | None = None):
-        self.agent = agent or BatchedAgent(device=device)
+        try:
+            self.agent = agent or BatchedAgent(device=device)
+        except Exception as e:
+            if not is_cuda_error(e):
+                raise
+            abandon(self.name, e)
+            self.agent = BatchedAgent(device="cpu")
+        if self.agent.graphs is not None and self.agent.graphs.cuda:
+            self.agent.graphs = _CpuFallback(self.agent.graphs)
         self.streams: dict[int, str] = {}
         self._gen = 0
         self.stats = {"decisions": 0, "inexact": 0, "unmatched": 0, "unmatched_examples": []}

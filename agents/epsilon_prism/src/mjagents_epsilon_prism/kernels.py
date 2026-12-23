@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import torch
 
+from mjagents.cuda import compile_kernel
+
 _COMMON = r"""
 typedef unsigned short u16;
 typedef unsigned char u8;
@@ -163,7 +165,7 @@ extern "C" __global__ void pack(real* __restrict__ out, const real* __restrict__
 
 
 def _compile(source: str, name: str, **defines):
-    return torch.cuda._compile_kernel("".join(f"#define {k} {v}\n" for k, v in defines.items()) + _COMMON + source, name)
+    return compile_kernel(_COMMON + source, name, **defines)
 
 
 class BiasKernel:

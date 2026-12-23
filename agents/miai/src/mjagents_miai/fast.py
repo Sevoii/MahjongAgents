@@ -34,6 +34,8 @@ from typing import Dict, Optional
 import torch
 import torch.nn.functional as F
 
+from mjagents.cuda import without_kernels
+
 from .model import MASKED_LOGIT, MikiriNet, _rotate
 
 
@@ -93,13 +95,17 @@ class FastMikiri:
         self.cap = a["window"]
         self.kernels = bool(kernels) and precision == "fp16" and self.dev.type == "cuda"
         if self.kernels:
-            from .kernels import Embed, Heads, RingAttention, RmsNorm
-            K, eps, Hq, Hk = a["keys"], a["rms_eps"], a["temporal_heads"], a["temporal_kv_heads"]
-            self.ring_attention = RingAttention(K * Hk, Hq // Hk, self.cap, a["temporal_head_dim"])
-            self.norm = RmsNorm(D, eps)
-            self.spatial_heads = Heads(K, a["spatial_heads"], a["spatial_heads"], a["spatial_head_dim"], eps)
-            self.temporal_heads = Heads(K, Hq, Hk, a["temporal_head_dim"], eps, self.cap)
-            self.embed = Embed(K, a["slots"], D)
+            try:
+                from .kernels import Embed, Heads, RingAttention, RmsNorm
+                K, eps, Hq, Hk = a["keys"], a["rms_eps"], a["temporal_heads"], a["temporal_kv_heads"]
+                self.ring_attention = RingAttention(K * Hk, Hq // Hk, self.cap, a["temporal_head_dim"])
+                self.norm = RmsNorm(D, eps)
+                self.spatial_heads = Heads(K, a["spatial_heads"], a["spatial_heads"], a["spatial_head_dim"], eps)
+                self.temporal_heads = Heads(K, Hq, Hk, a["temporal_head_dim"], eps, self.cap)
+                self.embed = Embed(K, a["slots"], D)
+            except (OSError, RuntimeError) as e:
+                without_kernels("miai", e)
+                self.kernels = False
         self.n_streams = 0
         self.kv = None
         self.pos = None
