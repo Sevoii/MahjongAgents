@@ -13,5 +13,6 @@ so here and in the package's README. Model weights and third-party engine binari
 | `training/model_s/` | MIT | none (runs and data stay local) | ours |
 | `agents/epsilon_prism/` (incl. `epsilon_rs/`) | GPL-3.0-or-later (port of Epsilon's GPL-3.0 code) | MIT upstream, not distributed | [KoutaChan/Epsilon](https://github.com/KoutaChan/Epsilon), ported in EpsilonPrismPort |
 | `agents/miai/` (incl. `miai_rs/`) | MIT (adapter, Rust + PyTorch port of Mikiri; the upstream engine, MIT nanomena, is only a local reference and is not in the repository) | Miai Model License 1.0, not distributed | [Miai Mahjong](https://riichi.miai.moe/), [nanomena/mikiri](https://github.com/nanomena/mikiri) |
+| `agents/pxr/` (incl. `pxr_rs/`) | MIT (pxr-mahjong and yamawake code, Shintaro Minami; our adapter; `THIRD_PARTY_NOTICES.md`) | CC BY-NC 4.0, not distributed | [ShintaroMinami/pxr-mahjong](https://github.com/ShintaroMinami/pxr-mahjong), [yamawake-mahjong-arena](https://github.com/ShintaroMinami/yamawake-mahjong-arena) |
 | `riichilab/` | MIT | none | ours |
 | `simulation/` | MIT | none | ours |

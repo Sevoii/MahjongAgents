@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "pxr_rs"
+version = "1.0.1"
+edition = "2024"
+rust-version = "1.88"
+description = "Rust extension of the pxr port: mahjong rules, shanten, analytic features and the seats' batch"
+license = "MIT"
+publish = false
+
+[lib]
+name = "pxr_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Same 0.29 line as the rest of the workspace so everything resolves to one pyo3 (upstream pxr-mahjong uses 0.30).
+pyo3 = { version = "0.29.2", default-features = false, features = ["macros"], optional = true }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The repository's riichienv fork, which carries what pxr reads of yamawake's patched riichienv-core 0.4.8
+# (`shanten::HandShanten`, `HandEvaluator::verdict` / `is_tenpai_with`).
+riichienv_core = { package = "riichienv-core", path = "../../../riichienv/riichienv-core", default-features = false }
+
+[features]
+default = []
+py = ["pyo3"]
+extension-module = ["py", "pyo3/extension-module"]

@@ -1,0 +1,32 @@
+{
+ "default": "pxr_7M_v1.2",
+ "models": [
+  {
+   "name": "pxr_7M_v1.2",
+   "path": "pxr_7M_v1.2.pt",
+   "md5": "54af9639c8c1e7d12f43295038acd795",
+   "size": 29290865,
+   "parameters": 7296436,
+   "model": "PxR policy, 7.30M parameters; inputs include wait points and a hand-value DP over the unseen tiles",
+   "url": "https://github.com/ShintaroMinami/pxr-mahjong/releases/download/models/pxr_7M_v1.2.pt"
+  },
+  {
+   "name": "pxr_7M_v1.1",
+   "path": "pxr_7M_v1.1.pt",
+   "md5": "47de9a1302459846ec2ad952af8919fd",
+   "size": 29290865,
+   "parameters": 7296436,
+   "model": "PxR policy, 7.30M parameters; inputs include wait points and a hand-value DP over the unseen tiles",
+   "url": "https://github.com/ShintaroMinami/pxr-mahjong/releases/download/models/pxr_7M_v1.1.pt"
+  },
+  {
+   "name": "pxr_7M_v1.0",
+   "path": "pxr_7M_v1.0.pt",
+   "md5": "faae5f1436fce3ed5f2884fb3bbe8d71",
+   "size": 29290865,
+   "parameters": 7296436,
+   "model": "PxR policy, 7.30M parameters; inputs include wait points and a hand-value DP over the unseen tiles",
+   "url": "https://github.com/ShintaroMinami/pxr-mahjong/releases/download/models/pxr_7M_v1.0.pt"
+  }
+ ]
+}

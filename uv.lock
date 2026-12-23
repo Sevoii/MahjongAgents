@@ -3,8 +3,8 @@ revision = 3
 requires-python = ">=3.11, <3.15"
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'win32'",
-    "python_full_version >= '3.12' and sys_platform != 'win32'",
     "python_full_version < '3.12' and sys_platform == 'win32'",
+    "python_full_version >= '3.12' and sys_platform != 'win32'",
     "python_full_version < '3.12' and sys_platform != 'win32'",
 ]
 
@@ -17,8 +17,10 @@ members = [
     "mjagents-epsilon-prism",
     "mjagents-miai",
     "mjagents-model-s",
+    "mjagents-pxr",
     "mjsim",
     "mjtrain-model-s",
+    "pxr-rs",
     "riichienv-ext",
     "riichilab",
 ]
@@ -359,6 +361,9 @@ miai = [
 model-s = [
     { name = "mjagents-model-s" },
 ]
+pxr = [
+    { name = "mjagents-pxr" },
+]
 train = [
     { name = "mjtrain-model-s" },
 ]
@@ -375,13 +380,14 @@ requires-dist = [
     { name = "mjagents-epsilon-prism", marker = "extra == 'epsilon-prism'", editable = "agents/epsilon_prism" },
     { name = "mjagents-miai", marker = "extra == 'miai'", editable = "agents/miai" },
     { name = "mjagents-model-s", marker = "extra == 'model-s'", editable = "agents/model_s" },
+    { name = "mjagents-pxr", marker = "extra == 'pxr'", editable = "agents/pxr" },
     { name = "mjsim", editable = "simulation" },
     { name = "mjtrain-model-s", marker = "extra == 'train'", editable = "training/model_s" },
     { name = "riichienv", directory = "riichienv" },
     { name = "riichienv-ext", editable = "riichienv_ext" },
     { name = "riichilab", editable = "riichilab" },
 ]
-provides-extras = ["model-s", "epsilon-prism", "miai", "train"]
+provides-extras = ["model-s", "epsilon-prism", "miai", "pxr", "train"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -614,6 +620,32 @@ requires-dist = [
     { name = "riichienv", directory = "riichienv" },
     { name = "riichienv-ext", editable = "riichienv_ext" },
     { name = "safetensors" },
+    { name = "torch", marker = "sys_platform != 'win32'" },
+    { name = "torch", marker = "sys_platform == 'win32'", index = "https://download.pytorch.org/whl/cu130" },
+]
+
+[[package]]
+name = "mjagents-pxr"
+version = "1.0.1"
+source = { editable = "agents/pxr" }
+dependencies = [
+    { name = "mjagents" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pxr-rs" },
+    { name = "riichienv" },
+    { name = "riichienv-ext" },
+    { name = "torch", version = "2.14.1+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "sys_platform == 'win32'" },
+    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'win32'" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "mjagents", editable = "mjagents" },
+    { name = "numpy" },
+    { name = "pxr-rs", editable = "agents/pxr/pxr_rs" },
+    { name = "riichienv", directory = "riichienv" },
+    { name = "riichienv-ext", editable = "riichienv_ext" },
     { name = "torch", marker = "sys_platform != 'win32'" },
     { name = "torch", marker = "sys_platform == 'win32'", index = "https://download.pytorch.org/whl/cu130" },
 ]
@@ -1099,6 +1131,11 @@ sdist = { url = "https://files.pythonhosted.org/packages/da/9f/abfd2959e9261dd52
 wheels = [
     { url = "https://files.pythonhosted.org/packages/6d/18/83376915176eb058cb86470eb7396388a13350b09a8f233a79303bbcbc5b/pure_eval-0.2.4-py3-none-any.whl", hash = "sha256:96cae060a313cfaad51bb761278bfb0e62dc0248d9315a81173752dc546cd37a", size = 11893, upload-time = "2026-09-10T21:41:21.532Z" },
 ]
+
+[[package]]
+name = "pxr-rs"
+version = "1.0.1"
+source = { editable = "agents/pxr/pxr_rs" }
 
 [[package]]
 name = "pygments"

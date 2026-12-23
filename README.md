@@ -14,6 +14,7 @@ agents can live side by side (see [LICENSES.md](LICENSES.md)). The repository it
 | [`agents/epsilon_prism/`](agents/epsilon_prism) | Epsilon-Prism v760 port (Rust state/encoder + PyTorch network), playing exact moves. GPL-3.0. |
 | [`training/model_s/`](training/model_s) | Model S training: shard pipeline, pretraining, self-play collection. |
 | [`agents/miai/`](agents/miai) | Miai / Mikiri 2612: Rust encoder + PyTorch network port. MIT adapter; weights under the Miai Model License. |
+| [`agents/pxr/`](agents/pxr) | pxr (pxr-mahjong 1.0.1, PxR attention policy): upstream's Rust inputs + PyTorch runner on the mjagents contract. MIT code; weights CC BY-NC 4.0. |
 | [`riichilab/`](riichilab) | Play any seat bot on RiichiLab (riichi.dev). |
 | [`simulation/`](simulation) | Simulation on the fork (placeholder). |
 | [`converters/`](converters) | `mjlog2json` (Rust + pyo3): Tenhou mjlog XML -> tenhou.net/6 <-> mjai through one typed model; `mjconv` CLI. Builds on its own (not in the Cargo / uv workspace yet). |
@@ -27,6 +28,7 @@ Needs Python 3.10–3.14, Rust (the version is pinned in `rust-toolchain.toml`) 
 uv sync --extra model-s       # builds riichienv + riichienv_ext, installs the packages editable
 uv sync --extra train         # Model S training (Python >= 3.11)
 uv sync --extra miai          # Mikiri port: download the weights first (agents/miai/weights/README.md)
+uv sync --extra pxr           # pxr (Python >= 3.11): weights downloaded on first use (agents/pxr/weights/README.md)
 uv sync --all-extras          # also Epsilon Prism: generate its data first (agents/epsilon_prism/README.md)
 ```
 

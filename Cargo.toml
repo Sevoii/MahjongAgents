@@ -3,10 +3,11 @@
 # converters/ (mjlog2json) builds on its own with its own Cargo.lock and is not part of this workspace yet.
 [workspace]
 resolver = "2"
-members = ["riichienv_ext", "agents/epsilon_prism/epsilon_rs", "agents/miai/miai_rs"]
+members = ["riichienv_ext", "agents/epsilon_prism/epsilon_rs", "agents/miai/miai_rs",
+           "agents/pxr/pxr_rs"]
 # epsilon_rs embeds a table generated from Epsilon's release source (agents/epsilon_prism/README.md), so a plain
 # `cargo build` / `cargo test` skips it: use `-p epsilon_rs` once the table is there.
-default-members = ["riichienv_ext", "agents/miai/miai_rs"]
+default-members = ["riichienv_ext", "agents/miai/miai_rs", "agents/pxr/pxr_rs"]
 exclude = ["riichienv", "converters"]
 
 [profile.release]

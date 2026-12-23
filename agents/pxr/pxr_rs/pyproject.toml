@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "pxr-rs"
+version = "1.0.1"
+description = "pxr's Rust extension (from pxr-mahjong 1.0.1): rules, shanten, analytic features, the seats' batch"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+
+[tool.maturin]
+module-name = "pxr_rs"
+features = ["extension-module"]
