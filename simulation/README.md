@@ -49,6 +49,39 @@ Speed: Mikiri on CPU is about 8 s per simulated round (compute bound), so 3 disc
 a GPU is used automatically when torch sees one (`device` defaults to `"cuda"` if available, else `"cpu"`;
 `model_kwargs={"device": ...}` overrides).
 
+## Round simulation from starting conditions
+
+Play one round `n` times (default 20,000) with one bot in all four seats, and report every seat's mean point change, win,
+deal-in and riichi rates:
+
+```
+python -m mjsim.rounds epsilon_prism --round S3 --scores 32000 18000 27000 23000 --honba 1 --hand 2=234567m345p678s5z --draw 2=1z --dora 4p --out runs/s3.csv
+```
+
+Fixable: round, honba, riichi sticks (`--kyotaku`), scores, any seat's hand (up to 13 tiles) and first draws, the dora
+indicator. The rest is shuffled for each simulation; the same `--seed` gives every bot the same walls. `--help` lists all
+options; from Python use `mjsim.rounds.simulate_rounds(StartConditions(...), bot)`. Rounds start from the deal: no
+mid-round states.
+
+`--discard 3=9p` forces seat 3's first discard (`3=9p1z`: its first two) and the bot plays on from there; `3=9p,5m` plays
+each choice on the same walls and prints only the comparison (EV, SE, 95% CI, win rate, paired t-test). The tiles must be in that seat's given hand and draws.
+Until then the seat declines calls and wins and does not riichi. Unlike the discard what-if above, rounds that end before
+the forced discard are kept, not replaced.
+
+`--lanes` (default 2) splits the slots into pools that take turns on the GPU: one is stepped and encoded while the GPU
+works on the other's (every network bot has them). The results do not depend on it, apart
+from rare near-ties between two moves that rounding decides (any change of `--slots` does that too).
+
+`--slots` is how many rounds run at once. The default 256 fits every bot on a 12 GB GPU; `epsilon_prism` is much faster with
+1024 (20,000 rounds in about 36 s on an RTX 3060), while `miai` runs out of memory there. `pxr` plays 20,000 rounds in
+39 s on an RTX 4090 with `--slots 2048` (62 s with `--lanes 1`).
+
+## "What would you discard" problems
+
+`python -m mjsim.wwyd path/to/wwyd.json --bot pxr` simulates the proposed discards (`wwyd/problems.json`) of every problem
+that has no result from that bot yet and writes a copy of the file with the results added. It can be stopped and resumed;
+see the module docstring.
+
 ## Tests
 
 ```

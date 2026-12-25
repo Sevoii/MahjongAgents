@@ -34,7 +34,7 @@ def id_name(t: int) -> str:
 
 def _parse_one(name: str) -> tuple:
     """MJAI name -> (kind, red)."""
-    if name in HONORS:
+    if len(name) == 1 and name in HONORS:
         return 27 + HONORS.index(name), False
     m = re.fullmatch(r"([1-9])([mps])(r?)", name)
     if not m:
@@ -65,7 +65,7 @@ def parse_tiles(spec: TileSpec) -> List[tuple]:
     return [t for x in spec for t in parse_tiles(x)]
 
 
-def parse_tile(spec: str) -> tuple:
+def parse_tile(spec: TileSpec) -> tuple:
     tiles = parse_tiles(spec)
     if len(tiles) != 1:
         raise ValueError(f"expected one tile, got {spec!r}")

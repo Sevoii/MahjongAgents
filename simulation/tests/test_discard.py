@@ -125,7 +125,7 @@ def test_common_walls_pair_simulations():
     assert "discard" in a.table()
 
 
-WEIGHTS = Path(__file__).resolve().parents[2] / "agents" / "miai" / "weights" / "riichi-4p-2612.safetensors"
+WEIGHTS = Path(__file__).resolve().parents[2] / "agents" / "miai" / "weights" / "riichi-4p-2613.safetensors"
 
 
 @pytest.mark.skipif(not WEIGHTS.exists(), reason="Mikiri weights not present")

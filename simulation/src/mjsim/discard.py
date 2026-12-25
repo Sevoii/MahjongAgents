@@ -2,7 +2,7 @@
 """Discard what-if: roll a hand out many times after each candidate discard and compare the point results.
 
     from mjsim import simulate_discards
-    ev = simulate_discards(hand="23456m34p678s1155z", draw="7p", discards=["1z", "5z", "2m"],
+    ev = simulate_discards(hand="23456m34p678s115z", draw="7p", discards=["1z", "5z", "2m"],
                            seat=1, round="E2", dora_indicators=["4p"], n_sims=200)
     # ev[i] = mean point change of `seat` over the round after discarding discards[i]
 
@@ -87,7 +87,7 @@ class Position:
         self.hand_tiles = parse_tiles(self.hand)
         if len(self.hand_tiles) != 13:
             raise ValueError(f"hand needs 13 tiles (the drawn tile separately), got {len(self.hand_tiles)}")
-        self.drawn_tile = parse_tile(self.draw) if isinstance(self.draw, str) else parse_tiles(self.draw)[0]
+        self.drawn_tile = parse_tile(self.draw)
         inds = [] if self.dora_indicators is None else parse_tiles(self.dora_indicators)
         if len(inds) > 1:
             raise ValueError("only one dora indicator is supported: a round dealt from its start shows one, more "
@@ -104,9 +104,9 @@ class Position:
 class WallMaker:
     """Physical ids of the fixed tiles of a `Position` and random walls around them."""
 
-    def __init__(self, pos: Position, red_fives: bool = True):
+    def __init__(self, pos: Position):
         self.pos = pos
-        alloc = TileAllocator(red_fives)
+        alloc = TileAllocator()       # every VecEnv game mode has red fives
         self.hand_ids = alloc.take_all(pos.hand_tiles)
         self.drawn_id = alloc.take(*pos.drawn_tile)
         self.dora_ids = alloc.take_all(pos.dora_tiles)
@@ -115,7 +115,7 @@ class WallMaker:
     def discard_id(self, spec: TileSpec) -> int:
         """The physical id our seat discards for `spec`: the drawn tile if it is that tile (tsumogiri), else a copy of
         it from the hand."""
-        kind, red = parse_tile(spec) if isinstance(spec, str) else parse_tiles(spec)[0]
+        kind, red = parse_tile(spec)
         d = self.drawn_id
         if d // 4 == kind and (d in (16, 52, 88)) == red:
             return d
@@ -195,6 +195,9 @@ def stable_rule(rule=None) -> dict:
     from riichienv import GameRule
 
     if isinstance(rule, dict):
+        known = {k for k in dir(GameRule) if not k.startswith("_") and not callable(getattr(GameRule, k))}
+        if set(rule) - known:
+            raise ValueError(f"unknown GameRule fields: {sorted(set(rule) - known)}")
         out = dict(rule)
     else:
         base = GameRule.default_tenhou() if rule is None or rule == "tenhou" else (
@@ -230,8 +233,7 @@ def _make_agent(model, model_kwargs):
 
     kw = dict(model_kwargs or {})
     if "device" not in kw:
-        params = inspect.signature(factory(model)).parameters
-        if "device" in params or any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        if "device" in inspect.signature(factory(model)).parameters:
             kw["device"] = default_device()
     return load_agent(model, **kw)
 
@@ -254,19 +256,18 @@ def run_discard_simulation(hand: TileSpec, draw: TileSpec, discards: Sequence[Ti
         raise ValueError("discards is empty")
     if n_sims < 1:
         raise ValueError("n_sims must be >= 1")
-    maker = WallMaker(pos, red_fives="red" in game_mode)
+    if slots is not None and slots < 1:
+        raise ValueError("slots must be >= 1")
+    maker = WallMaker(pos)
     targets = [maker.discard_id(d) for d in discards]
     names = [id_name(t) for t in targets]
     D, N = len(targets), int(n_sims)
-    rng = np.random.default_rng(seed)
-    # walls[key][attempt]: key = simulation (shared by the discards) or job; attempt > 0 = a replacement wall
-    walls = [[maker.layout(rng)] for _ in range(N if common_walls else D * N)]
+    entropy = np.random.SeedSequence(seed).entropy
+    rng = np.random.default_rng(entropy)      # slots without work only
 
     def wall_of(job: int, attempt: int) -> dict:
-        versions = walls[job % N if common_walls else job]
-        while len(versions) <= attempt:
-            versions.append(maker.layout(rng))
-        return versions[attempt]
+        """The wall of a job's `attempt` (> 0: a replacement). It depends on nothing else, so not on `slots` or the model."""
+        return maker.layout(np.random.default_rng([entropy, job % N if common_walls else job, attempt]))
 
     agent = _make_agent(model, model_kwargs)
     if hasattr(agent, "reset"):
@@ -288,7 +289,7 @@ def run_discard_simulation(hand: TileSpec, draw: TileSpec, discards: Sequence[Ti
         job, attempt = queue.popleft()
         state[g].start(job, attempt)
         env.start_game_from_round(g, wall_of(job, attempt), pos.scores, pos.bakaze, pos.oya, pos.honba, pos.kyotaku,
-                                  seed=int(rng.integers(1 << 63)))
+                                  seed=job)
 
     for g in range(S):
         start(g)
@@ -349,14 +350,18 @@ def run_discard_simulation(hand: TileSpec, draw: TileSpec, discards: Sequence[Ti
             actions[~mine] = rnd[~mine]
             exact[~mine] = -1
         _force_ours(p, state, pos, targets, N, maker.drawn_id, actions, exact)
+        if hasattr(agent, "commit"):
+            agent.commit(actions)
         env.step(actions, exact=exact)
         for g in finished:
             start(g)
         if progress and time.perf_counter() - last > 10:
             last = time.perf_counter()
             print(f"[mjsim] {done}/{n_jobs} simulations, {last - t0:.0f} s", flush=True)
-    return DiscardSimResult(names, deltas, won, dealt, draw, time.perf_counter() - t0, rerolls,
-                            dict(getattr(agent, "stats", {}) or {}))
+    stats = dict(getattr(agent, "stats", {}) or {})
+    if agent is not model and hasattr(agent, "close"):
+        agent.close()
+    return DiscardSimResult(names, deltas, won, dealt, draw, time.perf_counter() - t0, rerolls, stats)
 
 
 def simulate_discards(hand: TileSpec, draw: TileSpec, discards: Sequence[TileSpec], seat: int,
