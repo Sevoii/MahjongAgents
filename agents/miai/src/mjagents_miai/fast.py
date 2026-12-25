@@ -263,7 +263,7 @@ class FastMikiri:
             x = self._spatial(x, p + ".pre_spatial")
             x = self._ffn(x, p + ".pre_ffn")
             x = self._temporal(x, p + ".temporal", i, idx, slot, rope, count, n if i == L - 1 else None)
-            if n == 0:
+            if n == 0 and i == L - 1:      # not before: every layer has to write its k / v
                 break
             x = self._ffn(x, p + ".mid_ffn")
             x = self._spatial(x, p + ".post_spatial")
