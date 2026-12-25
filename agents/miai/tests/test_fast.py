@@ -8,21 +8,22 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from mjagents_miai import oracle  # noqa: E402
-from mjagents_miai.model import DEFAULT_WEIGHTS, MikiriNet  # noqa: E402
+from mjagents_miai.model import PACKAGE_DIR, MikiriNet  # noqa: E402
 
 STREAMS = (oracle.list_streams() + oracle.list_streams(handmade=True)) if oracle.OracleDir.exists() else []
-if not STREAMS or not DEFAULT_WEIGHTS.exists() or not torch.cuda.is_available():
+ORACLE_WEIGHTS = PACKAGE_DIR / "weights" / "riichi-4p-2612.safetensors"   # the release the fixtures were recorded with
+if not STREAMS or not ORACLE_WEIGHTS.exists() or not torch.cuda.is_available():
     pytest.skip("needs CUDA, the Mikiri weights and the oracle fixtures", allow_module_level=True)
 
 NOOP = 683
 TIE = 0.05      # a greedy flip is accepted only where the oracle's top-2 gap is below this (rounding)
 
 
-def run(graphs: bool, paths, precision="tf32", kernels=True):
+def run(graphs: bool, paths, precision="tf32", kernels=True, cublas=False):
     from mjagents_miai.fast import FastMikiri
-    net = MikiriNet.from_safetensors(DEFAULT_WEIGHTS, "cuda")
+    net = MikiriNet.from_safetensors(ORACLE_WEIGHTS, "cuda")
     streams = [oracle.load_stream(p) for p in paths]
-    fm = FastMikiri(net, len(streams), graphs=graphs, precision=precision, kernels=kernels)
+    fm = FastMikiri(net, len(streams), graphs=graphs, precision=precision, kernels=kernels, cublas=cublas)
     outs = [np.zeros((s.n_frames, 684), np.float32) for s in streams]
     for f in range(max(s.n_frames for s in streams)):
         live = [i for i, s in enumerate(streams) if f < s.n_frames]
@@ -55,16 +56,17 @@ def test_fast_tf32_matches_oracle_greedy():
     assert worst <= 0.05      # the reference's own gate (test_model_parity.TOL)
 
 
-@pytest.mark.parametrize("kernels", (True, False))
-def test_fast_fp16_matches_oracle_greedy(kernels):
-    outs, worst, dec, agree, ties = run(True, STREAMS, "fp16", kernels)
+@pytest.mark.parametrize("kernels, cublas", ((True, False), (False, False), (True, True)))
+def test_fast_fp16_matches_oracle_greedy(kernels, cublas):
+    outs, worst, dec, agree, ties = run(True, STREAMS, "fp16", kernels, cublas)
     err = np.concatenate([np.abs(o - s.logits)[s.masks.astype(bool)] for o, s in zip(outs, map(oracle.load_stream, STREAMS))])
     rms, high = float(np.sqrt((err ** 2).mean())), float(np.quantile(err, 0.999))
-    print(f"fp16, kernels={kernels}: rms={rms:.4f} p99.9={high:.4f} max={worst:.3f} decisions={dec} agree={agree} near_tie_flips={ties}")
+    print(f"fp16, kernels={kernels}, cublas={cublas}: rms={rms:.4f} p99.9={high:.4f} max={worst:.3f} decisions={dec} agree={agree} near_tie_flips={ties}")
     assert agree + ties == dec
     # rms / p99.9 measured: 0.0050 / 0.025 with the kernels, 0.0053 / 0.029 without. The maximum is one frame's luck: noise
     # in the last bit of the norms alone moves the worst frame (stream 20, frame 333) between 0.01 and 0.10
-    assert rms <= 0.006 and high <= 0.035
+    # cublas (sums in fp16): 0.009 / 0.046, on parts of the streams up to 0.011 / 0.057
+    assert (rms <= 0.013 and high <= 0.07) if cublas else (rms <= 0.006 and high <= 0.035)
     assert worst <= 0.2
 
 
@@ -74,7 +76,7 @@ def test_kernels_match_torch():
 
     from mjagents_miai.fast import FastMikiri, _rms
     from mjagents_miai.model import _rotate
-    net = MikiriNet.from_safetensors(DEFAULT_WEIGHTS, "cuda")
+    net = MikiriNet.from_safetensors(ORACLE_WEIGHTS, "cuda")
     fm = FastMikiri(net, 40, precision="fp16")
     torch.manual_seed(0)
     B, keys, cap = 13, 39, fm.cap
@@ -128,9 +130,56 @@ def test_kernels_match_torch():
         assert float((fm.ring_attention(q, fm.kv[0, 0], fm.kv[0, 1], idx, count).float() - want).abs().max()) < 3e-3
 
 
+def test_half_gemm():
+    """The direct cuBLAS call against the exact product, new and added in place; what it cannot take is refused."""
+    from mjagents.cublas import HalfGemm
+    from mjagents_miai.fast import FastMikiri
+    torch.manual_seed(0)
+    gemm = HalfGemm()
+    x, w = torch.randn(5, 39, 512, device="cuda").half(), (torch.randn(640, 512, device="cuda") / 22).half()
+    y = torch.randn(5, 39, 640, device="cuda").half()
+    want = x.double() @ w.double().t()
+    assert float((gemm(x, w).double() - want).abs().max()) < 0.02
+    assert float((gemm.add_(y.clone(), x, w).double() - want - y.double()).abs().max()) < 0.02
+    assert gemm(x[:0], w).shape == (0, 39, 640)
+    for bad in (x.float(), x.cpu(), x.transpose(0, 1), x[..., :256].contiguous()):
+        with pytest.raises(ValueError):
+            gemm(bad, w)
+    net = MikiriNet.from_safetensors(ORACLE_WEIGHTS, "cuda")
+    with pytest.raises(ValueError, match="cublas"):
+        FastMikiri(net, 1, precision="tf32", cublas=True)
+
+
 def test_graphs_equal_eager():
     paths = STREAMS[:6]
     a = run(True, paths)[0]
     b = run(False, paths)[0]
     for x, y in zip(a, b):
         np.testing.assert_allclose(x, y, atol=0.05)   # padded buckets pick other GEMM kernels (TF32 rounding)
+
+
+def test_lanes_answer_like_one_agent():
+    """Two lanes sharing one network answer their polls like an agent with that pool alone: only near ties may differ
+    (fp16 rounding depends on the batch size)."""
+    from mjagents import default_env_factory, play_match
+    from mjagents_miai.vecenv import MiaiVecEnvAgent
+
+    lanes = MiaiVecEnvAgent(device="cuda")
+    alone = [MiaiVecEnvAgent(device="cuda") for _ in range(2)]
+    pools, n = {}, [0, 0]
+    act = MiaiVecEnvAgent.act
+
+    def both(self, poll):
+        out = act(self, poll)
+        k = pools.setdefault(id(self), len(pools))
+        ref = act(alone[k], poll)
+        assert np.array_equal(out >= 0, ref >= 0)
+        n[0] += len(out)
+        n[1] += int((self.exact != alone[k].exact).sum())
+        return out
+
+    for a in (lanes, lanes.lane(1)):
+        a.act = both.__get__(a)
+    play_match(default_env_factory(), {"miai": lanes}, [["miai"] * 4], 4, seed=3, slots=4, lanes=2)
+    print(f"{n[1]} of {n[0]} answers differ")
+    assert len(pools) == 2 and n[0] > 1000 and n[1] <= 0.005 * n[0]

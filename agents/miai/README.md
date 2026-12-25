@@ -5,7 +5,7 @@ https://github.com/nanomena/mikiri, MIT). This package is a port of its 4-player
 
 | Part | What |
 |---|---|
-| `miai_rs/` | Rust + pyo3 crate (module `miai_rs`): hand-distance DPs (`private_distances[_batch]`), MJAI state tracking, frame projection and the per-seat encoder session (`MikiriEncoder` / `MikiriFrame`). |
+| `miai_rs/` | Rust + pyo3 crate (module `miai_rs`): hand-distance DPs (`private_distances[_batch]`), MJAI state tracking, frame projection and the per-seat encoder session (`MikiriEncoder` / `MikiriFrame`), and all seats of a VecEnv in one object (`MikiriSeats`). |
 | `src/mjagents_miai/model.py` | `MikiriNet`: the PyTorch actor network, batched incremental decoding with a per-stream KV ring; reads the release `.safetensors` directly. |
 | `src/mjagents_miai/oracle.py` | Loader for the reference fixtures in `data/miai_oracle/` (events, frames, masks, logits per seat stream), which the tests compare against. |
 
@@ -20,7 +20,7 @@ byte-identical on 94 streams / 75k frames, hand DPs on 1M random hands, greedy a
 * This directory (the adapter, the Rust and PyTorch port, `miai_rs/`) is **MIT**, like the repository. The ported code
   follows Mikiri's MIT code; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 * The upstream Mikiri engine is MIT (nanomena). It is not part of this package; see "Reference fixtures" below.
-* The weights (`riichi-4p-2612`, `riichi-4p-H-2612`) are under the **Miai Model License 1.0**: anyone who distributes
+* The weights (`riichi-4p-2613`, `riichi-4p-H-2612`) are under the **Miai Model License 1.0**: anyone who distributes
   them or a model derived from them (including by distillation) must keep the license, credit "Miai Mahjong by nanomena"
   with https://riichi.miai.moe/ and describe the changes. They are downloaded by you and never committed.
 
@@ -38,7 +38,7 @@ import miai_rs
 from mjagents_miai import MikiriNet
 
 enc = miai_rs.MikiriEncoder(seat=0, bot="B")            # feed MJAI events, get frames (cells, mask, actions)
-net = MikiriNet.from_safetensors()                      # weights/riichi-4p-2612.safetensors
+net = MikiriNet.from_safetensors()                      # weights/riichi-4p-2613.safetensors
 ```
 
 The agent (entry point `miai`, `src/mjagents_miai/vecenv.py`):
@@ -56,10 +56,34 @@ asked / forced rows, `fallback`, `inexact`, `no_window`, `forced_disagree`, `mov
 batched forwards, and the seconds in events / network / decision. One KV-cache slot per (game, seat); a poll's frames run through `MikiriNet.step` in
 batches across streams.
 
+`miai_rs.MikiriSeats` turns a poll's arrays into frames and picks the engine moves, with no Python object per event or
+frame: about 8.5 us per frame on one core, against about 25 for the dict path it replaced. `json=True` keeps that path as the
+reference. `threads=4` spreads the encoding over cores (about 4 us). `play_match(lanes=2)` splits the games into pools that
+take turns, so one pool is encoded while the GPU works on the other's (`submit` / `lane`).
+
+1,000 self-play games on an RTX 4090 and a Ryzen 9 7950X (fp16, one run each):
+
+| games at once | lanes | encoder threads | `cublas` | games/s | GPU busy |
+|---|---|---|---|---|---|
+| 128 | 1 | 1 | off | 8.7 | 56% |
+| 128 | 2 | 4 | off | 9.4 | 100% |
+| 128 | 2 | 4 | on | 10.9 | 100% |
+| 256 | 2 | 4 | on | 16.6 | 100% |
+
+The last row needs 16 GB of GPU memory, the others 8.4 GB. mikiri-mahjax ran at 7.3 (128 at once) on the same machine.
+
 **Speed (CPU, 4 torch threads, unoptimized):** about 45 frames/s whatever the batch (compute bound: 4 -> 43, 16 -> 48,
 64 -> 43), i.e. about 3,800 frames per hanchan with Mikiri in all four seats, about 75 s per hanchan, 46-52 hanchan per
 hour. The Rust event side is negligible (about 1 s per 6000 frames). On CUDA (RTX 3060, 100 streams) the native side runs about 700
 frames/s, about 540 games/hour with Mikiri in every seat. The KV cache is always on (one slot per (game, seat)).
+
+**Experimental: `cublas=True`** (`load_agent("miai", cublas=True)`, off by default; fp16 on CUDA only). torch's fp16 matrix
+products always sum in fp32, which GeForce tensor cores run at half speed. This option calls the cuBLAS that ships with
+torch directly and sums in fp16 too (`mjagents.cublas`). It roughly doubles the rounding error: rms 0.009-0.011 against
+0.005 on the oracle's logits, with 11,709 instead of 11,714 of 11,722 greedy moves equal and every other one a near tie.
+On an RTX 4090 the network step is 7-9% faster at batches of 128 and 256, and self-play with a busy GPU about 16%
+(table above).
+The idea is from [mikiri-mahjax](https://github.com/alchzh/mikiri-mahjax) (MIT).
 
 ## Reference fixtures
 

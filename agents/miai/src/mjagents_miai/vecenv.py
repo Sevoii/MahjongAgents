@@ -8,10 +8,9 @@
 
 Per poll:
 
-1. The event rows of every controlled (game, seat) stream become the MJAI events that seat sees
-   (``mjagents.stream.poll_events`` with a score tracker). Each is applied to the stream's ``miai_rs.MikiriEncoder``,
-   which yields a frame (cells, legal mask, and the MJAI move behind every legal policy id) for events that change the
-   seat's view. The agent keeps the move table of every frame that offers a decision.
+1. The event rows of every controlled (game, seat) stream are applied to that seat's encoder, which yields a frame
+   (cells, legal mask) for events that change the seat's view, and the move behind every legal policy id for frames
+   that offer a decision. ``miai_rs.MikiriSeats`` does this for all seats straight from the poll's arrays.
 2. All frames, decision-free ones included, run through ``MikiriNet.step`` in order, batched across streams: step ``t``
    advances the ``t``-th pending frame of every stream that has one. Each stream owns one KV slot.
 3. A decision row is answered from the last decision frame of its stream in that poll: argmax of the logits over the
@@ -22,6 +21,12 @@ Per poll:
 4. Our dahai / chi / pon must come back as that same event in the seat's next own event.
 
 Moves are taken from the frame's own table, so frameless events later in a poll cannot disturb a decision.
+
+``json=True`` runs steps 1, 3 and 4 in Python instead, over MJAI event dicts (``mjagents.stream.poll_events``) and one
+``miai_rs.MikiriEncoder`` per stream: the slow, readable reference that the direct path is tested against.
+
+``submit(poll)`` starts on a poll without waiting for the network and ``act`` finishes it; ``lane(k)`` is the agent of
+another pool of games on the same network (``play_match(lanes=...)``).
 """
 from __future__ import annotations
 
@@ -49,7 +54,7 @@ NO_TILE = 255
 _RED = {16: "5mr", 52: "5pr", 88: "5sr"}
 NAME136 = [_RED.get(t, TILES[t // 4]) for t in range(136)] + [None] * 120
 KIND_OF_NAME = {name: kind(i) for i, name in enumerate(TILES)}
-WEIGHT_FILES = {"4p": ("riichi-4p-2612.safetensors", "B"), "4p-H": ("riichi-4p-H-2612.safetensors", "H")}
+WEIGHT_FILES = {"4p": ("riichi-4p-2613.safetensors", "B"), "4p-H": ("riichi-4p-H-2612.safetensors", "H")}
 
 
 def resolve_weights(weights) -> tuple:
@@ -125,25 +130,64 @@ class _Stream:
         self.pid = None            # its policy id (None for a released riichi discard)
 
 
+class _Net:
+    """The weights and the GPU fast path, shared by an agent and its lanes: every lane owns a range of streams."""
+
+    def __init__(self, net: MikiriNet, precision: str, cublas: bool):
+        self.net, self.precision, self.cublas = net, precision, cublas
+        self.fast, self.used, self.lanes = None, 0, 1
+
+    def reset(self):
+        self.fast, self.used, self.lanes = None, 0, 1
+
+    def reserve(self, n: int, base: Optional[int] = None) -> int:
+        """Room for ``n`` streams (more for the range at ``base`` if given): the first one's number."""
+        if base is None:
+            base = self.used
+        elif base + n < self.used:
+            raise ValueError("miai: a lane cannot grow while others play; call reset() first")
+        self.used = base + n
+        # the first lane makes room for all, so that the ring and its graphs are not built again for each
+        room = max(self.used, n * self.lanes)
+        if self.fast is None:
+            from .fast import FastMikiri
+            self.fast = FastMikiri(self.net, room, precision=self.precision, cublas=self.cublas)
+        elif self.used > self.fast.n_streams:
+            self.fast.ensure(room)
+        return base
+
+
 class MiaiVecEnvAgent:
     """Mikiri for the (game, seat) streams it controls. ``controlled``: bool[n_games, 4], a callable of the poll, or
     None for every seat. After ``act`` the attribute ``exact`` (int32[n_decisions]) holds, per answered row, the index
-    in the row's legal list of Mikiri's exact move: pass it on as ``env.step(actions, exact=agent.exact)``."""
+    in the row's legal list of Mikiri's exact move: pass it on as ``env.step(actions, exact=agent.exact)``.
+    ``threads``: encoder threads (default 1). ``json``: the dict path (module docstring)."""
 
     name = "miai"
 
     def __init__(self, device=None, bot=None, weights=None, controlled=None, strict: bool = False, name: str = "miai",
-                 fast: Optional[bool] = None, precision: str = "fp16"):
+                 fast: Optional[bool] = None, precision: str = "fp16", cublas: bool = False, threads: int = 1,
+                 json: bool = False, _of: Optional["MiaiVecEnvAgent"] = None):
         path, default_bot = resolve_weights(weights)
         self.name = name
         self.bot = bot or default_bot
         self.device = torch.device(device) if device is not None else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
-        self.net = MikiriNet.from_safetensors(path, self.device)
+        self.net = MikiriNet.from_safetensors(path, self.device) if _of is None else _of.net
         # fast: the GPU fast path with CUDA graphs (fast.py), default on CUDA; the fp32 reference step otherwise
         self.fast = (self.device.type == "cuda") if fast is None else bool(fast)
-        self._fast = None
         self.precision = precision
+        self.cublas = bool(cublas)    # experimental, see mjagents.cublas
+        if self.cublas and not (self.fast and precision == "fp16"):
+            raise ValueError("miai: cublas=True needs the fp16 GPU path")
+        self._shared = _Net(self.net, precision, self.cublas) if _of is None else _of._shared
+        self._root = _of is None
+        self._lanes: List["MiaiVecEnvAgent"] = []
+        self._base: Optional[int] = None    # its first stream on the shared network, and how many it has
+        self._slots = 0
+        self.threads, self.json = max(1, int(threads)), bool(json)
+        self._seats = None                  # miai_rs.MikiriSeats
+        self._submitted = None
         self.controlled = controlled
         self.strict = strict
         self.exact = np.zeros(0, np.int32)
@@ -154,13 +198,24 @@ class MiaiVecEnvAgent:
                       "moves_checked": 0, "move_mismatch": 0, "mismatch_examples": [], "frames": 0, "forwards": 0,
                       "new_games": 0, "t_events": 0.0, "t_net": 0.0, "t_decide": 0.0}
 
+    @property
+    def _fast(self):
+        return self._shared.fast
+
+    def lane(self, k: int):
+        """The agent for another VecEnv (pool ``k`` >= 1 of games) that takes turns with this one on the same network;
+        lane 0 is this agent. Each has its own games and ``stats``."""
+        while len(self._lanes) < k:
+            self._lanes.append(MiaiVecEnvAgent(self.device, self.bot, controlled=None, strict=self.strict, name=self.name,
+                                               fast=self.fast, precision=self.precision, cublas=self.cublas,
+                                               threads=self.threads, json=self.json, _of=self))
+        return self._lanes[k - 1] if k else self
+
     # -- streams --------------------------------------------------------------------------------------------------
     def _ensure_cache(self, n_slots: int):
         if self.fast:
-            if self._fast is None:
-                from .fast import FastMikiri
-                self._fast = FastMikiri(self.net, n_slots, precision=self.precision)
-            self._fast.ensure(n_slots)
+            if self._base is None or n_slots > self._slots:
+                self._base, self._slots = self._shared.reserve(n_slots, self._base), n_slots
             return
         old = self._cache
         if old is not None and old.n_streams >= n_slots:
@@ -228,18 +283,150 @@ class MiaiVecEnvAgent:
         return mv
 
     # -- protocol -------------------------------------------------------------------------------------------------
-    def act(self, poll) -> np.ndarray:
-        """int16[n_decisions]: the Mortal-46 id of Mikiri's move per controlled row, -1 elsewhere; ``self.exact`` gets
-        the legal-list index of the exact move on every answered row (-1 elsewhere)."""
-        import miai_rs
+    def submit(self, poll):
+        """Start on a poll without waiting for the network; ``act`` with the same poll then finishes it."""
+        if self._submitted is not None:
+            raise RuntimeError("submit() again before act()")
         if "leg_offsets" not in poll:
             raise RuntimeError("the poll has no legal lists (leg_offsets): this riichienv_ext is too old")
-        stats = self.stats
         n_games = len(poll["new_game"])
         ctrl = controlled_mask(self, poll)
         if ctrl is None:
             ctrl = np.ones((n_games, 4), bool)
         self._ensure_cache(4 * n_games)
+        self.stats["new_games"] += int(np.count_nonzero(ctrl[np.asarray(poll["new_game"], bool)]))
+        if self.json:
+            self._submit_json(poll, ctrl)
+            self._submitted = poll, ctrl, None
+        else:
+            self._submitted = poll, ctrl, self._submit_seats(poll, ctrl)
+
+    def act(self, poll) -> np.ndarray:
+        """int16[n_decisions]: the Mortal-46 id of Mikiri's move per controlled row, -1 elsewhere; ``self.exact`` gets
+        the legal-list index of the exact move on every answered row (-1 elsewhere)."""
+        if self._submitted is None:
+            self.submit(poll)
+        (submitted, ctrl, logits), self._submitted = self._submitted, None
+        if submitted is not poll:
+            raise RuntimeError("act() got another poll than submit()")
+        if not self.json:
+            return self._act_seats(poll, logits)
+        n = int(poll["n_decisions"])
+        out = np.full(n, -1, np.int16)
+        self.exact = np.full(n, -1, np.int32)
+        if n:
+            t0 = time.perf_counter()
+            self._decide(poll, ctrl, out)
+            self.stats["t_decide"] += time.perf_counter() - t0
+        return out
+
+    __call__ = act
+
+    # -- the direct path ------------------------------------------------------------------------------------------
+    def _submit_seats(self, poll, ctrl):
+        """Events -> frames -> network steps; returns the decision frames' logits (host tensor, event or None)."""
+        n_games, stats = len(poll["new_game"]), self.stats
+        t0 = time.perf_counter()
+        if self._seats is None:
+            import miai_rs
+            self._seats = miai_rs.MikiriSeats(n_games, self.bot, self.threads)
+        elif self._seats.games != n_games:
+            raise ValueError(f"miai: a poll of {n_games} games after {self._seats.games}; call reset() between VecEnvs")
+        rows, steps, checked, bad = self._seats.observe(poll, np.ascontiguousarray(ctrl).reshape(-1))
+        stats["moves_checked"] += checked
+        for k, sent, played in bad:
+            stats["move_mismatch"] += 1
+            if len(stats["mismatch_examples"]) < 10:
+                stats["mismatch_examples"].append({"sent": sent, "event": played})
+            if self.strict:
+                raise RuntimeError(f"miai: the engine played {played} after we sent {sent}")
+        K, S, A = self.net.spec["keys"], self.net.spec["slots"], self.net.spec["actions"]
+        # one block (4-byte, then 2-byte, then byte columns): one copy to the GPU for the whole poll
+        ends = np.cumsum([4 * rows, 2 * K * S * rows, A * rows, rows]).tolist()
+        host = torch.empty(ends[-1], dtype=torch.uint8, pin_memory=self.fast and self.device.type == "cuda")
+        def columns(t):
+            return (t[:ends[0]].view(torch.int32), t[ends[0]:ends[1]].view(torch.int16).view(rows, K, S),
+                    t[ends[1]:ends[2]].view(rows, A), t[ends[2]:])
+        idx, cells, mask, reset = columns(host)
+        self._seats.write(cells.numpy(), mask.numpy(), idx.numpy(), reset.numpy())
+        t1 = time.perf_counter()
+        stats["t_events"] += t1 - t0
+        stats["frames"] += rows
+        stats["forwards"] += len(steps)
+        out = self._run_steps(host, columns, steps) if rows else (torch.empty(0, A), None)
+        stats["t_net"] += time.perf_counter() - t1
+        return out
+
+    def _run_steps(self, host, columns, steps):
+        keep = []
+        if self.fast:
+            idx, cells, mask, reset = columns(host.to(self._fast.dev, non_blocking=True))
+            if self._base:
+                idx = idx + self._base
+            for at, n, acted in steps:
+                e = at + n
+                lg = self._fast.step(cells[at:e], idx[at:e], reset[at:e], mask[at:e], n_out=acted)
+                if acted:
+                    keep.append(lg.clone())
+        else:
+            idx, cells, mask, reset = columns(host)
+            for at, n, acted in steps:
+                e = at + n
+                lg = self.net.step(cells[at:e].long(), self._cache, idx[at:e].long(), reset[at:e].bool(), mask[at:e])
+                if acted:
+                    keep.append(lg[:acted])
+        if not keep:
+            return torch.empty(0, self.net.spec["actions"]), None
+        lg = torch.cat(keep).float()
+        if lg.device.type != "cuda":
+            return lg.cpu(), None
+        out = torch.empty(lg.shape, pin_memory=True)
+        out.copy_(lg, non_blocking=True)
+        done = torch.cuda.Event()
+        done.record()
+        return out, done
+
+    def _act_seats(self, poll, submitted):
+        logits, done = submitted
+        stats = self.stats
+        t0 = time.perf_counter()
+        if done is not None:
+            done.synchronize()
+        t1 = time.perf_counter()
+        stats["t_net"] += t1 - t0
+        out, self.exact, problems, counts = self._seats.decide(poll, logits.numpy())
+        for k, v in counts.items():
+            stats[k] += v
+        for i, kan_select, mv in problems:
+            g, s, mask = int(poll["game_idx"][i]), int(poll["seat"][i]), int(poll["mask"][i])
+            if kan_select:    # exact answers are expected to make the engine skip the kan-select stage
+                if self.strict:
+                    raise RuntimeError(f"miai: kan-select row for game {g} seat {s}")
+                out[i] = fallback(mask, True)
+                continue
+            lo, hi = poll["leg_offsets"][i:i + 2].tolist()
+            legal = list(zip(*(poll[k][lo:hi].tolist() for k in ("leg_type", "leg_tile", "leg_tsumogiri"))))
+            out[i], self.exact[i] = self._fall_back(i, g, s, mv, mask, legal, poll["leg_idx"][lo:hi].tolist())
+        stats["t_decide"] += time.perf_counter() - t1
+        return out
+
+    def _fall_back(self, row, game, seat, mv, mask, legal, lidx):
+        """(id, legal index) for a row whose move ``mv`` (None: no decision frame) has no engine entry."""
+        stats = self.stats
+        stats["fallback"] += 1
+        if len(stats["fallback_examples"]) < 20:
+            stats["fallback_examples"].append({"row": row, "game": game, "seat": seat, "move": mv, "legal": legal})
+        if self.strict:
+            raise RuntimeError(f"miai: no engine action for {mv} at game {game} seat {seat}")
+        want = fallback(mask)
+        if want not in lidx:
+            raise RuntimeError(f"miai: fallback id {want} is not among the legal entries of row {row}")
+        return want, lidx.index(want)
+
+    # -- the dict path (json=True) --------------------------------------------------------------------------------
+    def _submit_json(self, poll, ctrl):
+        import miai_rs
+        stats = self.stats
         for st in self._streams.values():    # a decision never carries over from an earlier poll
             st.logits = st.table = None
         fresh = poll["new_game"].tolist()
@@ -250,9 +437,7 @@ class MiaiVecEnvAgent:
             g, s = int(g), int(s)
             st = self._streams.get((g, s))
             if st is None or fresh[g]:
-                if fresh[g]:
-                    stats["new_games"] += 1
-                st = self._streams[(g, s)] = _Stream(s, 4 * g + s, miai_rs.MikiriEncoder(s, self.bot))
+                st = self._streams[(g, s)] = _Stream(s, (self._base or 0) + 4 * g + s, miai_rs.MikiriEncoder(s, self.bot))
             evs = poll_events(poll, 4 * g + s, lists, st.tracker)
             if evs:
                 self._verify_sent(st, evs)
@@ -260,21 +445,9 @@ class MiaiVecEnvAgent:
         self._feed_all(batch)
         touched = [st for st, _ in batch if st.frames]
         stats["t_events"] += time.perf_counter() - t0
-
         t0 = time.perf_counter()
         self._forward(touched)
         stats["t_net"] += time.perf_counter() - t0
-
-        n = int(poll["n_decisions"])
-        out = np.full(n, -1, np.int16)
-        self.exact = np.full(n, -1, np.int32)
-        if n:
-            t0 = time.perf_counter()
-            self._decide(poll, ctrl, out)
-            stats["t_decide"] += time.perf_counter() - t0
-        return out
-
-    __call__ = act
 
     def _forward(self, touched: List[_Stream]):
         """Run every pending frame of ``touched`` through the network in order. The logits and move table of a stream's
@@ -367,25 +540,23 @@ class MiaiVecEnvAgent:
             elif e is None:
                 stats["inexact"] += 1
             if e is None:
-                stats["fallback"] += 1
-                if len(stats["fallback_examples"]) < 20:
-                    stats["fallback_examples"].append({"row": i, "game": g, "seat": s, "move": mv,
-                                                       "legal": [(lt[j], ltile[j], lts[j]) for j in range(lo, hi)]})
-                if self.strict:
-                    raise RuntimeError(f"miai: no engine action for {mv} at game {g} seat {s}")
-                want = fallback(masks[i])
-                e = next((j - lo for j in range(lo, hi) if lidx[j] == want), None)
-                if e is None:
-                    raise RuntimeError(f"miai: fallback id {want} is not among the legal entries of row {i}")
+                legal = [(lt[j], ltile[j], lts[j]) for j in range(lo, hi)]
+                _, e = self._fall_back(i, g, s, mv, masks[i], legal, lidx[lo:hi])
             elif mv["type"] in ("dahai", "chi", "pon"):
                 st.sent = mv
             out[i], self.exact[i] = lidx[lo + e], e
 
     def reset(self):
-        """Forget every stream (the next poll may come from a different VecEnv)."""
+        """Forget every stream (the next poll may come from a different VecEnv). ``play_match`` resets an agent, then
+        each of its lanes in play."""
         self._streams.clear()
         self._cache = None
-        self._fast = None
+        self._seats = self._submitted = None
+        self._base, self._slots = None, 0
+        if self._root:
+            self._shared.reset()
+        else:
+            self._shared.lanes += 1
 
     def close(self):
         self.reset()

@@ -5,7 +5,6 @@
 // cache (`consume_pending_riichi`) and `action_to_mjai_json`. 4-player only.
 //! One viewer's encoder: applies MJAI events, emits network frames and maps policy ids back to MJAI actions.
 
-use crate::dp_distance::PrivateDistanceResult;
 use crate::event::*;
 use crate::projection::{compute_legal_mask, project_actor_observation};
 use crate::state::*;
@@ -82,12 +81,12 @@ pub struct MikiriEncoder {
     pub bot: String,
     weights: [i32; 4],
     pub st: RiichiTableState,
-    dist: Option<PrivateDistanceResult>,
+    dist: DistanceCache,
     /// policy id of an atomic riichi discard chosen on the last decision frame (-1 = none)
     pending_riichi: i32,
     reset_pending: bool,
-    /// mask of the last decision-capable frame emitted by `apply_into`; cleared by any later apply / consume_reach
-    last_mask: Option<Vec<u8>>,
+    /// mask of the last decision-capable frame emitted by `apply_into`; emptied by any later apply / consume_reach
+    last_mask: Vec<u8>,
     /// first error that left the state possibly half-mutated; every later call must be refused
     broken: Option<String>,
 }
@@ -103,10 +102,10 @@ impl MikiriEncoder {
             bot: bot.to_string(),
             weights,
             st: RiichiTableState::initial(east_only, weights),
-            dist: None,
+            dist: DistanceCache::default(),
             pending_riichi: -1,
             reset_pending: false,
-            last_mask: None,
+            last_mask: Vec::with_capacity(ACTIONS),
             broken: None,
         })
     }
@@ -118,13 +117,6 @@ impl MikiriEncoder {
     /// The first error after which the encoder state is unreliable (a failed apply may have half-mutated it).
     pub fn broken(&self) -> Option<&str> {
         self.broken.as_deref()
-    }
-
-    fn ensure_distances(&mut self) -> Result<&PrivateDistanceResult, String> {
-        if self.dist.is_none() {
-            self.dist = Some(viewer_distances(&self.st, self.seat)?);
-        }
-        Ok(self.dist.as_ref().unwrap())
     }
 
     /// Port of `MjaiSession::apply_event_only` plus frame emission. `cells` (KEYS*SLOTS) and `mask` (ACTIONS) are
@@ -165,30 +157,13 @@ impl MikiriEncoder {
         cells: &mut [i16],
         mask: &mut [u8],
     ) -> Result<Applied, String> {
-        self.last_mask = None;
+        self.last_mask.clear();
         let flags = apply_event(&mut self.st, self.seat, self.weights, ev)?;
         let seat_i = self.seat as i32;
-        if flags.reset_ring {
-            self.dist = None;
-        } else if ev.actor == seat_i
-            && matches!(
-                ev.ty,
-                EvType::Tsumo
-                    | EvType::Dahai
-                    | EvType::Chi
-                    | EvType::Pon
-                    | EvType::Daiminkan
-                    | EvType::Ankan
-                    | EvType::Kakan
-            )
-        {
-            self.dist = None;
-        }
         let emitted = flags.emit_frame && !self.st.viewer_hand_incomplete;
         if flags.reset_ring {
             // reset_hand_context
             self.pending_riichi = -1;
-            self.dist = None;
             self.reset_pending = true;
         }
         if emitted || (ev.ty == EvType::Reach && ev.actor == seat_i) {
@@ -199,15 +174,14 @@ impl MikiriEncoder {
             ..Applied::default()
         };
         if emitted {
-            self.ensure_distances()?;
-            let dist = self.dist.as_ref().unwrap();
+            let dist = self.dist.get(&self.st, self.seat)?;
             project_actor_observation(&self.st, self.seat, dist, cells);
             compute_legal_mask(&self.st, self.seat, dist, mask);
             out.frame = true;
             out.frame_reset = self.reset_pending;
             self.reset_pending = false;
             out.acted = mask[ID_NOOP] == 0 && mask.iter().any(|&b| b != 0);
-            self.last_mask = Some(mask.to_vec());
+            self.last_mask.extend_from_slice(mask);
         }
         Ok(out)
     }
@@ -242,10 +216,10 @@ impl MikiriEncoder {
                 "encoder is in an error state after: {b}; create a new encoder"
             ));
         }
-        let mask = self
-            .last_mask
-            .as_ref()
-            .ok_or("mikiri::riichi: choose: there is no current decision frame")?;
+        let mask = &self.last_mask;
+        if mask.is_empty() {
+            return Err("mikiri::riichi: choose: there is no current decision frame".into());
+        }
         if id < 0 || id as usize >= ACTIONS || mask[id as usize] == 0 {
             return Err(format!(
                 "mikiri::riichi: choose: policy id {id} is not legal on the current frame"
@@ -483,6 +457,30 @@ mod tests {
         assert!(!a.frame);
         assert!(MikiriEncoder::new(0, "H", true).is_ok());
         assert!(MikiriEncoder::new(0, "Q", false).is_err());
+    }
+
+    #[test]
+    fn distances_are_computed_once_per_hand() {
+        let mut enc = MikiriEncoder::new(0, "B", false).unwrap();
+        feed(&mut enc, START);
+        let mut runs = |s: &str| {
+            let (a, cells, _) = feed(&mut enc, s);
+            assert!(a.frame);
+            // the same frame as from distances computed afresh
+            let mut fresh = vec![0i16; KEYS * SLOTS];
+            let dist = DistanceCache::default().get(&enc.st, 0).unwrap().clone();
+            project_actor_observation(&enc.st, 0, &dist, &mut fresh);
+            assert!(cells == fresh);
+            enc.dist.runs
+        };
+        assert_eq!(runs(r#"{"type":"tsumo","actor":0,"pai":"C"}"#), 1);
+        assert_eq!(runs(r#"{"type":"dahai","actor":0,"pai":"C","tsumogiri":true}"#), 2);
+        assert_eq!(runs(r#"{"type":"tsumo","actor":1,"pai":"?"}"#), 2);
+        assert_eq!(runs(r#"{"type":"dahai","actor":1,"pai":"9m","tsumogiri":true}"#), 2);
+        assert_eq!(runs(r#"{"type":"tsumo","actor":0,"pai":"P"}"#), 3);
+        assert_eq!(runs(r#"{"type":"dahai","actor":0,"pai":"P","tsumogiri":true}"#), 3); // the hand from before the draw
+        assert_eq!(runs(r#"{"type":"tsumo","actor":0,"pai":"P"}"#), 3); // the same draw again
+        assert_eq!(runs(r#"{"type":"dahai","actor":0,"pai":"1m","tsumogiri":false}"#), 4);
     }
 
     #[test]

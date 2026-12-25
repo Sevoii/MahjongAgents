@@ -310,29 +310,66 @@ fn apply_terminal_settlement(ev: &Event, st: &mut RiichiTableState) {
     }
 }
 
-/// The viewer's private distances for its current hand (the DP is the expensive part of state tracking).
-pub fn viewer_distances(
-    st: &RiichiTableState,
-    viewer: usize,
-) -> Result<PrivateDistanceResult, String> {
-    let vs = &st.seats[viewer];
-    compute_private_distances(
-        &vs.fill_hand34(),
-        &vs.packed_melds(),
-        vs.meld_count,
-        vs.seat_wind,
-        st.round_wind,
-    )
+/// Everything [`compute_private_distances`] reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DistanceKey {
+    hand34: [i32; 34],
+    melds: [u16; 4],
+    meld_count: i32,
+    seat_wind: i32,
+    round_wind: i32,
 }
 
-/// Whether `ct` is in the viewer's `waits_current`, running the full DP only when the raw wait mask could contain
-/// `ct` (the DP result is a subset of the raw mask, so a clear raw bit means a clear DP bit).
-fn viewer_waits_current_has(st: &RiichiTableState, viewer: usize, ct: i32) -> Result<bool, String> {
-    let h34 = st.seats[viewer].fill_hand34();
-    if (compute_wait_mask(&h34) >> ct) & 1 == 0 {
-        return Ok(false);
+/// The viewer's last distances with and without a drawn tile (the DP is the expensive part of state tracking). Others'
+/// events leave the hand as it is, and discarding the drawn tile returns to the hand from before the draw. An entry is
+/// used only for exactly the inputs it was computed from, so nothing has to invalidate it. The two slots follow
+/// upstream Mikiri (ff58e7b).
+#[derive(Clone, Debug, Default)]
+pub struct DistanceCache {
+    slots: [Option<(DistanceKey, PrivateDistanceResult)>; 2],
+    /// DP runs so far
+    pub runs: u64,
+}
+
+impl DistanceCache {
+    /// The viewer's private distances for its current hand.
+    pub fn get(&mut self, st: &RiichiTableState, viewer: usize) -> Result<&PrivateDistanceResult, String> {
+        let vs = &st.seats[viewer];
+        let key = DistanceKey {
+            hand34: vs.fill_hand34(),
+            melds: vs.packed_melds(),
+            meld_count: vs.meld_count,
+            seat_wind: vs.seat_wind,
+            round_wind: st.round_wind,
+        };
+        let slot = &mut self.slots[(vs.hand_size() % 3 == 2) as usize];
+        if slot.as_ref().is_none_or(|(k, _)| *k != key) {
+            let d = compute_private_distances(&key.hand34, &key.melds, key.meld_count, key.seat_wind, key.round_wind)?;
+            self.runs += 1;
+            *slot = Some((key, d));
+        }
+        Ok(&slot.as_ref().unwrap().1)
     }
-    Ok((viewer_distances(st, viewer)?.waits_current >> ct) & 1 == 1)
+}
+
+/// The viewer's `waits_current` without the distances: the raw wait mask minus tiles of which the seat owns all four.
+fn viewer_waits_current(st: &RiichiTableState, viewer: usize) -> u64 {
+    let vs = &st.seats[viewer];
+    let mut owned = vs.fill_hand34();
+    let raw = compute_wait_mask(&owned);
+    if raw == 0 {
+        return 0;
+    }
+    for m in &vs.melds[..vs.meld_count as usize] {
+        if m.is_chi {
+            for r in 0..3 {
+                owned[(m.chi_low_type + r) as usize] += 1;
+            }
+        } else if (0..34).contains(&m.target_type) {
+            owned[m.target_type as usize] += if m.is_kan { 4 } else { 3 };
+        }
+    }
+    (0..34).filter(|&t| owned[t] < 4).fold(0, |w, t| w | (raw & 1u64 << t))
 }
 
 /// Highest claim the viewer could make on the current claim tile: 3 = ron, 2 = pon / open kan, 1 = chi, 0 = none.
@@ -349,7 +386,7 @@ pub fn viewer_best_claim_priority(st: &RiichiTableState, viewer: usize) -> Resul
     }
     let vs = &st.seats[viewer];
     if !st.claim_viewer_was_furiten
-        && viewer_waits_current_has(st, viewer, ct)?
+        && (viewer_waits_current(st, viewer) >> ct) & 1 == 1
         && has_valid_yaku(st, viewer as i32, ct, false)
     {
         return Ok(3);
@@ -641,7 +678,7 @@ pub fn apply_event(
             st.claim_viewer_was_furiten =
                 st.seats[viewer].furiten_by_discard || st.seats[viewer].furiten_by_pass;
             if actor == viewer {
-                let waits = viewer_distances(st, viewer)?.waits_current;
+                let waits = viewer_waits_current(st, viewer);
                 update_discard_furiten(&mut st.seats[actor], waits);
             } else if tt >= 0 {
                 // Mark furiten_by_pass now only when the viewer completes without a legal ron window (e.g. no

@@ -5,7 +5,7 @@
 
 use crate::dp_distance::{self as mdist, NUM_DISTANCE_FAMILIES as MDIST_F};
 use numpy::{
-    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyArray1, PyArray2, PyArray3, PyArrayDyn, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArrayDyn,
     PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -14,6 +14,7 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use serde_json::Value;
 
 use crate::event::Event;
+use crate::seats::{DecisionRows, EventRows, Seats};
 use crate::session::{MikiriEncoder, MjaiAction};
 use crate::state::{ACTIONS, KEYS, SLOTS};
 
@@ -440,6 +441,143 @@ fn apply_batch<'py>(
     Ok(out)
 }
 
+/// The poll's array `name`, flat and copied (the GIL is released while it is read).
+fn flat<T: numpy::Element + Copy>(poll: &Bound<'_, PyDict>, name: &str) -> PyResult<Vec<T>> {
+    let a = poll
+        .get_item(name)?
+        .ok_or_else(|| PyValueError::new_err(format!("the poll has no '{name}'")))?;
+    let a = a
+        .cast::<PyArrayDyn<T>>()
+        .map_err(|_| PyTypeError::new_err(format!("poll['{name}'] has an unexpected type")))?;
+    Ok(a.try_readonly()?.as_slice()?.to_vec())
+}
+
+/// `MikiriSeats(games, bot, threads=1)`: all seats of a VecEnv with `games` slots, fed straight from its polls.
+/// Per poll: `observe`, `write` the frames into arrays of `rows` rows, run the network over `steps`, `decide`.
+#[pyclass(name = "MikiriSeats")]
+struct PySeats {
+    seats: Seats,
+}
+
+#[pymethods]
+impl PySeats {
+    #[new]
+    #[pyo3(signature = (games, bot, threads=1))]
+    fn new(games: usize, bot: &str, threads: usize) -> PyResult<Self> {
+        Ok(PySeats { seats: Seats::new(games, bot, threads).map_err(verr)? })
+    }
+
+    #[getter]
+    fn games(&self) -> usize {
+        self.seats.games()
+    }
+
+    /// Apply the poll's events to the seats of `ctrl` (bool, 4 per game). Returns `(rows, steps, checked, mismatches)`:
+    /// the number of frames, `[(start, n, acted)]` per network step (the first `acted` rows of a step need logits), how
+    /// many of our moves came back as events, and `[(stream, sent, played)]` for those that came back different.
+    #[allow(clippy::type_complexity)]
+    fn observe<'py>(
+        &mut self,
+        py: Python<'py>,
+        poll: &Bound<'py, PyDict>,
+        ctrl: PyReadonlyArray1<'py, bool>,
+    ) -> PyResult<(usize, Vec<(usize, usize, usize)>, u64, Vec<(usize, Bound<'py, PyDict>, Bound<'py, PyDict>)>)> {
+        let ev = EventRows {
+            ev_offsets: flat(poll, "ev_offsets")?,
+            ty: flat(poll, "ev_type")?,
+            actor: flat(poll, "ev_actor")?,
+            target: flat(poll, "ev_target")?,
+            pai: flat(poll, "ev_pai")?,
+            flags: flat(poll, "ev_flags")?,
+            consumed: flat(poll, "ev_consumed")?,
+            ky_offsets: flat(poll, "ky_offsets")?,
+            ky_bakaze: flat(poll, "ky_bakaze")?,
+            ky_kyoku: flat(poll, "ky_kyoku")?,
+            ky_honba: flat(poll, "ky_honba")?,
+            ky_kyotaku: flat(poll, "ky_kyotaku")?,
+            ky_oya: flat(poll, "ky_oya")?,
+            ky_dora_marker: flat(poll, "ky_dora_marker")?,
+            ky_scores: flat(poll, "ky_scores")?,
+            ky_tehais: flat(poll, "ky_tehais")?,
+            oc_offsets: flat(poll, "oc_offsets")?,
+            oc_deltas: flat(poll, "oc_deltas")?,
+        };
+        let new_game: Vec<bool> = flat(poll, "new_game")?;
+        let ctrl = ctrl.as_slice()?.to_vec();
+        let seats = &mut self.seats;
+        py.detach(|| seats.observe(&ev, &new_game, &ctrl)).map_err(enc_err)?;
+        let steps = self.seats.steps().iter().map(|s| (s.start, s.n, s.acted)).collect();
+        let (n, bad) = self.seats.checked();
+        let bad = bad
+            .into_iter()
+            .map(|(k, a, b)| Ok((k, action_to_py(py, a)?, action_to_py(py, b)?)))
+            .collect::<PyResult<_>>()?;
+        Ok((self.seats.rows(), steps, n, bad))
+    }
+
+    /// Copy the poll's frames into `cells` int16 `[rows, 39, 72]`, `mask` uint8 `[rows, 684]`, `stream` int32 `[rows]`
+    /// (`4 * game + seat`) and `reset` uint8 `[rows]`.
+    fn write(
+        &self,
+        mut cells: PyReadwriteArrayDyn<'_, i16>,
+        mut mask: PyReadwriteArrayDyn<'_, u8>,
+        mut stream: PyReadwriteArrayDyn<'_, i32>,
+        mut reset: PyReadwriteArrayDyn<'_, u8>,
+    ) -> PyResult<()> {
+        self.seats
+            .write(cells.as_slice_mut()?, mask.as_slice_mut()?, stream.as_slice_mut()?, reset.as_slice_mut()?)
+            .map_err(verr)
+    }
+
+    /// Answer the poll from the masked logits float32 `[sum of acted, 684]` of its decision frames in step order. Returns
+    /// `(ids int16, exact int32, problems, counts)`; `problems` are `(row, kan_select, move or None)` for the rows
+    /// without an exact engine move, which stay -1.
+    #[allow(clippy::type_complexity)]
+    fn decide<'py>(
+        &mut self,
+        py: Python<'py>,
+        poll: &Bound<'py, PyDict>,
+        logits: PyReadonlyArray2<'py, f32>,
+    ) -> PyResult<(
+        Bound<'py, PyArray1<i16>>,
+        Bound<'py, PyArray1<i32>>,
+        Vec<(usize, bool, Option<Bound<'py, PyDict>>)>,
+        Bound<'py, PyDict>,
+    )> {
+        let d = DecisionRows {
+            game: flat(poll, "game_idx")?,
+            seat: flat(poll, "seat")?,
+            kan_select: flat(poll, "kan_select")?,
+            leg_offsets: flat(poll, "leg_offsets")?,
+            leg_type: flat(poll, "leg_type")?,
+            leg_tile: flat(poll, "leg_tile")?,
+            leg_consumed: flat(poll, "leg_consumed")?,
+            leg_tsumogiri: flat(poll, "leg_tsumogiri")?,
+            leg_idx: flat(poll, "leg_idx")?,
+        };
+        let r = self.seats.decide(&d, logits.as_slice()?).map_err(verr)?;
+        let problems = r
+            .problems
+            .iter()
+            .map(|p| Ok((p.row, p.kan_select, p.mv.as_ref().map(|m| action_to_py(py, m)).transpose()?)))
+            .collect::<PyResult<_>>()?;
+        let c = PyDict::new(py);
+        for (k, v) in [
+            ("decisions", r.counts.decisions),
+            ("asked", r.counts.asked),
+            ("forced", r.counts.forced),
+            ("kan_select", r.counts.kan_select),
+            ("no_window", r.counts.no_window),
+            ("inexact", r.counts.inexact),
+            ("forced_disagree", r.counts.forced_disagree),
+            ("forced_no_frame", r.counts.forced_no_frame),
+        ] {
+            c.set_item(k, v)?;
+        }
+        Ok((PyArray1::from_vec(py, r.action), PyArray1::from_vec(py, r.exact), problems, c))
+    }
+}
+
 #[pymodule]
 fn miai_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(private_distances, m)?)?;
@@ -447,5 +585,6 @@ fn miai_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(apply_batch, m)?)?;
     m.add_class::<PyEncoder>()?;
     m.add_class::<PyFrame>()?;
+    m.add_class::<PySeats>()?;
     Ok(())
 }

@@ -31,7 +31,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## Model weights: Miai Model License 1.0
 
-The Mikiri model weights (`riichi-4p-2612`, `riichi-4p-H-2612`; "Miai Mahjong by nanomena", https://riichi.miai.moe/)
+The Mikiri model weights (`riichi-4p-2613`, `riichi-4p-2612`, `riichi-4p-H-2612`; "Miai Mahjong by nanomena", https://riichi.miai.moe/)
 are not part of this repository. They are under the separate Miai Model License 1.0 (Copyright (c) 2026 nanomena),
 whose text ships with the weights (`MODEL-LICENSE.txt`, see `weights/README.md`). In short:
 

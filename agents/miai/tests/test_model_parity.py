@@ -10,9 +10,9 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from mjagents_miai import oracle  # noqa: E402
-from mjagents_miai.model import DEFAULT_WEIGHTS, MikiriNet  # noqa: E402
+from mjagents_miai.model import PACKAGE_DIR, MikiriNet  # noqa: E402
 
-WEIGHTS = DEFAULT_WEIGHTS
+WEIGHTS = PACKAGE_DIR / "weights" / "riichi-4p-2612.safetensors"   # the release the fixtures were recorded with
 STREAMS = (oracle.list_streams() + oracle.list_streams(handmade=True)) if oracle.OracleDir.exists() else []
 if not STREAMS or not WEIGHTS.exists():
     pytest.skip("Mikiri weights or oracle fixtures absent", allow_module_level=True)
