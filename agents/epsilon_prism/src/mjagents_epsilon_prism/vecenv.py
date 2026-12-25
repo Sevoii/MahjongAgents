@@ -283,7 +283,7 @@ class EpsilonVecEnvAgent:
     @property
     def weights_path(self):
         from .model import DEFAULT_WEIGHTS
-        return DEFAULT_WEIGHTS
+        return DEFAULT_WEIGHTS.with_suffix(".safetensors")
 
     def _new_stream(self, key, seat):
         old = self._streams.get(key)

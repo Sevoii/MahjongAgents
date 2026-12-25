@@ -53,12 +53,7 @@ def package_sha256(module: str):
 def describe(agent) -> dict:
     cls = type(agent)
     path = getattr(agent, "weights_path", None)
-    weights = None
-    if path is not None:
-        path = Path(path)
-        files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()] if path.is_dir() else []
-        weights = {"file": path.name,
-                   "sha256": file_sha256(path) if path.is_file() else _digest([(p.name, p) for p in files])}
+    weights = None if path is None else {"file": Path(path).name, "sha256": file_sha256(path)}
     options = {k: v if isinstance(v, (bool, int, float, str, type(None))) else repr(v)
                for k, v in (getattr(agent, "options", None) or {}).items()}
     return {"class": f"{cls.__module__}:{cls.__qualname__}", "options": options, "weights": weights,

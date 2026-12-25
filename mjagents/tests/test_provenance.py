@@ -19,6 +19,9 @@ def test_describe_changes_with_weights_and_options(tmp_path):
     w.write_bytes(b"another")
     assert describe(a)["weights"] != first["weights"] and describe(load_agent("random", seed=2))["options"] != first["options"]
     assert any(n.startswith("riichienv") for n in engine())
+    a.weights_path = tmp_path / "gone"
+    with pytest.raises(FileNotFoundError):
+        describe(a)
 
 
 @pytest.mark.parametrize("ids,tsumogiri,want", [
@@ -35,4 +38,5 @@ def test_match_result_says_who_played():
                    [["a", "b", "b", "b"], ["b", "a", "b", "b"]], 2, seed=0, slots=4)
     assert np.asarray(r.ranks).shape[:2] == (2, 2)
     p = r.to_dict()["provenance"]
-    assert "a" in str(p) and "sha256" not in str(p.get("missing", ""))
+    assert set(p["agents"]) == {"a", "b"} and p["agents"]["a"]["options"] == {"seed": 3}
+    assert p["agents"]["a"]["class"] != p["agents"]["b"]["class"] and p["engine"]
