@@ -15,3 +15,13 @@ dependencies = ["numpy"]
 [tool.maturin]
 module-name = "riichienv_ext"
 features = ["python", "pyo3/extension-module"]
+
+[tool.uv]
+# rebuild the wheel when a source file changes, not only pyproject.toml
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "src/**/*" },
+    { file = "../riichienv/riichienv-core/src/**/*" },
+    { file = "../riichienv/riichienv-core/Cargo.toml" },
+]

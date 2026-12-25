@@ -252,6 +252,9 @@ class ModelAgent:
         self.model, self.mcfg, self.raw_config = self.loader(checkpoint, self.device)
         self.round = self.mcfg.format == "round"
         self.checkpoint = str(checkpoint)
+        at = Path(checkpoint)
+        at = at / "model.safetensors" if at.is_dir() else at
+        self.weights_path = at if at.is_file() else None      # (None: a run dir, which only the training loader reads)
         self.name = name
         self.greedy, self.temperature = greedy, temperature
         if temperature is not None and temperature <= 0:
@@ -327,7 +330,7 @@ class ModelAgent:
 
     # -- protocol ----------------------------------------------------------------------------------------------
     def reset(self) -> None:
-        """Forget all stream state (live tokenizer, KV cache): the next poll may come from a different ``VecEnv``."""
+        """Forget all stream state (live tokenizer, KV cache), the lanes' too: the next poll may come from a different ``VecEnv``."""
         self.feed = LiveFeed(fmt=self.mcfg.format)
         self._begun = None
         self._kv_rows.clear()
@@ -335,6 +338,8 @@ class ModelAgent:
         for st in (self._kv, self._kv_big):
             if st is not None:
                 st.reset()
+        for a in self._lanes.values():
+            a.reset()
 
     @property
     def infer_model(self):

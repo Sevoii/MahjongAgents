@@ -134,8 +134,9 @@ class ShardDataset:
     def _selected(self, sh: Shard) -> np.ndarray:
         keep = np.ones(sh.n_games, bool)
         if self.split is not None:
-            v = sh["g_is_val"]
-            keep &= v if self.split == "val" else ~v
+            from .data.index import log_id_mod
+            mod = log_id_mod(sh["g_log_id"])
+            keep &= {"train": mod > 1, "val": mod == 0, "test": mod == 1}[self.split]
         if self.game_filter is not None:
             m = {c: sh[f"g_{c}"] for c in META_COLS}
             keep &= np.broadcast_to(np.asarray(self.game_filter(m), bool), keep.shape)

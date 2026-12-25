@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Mikiri 2612 (Miai Mahjong by nanomena) as a player on a batched ``riichienv_ext.VecEnv``.
+"""Mikiri (Miai Mahjong by nanomena) as a player on a batched ``riichienv_ext.VecEnv``.
 
     from mjagents import load_agent
     agent = load_agent("miai")                       # Rust encoder (miai_rs) + PyTorch network, no external engine
@@ -39,9 +39,9 @@ from mjagents.transfer import to_device_packed
 from riichienv import ActionType
 
 from mjagents.protocol import controlled_mask
-from mjagents.stream import TILES, ScoreTracker, fallback, kind, poll_events, poll_lists
+from mjagents.stream import TILES, ScoreTracker, fallback, fallback_entry, kind, poll_events, poll_lists
 
-from .model import DEFAULT_WEIGHTS, MikiriNet
+from .model import DEFAULT_WEIGHTS, PACKAGE_DIR, MikiriNet, read_meta
 
 AT = {name: int(getattr(ActionType, name)) for name in
       ("DISCARD", "CHI", "PON", "DAIMINKAN", "RON", "RIICHI", "TSUMO", "PASS", "ANKAN", "KAKAN", "KYUSHU_KYUHAI")}
@@ -54,16 +54,16 @@ NO_TILE = 255
 _RED = {16: "5mr", 52: "5pr", 88: "5sr"}
 NAME136 = [_RED.get(t, TILES[t // 4]) for t in range(136)] + [None] * 120
 KIND_OF_NAME = {name: kind(i) for i, name in enumerate(TILES)}
-WEIGHT_FILES = {"4p": ("riichi-4p-2613.safetensors", "B"), "4p-H": ("riichi-4p-H-2612.safetensors", "H")}
+WEIGHT_FILES = {"4p": "riichi-4p-2613.safetensors", "4p-H": "riichi-4p-H-2612.safetensors"}
 
 
 def resolve_weights(weights) -> tuple:
-    """(path, default bot) for ``weights`` = None | "4p" | "4p-H" | a path."""
-    if weights is None or weights == "4p":
-        return DEFAULT_WEIGHTS, "B"
+    """(path, default bot) for ``weights`` = None (``$MIAI_WEIGHTS``, else "4p") | "4p" | "4p-H" | a path. The bot is the one
+    the file's release was made for."""
+    path = DEFAULT_WEIGHTS if weights is None else weights
     if weights in WEIGHT_FILES:
-        return DEFAULT_WEIGHTS.with_name(WEIGHT_FILES[weights][0]), WEIGHT_FILES[weights][1]
-    return weights, "B"
+        path = PACKAGE_DIR / "weights" / WEIGHT_FILES[weights]
+    return path, "H" if "-H-" in read_meta(path).get("release", "") else "B"
 
 
 def move_key(mv: dict) -> Optional[tuple]:
@@ -114,8 +114,8 @@ def find_entry(mv: dict, lo: int, hi: int, lt, ltile, lcons, lts) -> Optional[in
 
 
 class _Stream:
-    __slots__ = ("seat", "slot", "enc", "tracker", "frames", "logits", "table", "pending", "riichi", "sent", "detail",
-                 "pid")
+    __slots__ = ("seat", "slot", "enc", "tracker", "frames", "logits", "table", "pending", "riichi", "sent", "opening",
+                 "detail", "pid")
 
     def __init__(self, seat, slot, enc):
         self.seat, self.slot, self.enc = seat, slot, enc
@@ -126,6 +126,7 @@ class _Stream:
         self.pending: Optional[dict] = None  # the discard of the riichi we chose, until our own ``reach`` event arrives
         self.riichi: Optional[dict] = None   # that discard once released: answered on the next row
         self.sent: Optional[dict] = None     # our last dahai / chi / pon, to compare with the seat's next own event
+        self.opening = False       # nothing played yet this round
         self.detail = None         # the move chosen on the stream's last decision row
         self.pid = None            # its policy id (None for a released riichi discard)
 
@@ -167,13 +168,16 @@ class MiaiVecEnvAgent:
 
     def __init__(self, device=None, bot=None, weights=None, controlled=None, strict: bool = False, name: str = "miai",
                  fast: Optional[bool] = None, precision: str = "fp16", cublas: bool = False, threads: int = 1,
-                 json: bool = False, _of: Optional["MiaiVecEnvAgent"] = None):
-        path, default_bot = resolve_weights(weights)
+                 json: bool = False, east_only: bool = False, _of: Optional["MiaiVecEnvAgent"] = None):
+        if _of is None:
+            self.weights_path, default_bot = resolve_weights(weights)
+        else:
+            self.weights_path, default_bot = _of.weights_path, _of.bot
         self.name = name
         self.bot = bot or default_bot
         self.device = torch.device(device) if device is not None else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
-        self.net = MikiriNet.from_safetensors(path, self.device) if _of is None else _of.net
+        self.net = MikiriNet.from_safetensors(self.weights_path, self.device) if _of is None else _of.net
         # fast: the GPU fast path with CUDA graphs (fast.py), default on CUDA; the fp32 reference step otherwise
         self.fast = (self.device.type == "cuda") if fast is None else bool(fast)
         self.precision = precision
@@ -185,7 +189,7 @@ class MiaiVecEnvAgent:
         self._lanes: List["MiaiVecEnvAgent"] = []
         self._base: Optional[int] = None    # its first stream on the shared network, and how many it has
         self._slots = 0
-        self.threads, self.json = max(1, int(threads)), bool(json)
+        self.threads, self.json, self.east_only = max(1, int(threads)), bool(json), bool(east_only)
         self._seats = None                  # miai_rs.MikiriSeats
         self._submitted = None
         self.controlled = controlled
@@ -208,7 +212,8 @@ class MiaiVecEnvAgent:
         while len(self._lanes) < k:
             self._lanes.append(MiaiVecEnvAgent(self.device, self.bot, controlled=None, strict=self.strict, name=self.name,
                                                fast=self.fast, precision=self.precision, cublas=self.cublas,
-                                               threads=self.threads, json=self.json, _of=self))
+                                               threads=self.threads, json=self.json, east_only=self.east_only,
+                                               _of=self))
         return self._lanes[k - 1] if k else self
 
     # -- streams --------------------------------------------------------------------------------------------------
@@ -230,6 +235,12 @@ class MiaiVecEnvAgent:
     def _verify_sent(self, st: _Stream, evs: List[dict]):
         """Our last dahai / chi / pon must reappear unchanged as the seat's next own event (riichi bookkeeping events
         aside). A call that a higher-priority call preempted shows up as another event type and is not counted."""
+        opening = st.opening
+        for e in evs:
+            if e["type"] == "start_kyoku":
+                st.opening = True
+            elif e.get("actor") == st.seat and e["type"] not in ("tsumo", "reach", "reach_accepted"):
+                st.opening = False
         sent = st.sent
         if sent is None:
             return
@@ -240,6 +251,8 @@ class MiaiVecEnvAgent:
         if own["type"] != sent["type"]:
             return
         self.stats["moves_checked"] += 1
+        if opening and sent.get("tsumogiri"):    # Mahjong Soul's rule shows the dealer's drawn tile as tedashi here
+            own = {**own, "tsumogiri": True}
         if move_key(own) != move_key(sent):
             self.stats["move_mismatch"] += 1
             if len(self.stats["mismatch_examples"]) < 10:
@@ -329,7 +342,7 @@ class MiaiVecEnvAgent:
         t0 = time.perf_counter()
         if self._seats is None:
             import miai_rs
-            self._seats = miai_rs.MikiriSeats(n_games, self.bot, self.threads)
+            self._seats = miai_rs.MikiriSeats(n_games, self.bot, self.threads, self.east_only)
         elif self._seats.games != n_games:
             raise ValueError(f"miai: a poll of {n_games} games after {self._seats.games}; call reset() between VecEnvs")
         rows, steps, checked, bad = self._seats.observe(poll, np.ascontiguousarray(ctrl).reshape(-1))
@@ -406,11 +419,11 @@ class MiaiVecEnvAgent:
                 continue
             lo, hi = poll["leg_offsets"][i:i + 2].tolist()
             legal = list(zip(*(poll[k][lo:hi].tolist() for k in ("leg_type", "leg_tile", "leg_tsumogiri"))))
-            out[i], self.exact[i] = self._fall_back(i, g, s, mv, mask, legal, poll["leg_idx"][lo:hi].tolist())
+            out[i], self.exact[i] = self._fall_back(i, g, s, mv, legal, poll["leg_idx"][lo:hi].tolist())
         stats["t_decide"] += time.perf_counter() - t1
         return out
 
-    def _fall_back(self, row, game, seat, mv, mask, legal, lidx):
+    def _fall_back(self, row, game, seat, mv, legal, lidx):
         """(id, legal index) for a row whose move ``mv`` (None: no decision frame) has no engine entry."""
         stats = self.stats
         stats["fallback"] += 1
@@ -418,10 +431,8 @@ class MiaiVecEnvAgent:
             stats["fallback_examples"].append({"row": row, "game": game, "seat": seat, "move": mv, "legal": legal})
         if self.strict:
             raise RuntimeError(f"miai: no engine action for {mv} at game {game} seat {seat}")
-        want = fallback(mask)
-        if want not in lidx:
-            raise RuntimeError(f"miai: fallback id {want} is not among the legal entries of row {row}")
-        return want, lidx.index(want)
+        e = fallback_entry(lidx, [x[2] for x in legal])
+        return lidx[e], e
 
     # -- the dict path (json=True) --------------------------------------------------------------------------------
     def _submit_json(self, poll, ctrl):
@@ -437,7 +448,8 @@ class MiaiVecEnvAgent:
             g, s = int(g), int(s)
             st = self._streams.get((g, s))
             if st is None or fresh[g]:
-                st = self._streams[(g, s)] = _Stream(s, (self._base or 0) + 4 * g + s, miai_rs.MikiriEncoder(s, self.bot))
+                st = self._streams[(g, s)] = _Stream(s, (self._base or 0) + 4 * g + s,
+                                                       miai_rs.MikiriEncoder(s, self.bot, self.east_only))
             evs = poll_events(poll, 4 * g + s, lists, st.tracker)
             if evs:
                 self._verify_sent(st, evs)
@@ -541,22 +553,27 @@ class MiaiVecEnvAgent:
                 stats["inexact"] += 1
             if e is None:
                 legal = [(lt[j], ltile[j], lts[j]) for j in range(lo, hi)]
-                _, e = self._fall_back(i, g, s, mv, masks[i], legal, lidx[lo:hi])
+                _, e = self._fall_back(i, g, s, mv, legal, lidx[lo:hi])
             elif mv["type"] in ("dahai", "chi", "pon"):
                 st.sent = mv
             out[i], self.exact[i] = lidx[lo + e], e
 
     def reset(self):
-        """Forget every stream (the next poll may come from a different VecEnv). ``play_match`` resets an agent, then
-        each of its lanes in play."""
+        """Forget every stream (the next poll may come from a different VecEnv), those of the lanes too. ``play_match`` resets
+        an agent, then each of its lanes in play (which tells how many share the network)."""
+        self._forget()
+        if self._root:
+            for a in self._lanes:
+                a._forget()
+            self._shared.reset()
+        else:
+            self._shared.lanes += 1
+
+    def _forget(self):
         self._streams.clear()
         self._cache = None
         self._seats = self._submitted = None
         self._base, self._slots = None, 0
-        if self._root:
-            self._shared.reset()
-        else:
-            self._shared.lanes += 1
 
     def close(self):
         self.reset()

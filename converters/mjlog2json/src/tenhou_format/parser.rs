@@ -28,6 +28,8 @@ pub enum TenhouJsonErrorKind {
     MissingField,
     #[error("Missmatch type")]
     TypeMismatch,
+    #[error("Number out of range")]
+    OutOfRange,
     #[error("Invalid array length")]
     InvalidArrayLength,
     #[error("Invalid meld format")]
@@ -80,19 +82,19 @@ fn conv_i64(v: &Value) -> TenhouJsonResult<i64> {
 }
 
 fn conv_i32(v: &Value) -> TenhouJsonResult<i32> {
-    Ok(conv_i64(v)? as i32)
+    i32::try_from(conv_i64(v)?).map_err(|_| TenhouJsonError::new(TenhouJsonErrorKind::OutOfRange))
 }
 
 fn conv_i8(v: &Value) -> TenhouJsonResult<i8> {
-    Ok(conv_i64(v)? as i8)
+    i8::try_from(conv_i64(v)?).map_err(|_| TenhouJsonError::new(TenhouJsonErrorKind::OutOfRange))
 }
 
 fn conv_u32(v: &Value) -> TenhouJsonResult<u32> {
-    Ok(conv_i64(v)? as u32)
+    u32::try_from(conv_i64(v)?).map_err(|_| TenhouJsonError::new(TenhouJsonErrorKind::OutOfRange))
 }
 
 fn conv_u8(v: &Value) -> TenhouJsonResult<u8> {
-    Ok(conv_i64(v)? as u8)
+    u8::try_from(conv_i64(v)?).map_err(|_| TenhouJsonError::new(TenhouJsonErrorKind::OutOfRange))
 }
 
 fn conv_f64(v: &Value) -> TenhouJsonResult<f64> {
@@ -295,15 +297,15 @@ fn conv_outgoing_tiles(v: &Value) -> TenhouJsonResult<Vec<OutgoingTile>> {
 }
 
 fn conv_round_setting(vs: &[Value]) -> TenhouJsonResult<RoundSettings> {
-    let h1 = conv_i32_array(&vs[0])?;
+    let h1 = conv_array(&vs[0])?.iter().map(conv_u8).collect::<TenhouJsonResult<Vec<u8>>>()?;
     if h1.len() != 3 {
         return Err(TenhouJsonError::new(TenhouJsonErrorKind::InvalidArrayLength));
     }
 
     Ok(RoundSettings {
-        kyoku: h1[0] as u8,
-        honba: h1[1] as u8,
-        kyoutaku: h1[2] as u8,
+        kyoku: h1[0],
+        honba: h1[1],
+        kyoutaku: h1[2],
         points: conv_i32_array(&vs[1])?,
         dora: conv_tiles(&vs[2])?,
         ura_dora: conv_tiles(&vs[3])?,

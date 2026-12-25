@@ -50,7 +50,7 @@ class TestRiichiScoring:
         env = RiichiEnv(seed=42)
         env.reset()
 
-        hand = [124, 125, 126, 0, 4, 8, 5, 9, 13, 16, 20, 24, 12]
+        hand = [124, 125, 126, 0, 4, 8, 5, 9, 13, 16, 20, 24, 12, 14]  # 14: the drawn tile
         h = env.hands
         h[0] = sorted(hand)
         env.hands = h
@@ -94,7 +94,7 @@ class TestRiichiScoring:
         env.riichi_declared = rd
 
         # Force Tsumo win
-        hand = [124, 125, 126, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12]
+        hand = [124, 125, 126, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13]  # 13: the drawn tile
         h = env.hands
         h[0] = sorted(hand)
         env.hands = h
@@ -121,7 +121,7 @@ class TestRiichiScoring:
 
         misc = [0, 4, 8, 5, 9, 12, 16, 20, 24]
         pair_tile = 13
-        hand = south_triplet + misc + [pair_tile]
+        hand = south_triplet + misc + [pair_tile, 14]  # 14: the drawn tile
 
         h = env.hands
         h[0] = sorted(hand)

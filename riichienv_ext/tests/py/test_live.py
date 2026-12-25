@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 import riichienv_ext as X
-from test_tokenizer import assert_same
+from helpers import assert_same
 from test_vecenv import OYA, R1, R2, R3, S1_CHI, S2_PON, S3_JUNK, layout, tenhou_rule
 from tokview import KIND, kinds_of
 

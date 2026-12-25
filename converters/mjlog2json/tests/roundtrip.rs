@@ -165,3 +165,46 @@ fn parsed_ankan_keeps_red_five() {
     let model = tenhou_from_json(&v.to_string()).unwrap();
     assert_eq!(tenhou_to_json(&model).unwrap().matches("151515a51").count(), 1);
 }
+
+/// The `type` attribute of the sample's GO tag with `bits` added.
+fn sample_with(bits: u32) -> String {
+    let at = XML.find("<GO type=\"").unwrap() + "<GO type=\"".len();
+    let len = XML[at..].find('"').unwrap();
+    let t: u32 = XML[at..at + len].parse().unwrap();
+    format!("{}{}{}", &XML[..at], t | bits, &XML[at + len..])
+}
+
+#[test]
+fn games_without_red_fives_have_none() {
+    let out = convert_xml_to_tenhou(sample_with(0x02)).unwrap();
+    let v = json(&out);
+    assert_eq!(v["rule"]["aka51"], 0);
+    let log = v["log"].to_string();
+    let red = |s: &str| ["51", "52", "53"].iter().any(|r| s.split(|c: char| !c.is_ascii_digit()).any(|n| n == *r));
+    assert!(red(&json(OLD_TENHOU)["log"].to_string()) && !red(&log));
+    assert!(!convert_xml_to_mjai(sample_with(0x02)).unwrap().contains("5mr"));
+}
+
+#[test]
+fn three_player_games_are_refused_by_name() {
+    let e = convert_xml_to_tenhou(sample_with(0x10)).unwrap_err().to_string();
+    assert!(e.contains("three-player"), "{e}");
+}
+
+#[test]
+fn old_logs_without_riichi_scores_parse() {
+    let mut old = String::new();
+    for tag in XML.split_inclusive("/>") {
+        let cut = tag.contains("<REACH") && tag.contains("step=\"2\"");
+        match tag.find(" ten=\"") {
+            Some(i) if cut => {
+                let end = i + 6 + tag[i + 6..].find('"').unwrap() + 1;
+                old += &tag[..i];
+                old += &tag[end..];
+            }
+            _ => old += tag,
+        }
+    }
+    assert_ne!(old, XML);
+    assert_eq!(convert_xml_to_tenhou(old).unwrap(), OLD_TENHOU);
+}

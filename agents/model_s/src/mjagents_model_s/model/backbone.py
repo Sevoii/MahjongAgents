@@ -77,7 +77,7 @@ class Attention(nn.Module):
             qg = q[g.tok0:g.tok0 + g.n_tok]
             win = cache.window(layer, g.rows, g.width)                          # [B, width, 2, kv, hd]
             kk, vv = win[:, :, 0].transpose(1, 2), win[:, :, 1].transpose(1, 2)  # [B, kv, width, hd]
-            if g.S == 1:
+            if g.S == 1 and gather is None:
                 qq = qg.reshape(g.B, self.kv, rep, hd)
             else:
                 qq = qg[g.q_idx].view(g.B, g.S, self.kv, rep, hd).permute(0, 2, 3, 1, 4).reshape(g.B, self.kv, rep * g.S, hd)

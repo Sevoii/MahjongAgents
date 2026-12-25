@@ -40,9 +40,16 @@ struct PyLive {
 #[pymethods]
 impl PyLive {
     #[new]
-    #[pyo3(signature = (n_games, aux=false, rule_flags=0, format="game", omniscient=true))]
-    fn new(n_games: usize, aux: bool, rule_flags: u16, format: &str, omniscient: bool) -> PyResult<Self> {
-        Ok(PyLive { live: Live::with_format(n_games, aux, rule_flags, parse_format(format)?, omniscient) })
+    #[pyo3(signature = (n_games, aux=false, rule_flags=0, format="game", omniscient=true, tonpuusen=false))]
+    fn new(
+        n_games: usize,
+        aux: bool,
+        rule_flags: u16,
+        format: &str,
+        omniscient: bool,
+        tonpuusen: bool,
+    ) -> PyResult<Self> {
+        Ok(PyLive { live: Live::with_format(n_games, aux, rule_flags, parse_format(format)?, omniscient, tonpuusen) })
     }
 
     /// Consume `VecEnv.poll(omniscient=True)`; returns `int32[n_decisions]`, the position (token index in the full
@@ -52,6 +59,7 @@ impl PyLive {
         let res_game = flat::<i32>(poll, "res_game")?;
         let res_seat = flat::<u8>(poll, "res_seat")?;
         let res_outcome = flat::<u8>(poll, "res_outcome")?;
+        let res_kan_tile = flat::<i16>(poll, "res_kan_tile")?;
         let ev_off = flat::<i64>(poll, "om_ev_offsets")?;
         let ky_off = flat::<i64>(poll, "om_ky_offsets")?;
         let oc_off = flat::<i64>(poll, "om_oc_offsets")?;
@@ -129,6 +137,7 @@ impl PyLive {
             res_game: &res_game,
             res_seat: &res_seat,
             res_outcome: &res_outcome,
+            res_kan_tile: &res_kan_tile,
             events,
             ev_off: &ev_off,
             ky,

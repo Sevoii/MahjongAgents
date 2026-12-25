@@ -291,9 +291,12 @@ def _nonneg_int(x):
 
 
 class Trainer:
-    def __init__(self, cfg, run_dir, train_factory=None, val_batches=None, device=None):
+    MAX_SKIPS = 100      # updates skipped in a row before the run stops (a fresh fp16 scale takes up to ~20)
+
+    def __init__(self, cfg, run_dir, train_factory=None, val_batches=None, device=None, resume=False):
         """train_factory(epoch) -> iterator of CPU micro-batches; val_batches: list of CPU batches.
-        Both default to the real loaders (built lazily from cfg)."""
+        Both default to the real loaders (built lazily from cfg). resume: a checkpoint will be loaded, so `train.init_from`
+        is not read."""
         self.cfg, self.run_dir = cfg, Path(run_dir)
         t, o = cfg["train"], cfg["optim"]
         self.device = torch.device(device or (("cuda" if torch.cuda.is_available() else "cpu")
@@ -309,7 +312,7 @@ class Trainer:
         if self.round != (cfg["data"]["format"] == "round"):
             raise ValueError(f"model.format ({self.mcfg.format!r}) and data.format ({cfg['data']['format']!r}) must match")
         self.model = MahjongModel(self.mcfg)
-        if t["init_from"]:
+        if t["init_from"] and not resume:
             if t["init_scope"] not in ("trunk", "all"):
                 raise ValueError(f"train.init_scope must be trunk or all, got {t['init_scope']!r}")
             self.warm_start(t["init_from"], full=t["init_scope"] == "all")
@@ -381,7 +384,8 @@ class Trainer:
         return Path(p) if p else default_data_root() / "index" / "games.npz"
 
     def index_identity(self):
-        """Resolved training index path + sha256 of the arrays that define the stream (not file mtime/bytes)."""
+        """Hashes of the arrays that define the stream (not file mtime/bytes): ``content`` is the same wherever the data lies;
+        ``sha256`` also covers the recorded shard folder, for checkpoints from before ``content``."""
         if self.train_factory is not None:
             return None  # injected batches (tests): no dataset
         if self._index_id is None:
@@ -393,8 +397,12 @@ class Trainer:
             for k in ("shard", "local", "keep", "split"):
                 h.update(np.ascontiguousarray(idx[k]).tobytes())
             h.update("\0".join(map(str, idx["shards"])).encode())
+            c = h.copy()
+            for k in ("seat", "seat_mask"):
+                if k in idx:
+                    c.update(k.encode() + np.ascontiguousarray(idx[k]).tobytes())
             h.update(str(idx["shards_dir"]).encode())
-            self._index_id = {"path": str(path), "sha256": h.hexdigest()}
+            self._index_id = {"path": str(path), "sha256": h.hexdigest(), "content": c.hexdigest()}
         return self._index_id
 
     def _default_train_factory(self, epoch, skip=0, cursors=None):
@@ -920,7 +928,8 @@ class Trainer:
         if bad:
             raise ValueError("cannot resume: data-stream settings changed: " + "; ".join(bad))
         mine = self.index_identity()
-        if mine is not None and saved_index != mine:
+        key = "content" if saved_index and "content" in saved_index else "sha256"
+        if mine is not None and (saved_index or {}).get(key) != mine[key]:
             raise ValueError(f"cannot resume: dataset index changed: saved {saved_index!r} != current {mine!r}")
 
     ROUTING_KEYS = ("moe_gate", "moe_top_k", "moe_route_scale", "moe_expert_div", "n_experts")
@@ -1115,15 +1124,21 @@ class Trainer:
         if t["eval_at_start"] and self.step == 0:
             self._eval_and_report()
             self.save(best=True)
+        skips = 0
         while self.step < t["max_steps"]:
             rec = self.train_step()
             timed_out = bool(t["max_minutes"]) and time.time() - start > 60 * t["max_minutes"]
             if rec["skipped"]:
                 self.log(rec)
+                skips += 1
+                print(f"step {self.step} skipped ({skips} in a row): loss {rec['loss/total']:.4f} gn {rec['grad_norm']}", flush=True)
+                if skips >= self.MAX_SKIPS:
+                    raise RuntimeError(f"{skips} updates in a row had non-finite gradients at step {self.step}")
                 if timed_out:  # skipped attempts must still honour the wall-clock limit
                     self.save()
                     break
                 continue
+            skips = 0
             if self.step % t["log_every"] == 0 or self.step == 1:
                 win, self._win = self._win, None
                 if win is not None and self.moe:  # share over the whole window = total assignments / total valid tokens
@@ -1154,6 +1169,7 @@ def main(argv=None):
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--name")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--overwrite", action="store_true", help="start again in a run directory that has checkpoints: they are deleted")
     ap.add_argument("--allow-config-change", action="store_true",
                     help="on --resume, continue even if schedule/max_steps/muon_impl differ from the checkpoint")
     ap.add_argument("--probe", action="store_true",
@@ -1179,7 +1195,14 @@ def main(argv=None):
                 raise SystemExit(f"--resume: {run_dir} only has legacy pickle checkpoints ({old[-1].name}); convert with "
                                  f"`python scripts/convert_ckpt.py {old[-1]} <run_dir>/ckpt_<step:08d>` and resume again")
             raise SystemExit(f"--resume: no complete checkpoint found in {run_dir}")
-    tr = Trainer(cfg, run_dir)
+    old = [p for p in run_dir.iterdir() if re.match(r"(ckpt|best)_\d+|best\.json$", p.name)] if run_dir.is_dir() else []
+    if ck is None and old:
+        if not a.overwrite:
+            raise SystemExit(f"{run_dir} already has checkpoints ({', '.join(sorted(p.name for p in old)[:3])}): --resume to go on, "
+                             "--overwrite to delete them and start again, or another --name")
+        for p in old:
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+    tr = Trainer(cfg, run_dir, resume=ck is not None)
     if ck is not None:
         print("resuming from", ck, flush=True)
         tr.load(ck, allow_config_change=a.allow_config_change)  # validates before run metadata is rewritten

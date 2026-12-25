@@ -31,6 +31,7 @@ accounted for. Games of different walls use seeds ``seed + i``.
 from __future__ import annotations
 
 import time
+import warnings
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Union
@@ -38,6 +39,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Union
 import numpy as np
 
 from . import stats as _stats
+from .provenance import describe, engine
 
 Seating = Union[str, Sequence[Sequence[str]]]
 
@@ -80,6 +82,8 @@ class MatchResult:
     seconds: float = 0.0
     agent_seconds: Dict[str, float] = field(default_factory=dict)
     agent_decisions: Dict[str, int] = field(default_factory=dict)
+    agent_counters: Dict[str, Dict[str, int]] = field(default_factory=dict)   # integers of ``agent.stats``, this match only
+    provenance: Dict = field(default_factory=dict)     # what played: ``mjagents.provenance`` of every agent and the engine
 
     @property
     def n_games(self) -> int:
@@ -94,6 +98,7 @@ class MatchResult:
              "seconds": self.seconds, "games_per_s": self.n_games / max(self.seconds, 1e-9),
              "decisions_per_s": self.n_decisions / max(self.seconds, 1e-9),
              "agent_seconds": self.agent_seconds, "agent_decisions": self.agent_decisions,
+             "agent_counters": self.agent_counters, "provenance": self.provenance,
              "stats": self.stats(**stat_kw)}
         if include_raw:
             d.update(seeds=self.seeds.tolist(), ranks=self.ranks.tolist(), scores=self.scores.tolist())
@@ -155,11 +160,38 @@ def answer_poll(p, names, objs, own, check_legal: bool = True, seconds: Optional
                 k = int(np.flatnonzero(bit == 0)[0])
                 raise RuntimeError(f"illegal action {int(actions[k])} of agent {names[int(row_owner[k])]!r} "
                                    f"(mask {int(p['mask'][k]):#x}, kan_select={bool(p['kan_select'][k])})")
-    for a in objs:
+    for name, a in zip(names, objs):
         c = getattr(a, "commit", None)
         if c is not None:
+            ts = time.perf_counter()
             c(actions)
+            if seconds is not None:
+                seconds[name] += time.perf_counter() - ts
     return actions, row_owner
+
+
+def _counters(objs) -> Dict[str, int]:
+    """The integer ``stats`` of an agent's lanes, added up."""
+    out: Dict[str, int] = {}
+    for a in {id(o): o for o in objs}.values():
+        st = getattr(a, "stats", None)
+        for k, v in (st.items() if isinstance(st, dict) else ()):
+            if isinstance(v, (int, np.integer)) and not isinstance(v, bool):
+                out[k] = out.get(k, 0) + int(v)
+    return out
+
+
+def _count_since(names, lane_objs, before) -> Dict[str, Dict[str, int]]:
+    """Counters of this match per agent, with a warning for the ones that mean an agent did not play its own moves."""
+    out = {}
+    for i, n in enumerate(names):
+        now = _counters([objs[i] for objs in lane_objs])
+        out[n] = {k: v - before[n].get(k, 0) for k, v in now.items()}
+        bad = {k: out[n][k] for k in ("fallback", "errors", "move_mismatch") if out[n].get(k, 0) > 0}
+        if bad:
+            warnings.warn(f"agent {n!r} did not always play its own move: {bad} of {out[n].get('decisions', '?')} decisions "
+                          "(agent.stats has examples)", RuntimeWarning, stacklevel=3)
+    return out
 
 
 def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seating, n_walls: int, seed: int = 0,
@@ -203,6 +235,8 @@ def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seatin
         r = getattr(a, "reset", None)
         if r is not None:
             r()
+    before = {n: _counters([objs[i] for objs in lane_objs]) for i, n in enumerate(names)}
+    provenance = {"agents": {n: describe(agents[n]) for n in names}, "engine": engine()}
     secs = {n: 0.0 for n in names}
     ndec = {n: 0 for n in names}
     n_decisions = n_polls = 0
@@ -257,7 +291,8 @@ def play_match(env_factory: Callable, agents: Dict[str, object], seating: Seatin
         raise RuntimeError(f"{int((~finished).sum())} of {n_jobs} games did not finish")
     return MatchResult(names=names, seating=seat_idx, seeds=seeds.astype(np.int64), ranks=ranks, scores=scores,
                        n_decisions=n_decisions, n_polls=n_polls, seconds=time.perf_counter() - t0,
-                       agent_seconds=secs, agent_decisions=ndec)
+                       agent_seconds=secs, agent_decisions=ndec, agent_counters=_count_since(names, lane_objs, before),
+                       provenance=provenance)
 
 
 def main(argv=None) -> None:
@@ -265,7 +300,7 @@ def main(argv=None) -> None:
     import argparse
     import json
 
-    from .registry import available, load_agent
+    from .registry import agent_labels, agent_options, available, load_agent
 
     ap = argparse.ArgumentParser(prog="python -m mjagents", description="Duplicate match between agents.")
     ap.add_argument("agents", nargs="*", help="agent names (challenger first); see --list")
@@ -277,7 +312,8 @@ def main(argv=None) -> None:
     ap.add_argument("--lanes", type=int, default=1, help="pools of games taking turns on the GPU (agents with lanes)")
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--agent-arg", action="append", default=[], metavar="NAME.KEY=VALUE",
-                    help="keyword for one agent's factory (VALUE parsed as JSON when possible)")
+                    help="keyword for an agent's factory (VALUE parsed as JSON when possible). To compare two settings of "
+                         "one agent, name it twice; NAME#1 is the second copy: x x --agent-arg x#1.checkpoint=B")
     ap.add_argument("--json", default=None, help="write the result as JSON here")
     ap.add_argument("--progress", action="store_true")
     a = ap.parse_args(argv)
@@ -288,19 +324,11 @@ def main(argv=None) -> None:
     if len(a.agents) < 1:
         ap.error("give at least one agent")
     names = a.agents if len(a.agents) > 1 else a.agents * 2
-    cfg = {n: {} for n in names}
-    for kv in a.agent_arg:
-        key, _, val = kv.partition("=")
-        n, _, k = key.partition(".")
-        try:
-            val = json.loads(val)
-        except ValueError:
-            pass
-        cfg.setdefault(n, {})[k] = val
-    agents = {}
-    for i, n in enumerate(names):
-        label = n if n not in agents else f"{n}#{i}"
-        agents[label] = load_agent(n, **cfg.get(n, {}))
+    try:
+        cfg = agent_options(names, a.agent_arg)
+    except ValueError as e:
+        ap.error(str(e))
+    agents = {label: load_agent(n, **cfg[label]) for label, n in zip(agent_labels(names), names)}
     try:
         res = play_match(default_env_factory(threads=a.threads), agents, a.format, a.walls, seed=a.seed,
                          slots=a.slots, progress=a.progress, lanes=a.lanes)
@@ -311,5 +339,5 @@ def main(argv=None) -> None:
     print(_stats.format_markdown(res.stats(), title=" vs ".join(agents)))
     if a.json:
         with open(a.json, "w") as f:
-            json.dump(_stats.json_safe(res.to_dict()), f, indent=1)
+            json.dump(_stats.json_safe(res.to_dict(include_raw=True)), f, indent=1)
 

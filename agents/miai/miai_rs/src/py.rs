@@ -452,7 +452,7 @@ fn flat<T: numpy::Element + Copy>(poll: &Bound<'_, PyDict>, name: &str) -> PyRes
     Ok(a.try_readonly()?.as_slice()?.to_vec())
 }
 
-/// `MikiriSeats(games, bot, threads=1)`: all seats of a VecEnv with `games` slots, fed straight from its polls.
+/// `MikiriSeats(games, bot, threads=1, east_only=False)`: all seats of a VecEnv with `games` slots, fed straight from its polls.
 /// Per poll: `observe`, `write` the frames into arrays of `rows` rows, run the network over `steps`, `decide`.
 #[pyclass(name = "MikiriSeats")]
 struct PySeats {
@@ -462,9 +462,9 @@ struct PySeats {
 #[pymethods]
 impl PySeats {
     #[new]
-    #[pyo3(signature = (games, bot, threads=1))]
-    fn new(games: usize, bot: &str, threads: usize) -> PyResult<Self> {
-        Ok(PySeats { seats: Seats::new(games, bot, threads).map_err(verr)? })
+    #[pyo3(signature = (games, bot, threads=1, east_only=false))]
+    fn new(games: usize, bot: &str, threads: usize, east_only: bool) -> PyResult<Self> {
+        Ok(PySeats { seats: Seats::new(games, bot, threads, east_only).map_err(verr)? })
     }
 
     #[getter]

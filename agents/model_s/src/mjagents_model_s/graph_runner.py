@@ -221,13 +221,13 @@ class GraphRunner:
         # with the workspace it was captured with. On torch's shared default capture stream that workspace can live in
         # another library's graph pool (e.g. a Model S graph captured earlier in the process) and be freed under us.
         if getattr(self, "_stream", None) is None:
-            self._stream = torch.cuda.Stream()
+            self._stream = torch.cuda.Stream(self.agent.device)
         s = self._stream
-        s.wait_stream(torch.cuda.current_stream())
+        s.wait_stream(torch.cuda.current_stream(self.agent.device))
         with torch.cuda.stream(s):
             for _ in range(2):
                 self._forward(ent)
-        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.current_stream(self.agent.device).wait_stream(s)
         torch.cuda.synchronize()
         ent.batch, ent.plan, ent.dec, ent.tensors = self._views(ent.key, lay)  # fresh plan: its cached masks must be built inside the graph
         g = torch.cuda.CUDAGraph()

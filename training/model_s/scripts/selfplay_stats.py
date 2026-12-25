@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 """Play-style stats of a self-play output directory (records_*.npz|json), optionally with the Stage 0 mismatch check.
 
-    python scripts/selfplay_stats.py runs/selfplay/try200 [--mismatch runs/round_base_1ep/best_00091000 --mismatch-games 20]
+    python scripts/selfplay_stats.py runs/selfplay/try200 [--mismatch runs/round_base_1ep/best_00091000 --mismatch-games 20 --amp fp16]
 
 Per seat-round rates (win, deal-in, riichi, call), round outcomes (tsumo / ron / draw), game length, bust rate, the
-starting-seat rank table and the behaviour entropy. Writes <dir>/stats.json.
+starting-seat rank table (all four seats, whoever plays them) and the learner's behaviour entropy (its rows only). Writes <dir>/stats.json.
 """
 from __future__ import annotations
 
@@ -58,12 +58,13 @@ def main(argv=None):
     ap.add_argument("dir", type=Path)
     ap.add_argument("--mismatch", default=None, help="checkpoint the learner played with")
     ap.add_argument("--mismatch-games", type=int, default=20)
+    ap.add_argument("--amp", choices=("bf16", "fp16", "none"), default="fp16", help="autocast the learner played with")
     ap.add_argument("--temperature", type=float, default=1.0)
     a = ap.parse_args(argv)
     recs = [g for p in sorted(glob.glob(str(a.dir / "records_*.npz"))) for g in load_records(p)]
     tot = {}
     rounds_per_game, busts, rank_by_seat = [], 0, np.zeros((4, 4), np.int64)
-    ent, forced, n_dec, final = [], 0, 0, []
+    ent, forced, n_dec, n_own, final = [], 0, 0, 0, []
     for r in recs:
         for k, v in round_stats(r).items():
             tot[k] = tot.get(k, 0) + v
@@ -73,10 +74,12 @@ def main(argv=None):
         busts += int((fs < 0).any())
         for s, rk in enumerate(r.meta["final_ranks"]):
             rank_by_seat[s, rk - 1] += 1
-        f = r.beh["forced"]
+        own = r.beh["version"] >= 0          # -1: another agent's row, without recorded probabilities
+        f = r.beh["forced"][own]
         forced += int(f.sum())
-        n_dec += len(f)
-        ent.append(r.beh["entropy"][~f])
+        n_dec += len(own)
+        n_own += len(f)
+        ent.append(r.beh["entropy"][own][~f])
     ent = np.concatenate(ent)
     sr, rd = tot["seat_rounds"], tot["rounds"]
     out = {
@@ -93,7 +96,7 @@ def main(argv=None):
         "riichi_share_of_wins": tot["riichi_wins"] / max(1, tot["wins"]),
         "dealer_share_of_wins": tot["dealer_wins"] / max(1, tot["wins"]),
         "decisions_per_game": n_dec / len(recs),
-        "forced_share": forced / n_dec,
+        "forced_share": forced / max(1, n_own),
         "entropy_mean_free_rows": float(ent.mean()),
         "entropy_p90_free_rows": float(np.quantile(ent, 0.9)),
         "near_greedy_share_free_rows": float((ent < 0.05).mean()),
@@ -105,8 +108,8 @@ def main(argv=None):
         from mjtrain_model_s.checkpoint import ModelAgent
         from mjtrain_model_s.selfplay.check import logprob_mismatch
         model = ModelAgent(a.mismatch, device="cuda", greedy=False, kv_cache=True).model
-        res = logprob_mismatch(model, recs[: a.mismatch_games], device="cuda", amp="bf16", temperature=a.temperature)
-        out["mismatch_bf16"] = {k: v for k, v in res.items() if k != "heads"} | {"heads": res["heads"]}
+        res = logprob_mismatch(model, recs[: a.mismatch_games], device="cuda", amp=None if a.amp == "none" else a.amp, temperature=a.temperature)
+        out[f"mismatch_{a.amp}"] = {k: v for k, v in res.items() if k != "heads"} | {"heads": res["heads"]}
     (a.dir / "stats.json").write_text(json.dumps(out, indent=1, default=str))
     print(json.dumps(out, indent=1, default=str))
 

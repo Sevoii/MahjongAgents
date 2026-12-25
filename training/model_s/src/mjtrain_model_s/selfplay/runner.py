@@ -303,6 +303,7 @@ class SelfPlayRunner:
                 st["decisions"] += n
                 st["learner_rows"] += len(lrows)
                 st["learner_forced"] += int(beh["forced"][lrows].sum()) if len(lrows) else 0
+                self._ask_exact_kans(lane, p, actions, exact)
             if (exact >= 0).any():
                 lane.env.step(actions, exact=exact)
             else:
@@ -319,6 +320,27 @@ class SelfPlayRunner:
                 last = time.perf_counter()
                 print(f"  {st['games']} games, {last - t0:.0f}s", flush=True)
         st["seconds"] += time.perf_counter() - t0
+
+    @staticmethod
+    def _ask_exact_kans(lane, p, actions, exact) -> None:
+        """A kan answered exactly skips the engine's kan-select poll: record the select row it stands for, as if it had been
+        asked (the shards and the tokenizers have one for every kan)."""
+        rows = np.flatnonzero((np.asarray(exact) >= 0) & (np.asarray(actions) == 42) & ~np.asarray(p["kan_select"], bool))
+        if not len(rows):
+            return
+        tiles, masks = np.zeros(len(rows), np.int16), np.zeros(len(rows), np.uint64)
+        for k, i in enumerate(rows):
+            lo, hi = p["leg_offsets"][i:i + 2]
+            kinds = (np.asarray(p["leg_tile"][lo:hi]) // 4).astype(int)
+            tiles[k] = kinds[exact[i]]
+            for t in set(kinds[np.asarray(p["leg_idx"][lo:hi]) == 42].tolist()):
+                masks[k] |= np.uint64(1 << t)
+        gi, se = p["game_idx"][rows], p["seat"][rows]
+        if lane.vec is not None:
+            lane.vec.ask(gi, se, tiles, masks, np.ones(len(rows), bool))
+        else:
+            for g, s, t, m in zip(gi, se, tiles, masks):
+                lane.builders[int(g)].ask(int(s), int(t), int(m), True, None)
 
     def _account(self, rec: GameRecord) -> None:
         st = self.stats

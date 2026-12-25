@@ -4,8 +4,8 @@
 Per seat, the mjai events of ``obs.new_events()`` go into a ``riichienv_ext.Tokenizer(seat, format="round")``. The
 decision is read at the last token of the stream (the same position ``LiveTokenizer`` uses in VecEnv play), the round
 slice goes through ``ModelAgent._decide`` (greedy factored heads), and the chosen Mortal-46 action is pushed back into
-the stream. Calls can lose to another seat's call / ron, so response answers are held until the next events show
-whether they happened (VecEnv drops preempted calls the same way).
+the stream once the next events show that it was played: a call can lose to another seat's call or ron (VecEnv drops
+preempted calls the same way), and a server that did not get our answer in time plays a move of its own.
 """
 import json
 
@@ -13,13 +13,15 @@ import numpy as np
 import riichienv_ext as X
 import torch
 from mjagents.cuda import abandon, is_cuda_error
+from mjagents.seat import play_local, round_events
+from mjagents.stream import TILE_ID, name_kind
 from riichienv import Action, ActionType, Observation
 
 from .agent import ModelAgent
 from .model import actions as A
 from .paths import default_checkpoint
 
-KAN, RON, PASS = 42, 43, 45
+RIICHI, KAN, RON, KYUUSHU, PASS = 37, 42, 43, 44, 45
 CALLS = {"chi", "pon", "daiminkan"}
 
 
@@ -33,8 +35,9 @@ class _Seat:
 
     def __init__(self, seat):
         self.seat = seat
+        self.events = []   # every event it was sent, to start over from after an error
         self.log = []    # ("ev", json) | ("act", (action, mask, kan_select)) | ("ron", opponent seat)
-        self.held = []   # response answers not yet pushed: [(action, mask, kan_select)]
+        self.held = []   # answers not yet pushed: [(action, mask, kan_select)]
         self.tk = self._fresh()
 
     def _fresh(self):
@@ -81,13 +84,29 @@ class _Seat:
             t.push_action(self.seat, a, m, ks)
         return t
 
+    def _own_turn_played(self, events):
+        """Whether the held answer of our own turn is what the first event after it shows."""
+        action = self.held[0][0]
+        e = next((e for e in events if e["type"] not in ("reach_accepted", "dora")), None)
+        if e is None or (e["type"] != "ryukyoku" and e.get("actor") != self.seat):
+            return False
+        t = e["type"]
+        if action < RIICHI:
+            return t == "dahai" and TILE_ID[e["pai"]] == action
+        if action == KAN:
+            tile = e["consumed"][0] if t == "ankan" else e["pai"] if t == "kakan" else None
+            return tile is not None and name_kind(tile) == self.held[1][0]
+        return t == {RIICHI: "reach", RON: "hora", KYUUSHU: "ryukyoku"}[action]
+
     def resolve_held(self, events):
-        """Push or drop the held response answers, given the events that followed them."""
+        """Push or drop the held answers, given the events that followed them."""
         if not self.held:
             return
         action = self.held[0][0]
         keep = True
-        if 38 <= action <= KAN or action == RON:
+        if not self.held[0][1] >> PASS & 1:
+            keep = self._own_turn_played(events)
+        elif 38 <= action <= KAN or action == RON:
             first = next((e for e in events if e["type"] in CALLS | {"hora", "ryukyoku"}), None)
             if action == RON:
                 # a triple ron aborts the round without hora events: our ron was still declared
@@ -109,7 +128,7 @@ class ModelSSeatBot:
     def __init__(self, checkpoint=None, device=None):
         checkpoint = default_checkpoint() if checkpoint is None else checkpoint
         self.checkpoint = str(checkpoint)
-        device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        device = str(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         try:
             self.agent = self._load(device)
         except Exception as e:
@@ -157,16 +176,30 @@ class ModelSSeatBot:
         return self.choose(seat, obs)
 
     def observe(self, seat, new_events):
-        """Feed one seat's new mjai events (JSON strings) into its stream."""
-        events = [json.loads(e) for e in new_events]
+        """Feed one seat's new mjai events (JSON strings or dicts) into its stream. If the stream does not take them, it
+        starts over from the current round (it does the same with the next events if that fails too)."""
+        events = [json.loads(e) if isinstance(e, str) else e for e in new_events]
         if not events:
             return
         if seat not in self.seats or any(e["type"] == "start_game" for e in events):
             self.seats[seat] = _Seat(seat)
         st = self.seats[seat]
-        st.resolve_held(events)
-        for e in events:
-            st.push_event(e)
+        st.events += events
+        try:
+            if st.tk is None:
+                raise ValueError("no stream")
+            st.resolve_held(events)
+            for e in events:
+                st.push_event(e)
+        except ValueError:
+            new = self.seats[seat] = _Seat(seat)
+            new.events = st.events
+            try:
+                for e in round_events(st.events):
+                    new.push_event(e)
+            except ValueError:
+                new.tk = None
+                raise
 
     def choose(self, seat, obs):
         st = self.seats[seat]
@@ -174,24 +207,16 @@ class ModelSSeatBot:
         mask = X.legal_mask(actions)
         if mask == 0:
             return actions[0] if actions else Action(ActionType.Pass)
-        response = bool(mask >> PASS & 1)
-
+        if st.tk is None:
+            raise RuntimeError(f"seat {seat}: no stream for this round")
         a = self._decide(st.tk, mask)
         pushed = [(a, mask, False)]
         kan_tile = None
         if a == KAN:
             kmask = X.kan_select_mask(actions)
-            t = st.tentative(pushed) if response else st.tk
-            if not response:
-                st.push_action(a, mask)
-            kan_tile = self._decide(t, kmask, kan_select=True)
+            kan_tile = self._decide(st.tentative(pushed), kmask, kan_select=True)
             pushed.append((kan_tile, kmask, True))
-            if not response:
-                st.push_action(kan_tile, kmask, True)
-        elif not response:
-            st.push_action(a, mask)
-        if response:
-            st.held = pushed
+        st.held = pushed
 
         chosen = X.resolve_action(actions, a, kan_tile=kan_tile)
         if chosen is None:
@@ -199,34 +224,13 @@ class ModelSSeatBot:
         return chosen
 
 
-def _player_view(e, seat):
-    """Mask an omniscient mjai event the way the server does for `seat` (others' draws and starting hands)."""
-    e = dict(e)
-    if e["type"] == "tsumo" and e["actor"] != seat:
-        e["pai"] = "?"
-    elif e["type"] == "start_kyoku":
-        e["tehais"] = [h if s == seat else ["?"] * len(h) for s, h in enumerate(e["tehais"])]
-    return json.dumps(e)
-
-
 def test_local(bot, game_mode=2, seed=42):
-    """Local self-play game. RiichiEnv's local ``new_events()`` drops the acting seat's events, so each seat's stream
-    is built from the omniscient ``env.mjai_log`` instead (a plain per-seat ``new_events()`` loop does not work for this bot)."""
-    from riichienv import RiichiEnv
-    env = RiichiEnv(game_mode=game_mode, seed=seed)
-    seen = [0] * 4
-    while not env.done():
-        observations = env.get_observations()
-        log = env.mjai_log
-        for pid in range(4):
-            bot.observe(pid, [_player_view(e, pid) for e in log[seen[pid]:]])
-            seen[pid] = len(log)
-        for pid in range(4):
-            obs = observations.get(pid)
-            if obs is not None and obs.legal_actions():
-                env.step({pid: bot.choose(pid, obs)})
-                break
-    return env.scores(), env.ranks(), env
+    """One local game, all four seats played by `bot`."""
+    def answer(seat, obs, events):
+        bot.observe(seat, events)
+        return bot.choose(seat, obs)
+
+    return play_local(answer, game_mode, seed)
 
 
 def test():

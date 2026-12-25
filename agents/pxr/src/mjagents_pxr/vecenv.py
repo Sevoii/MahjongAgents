@@ -87,7 +87,8 @@ class _Net:
     def reserve(self, n: int) -> int:
         """States for n games: the first one's number."""
         at, self.used = self.used, self.used + n
-        self.ensure(slots=self.used)
+        if self.used > self.slots:
+            self.ensure(slots=max(self.used, 2 * self.slots))     # doubled: every growth builds the runner again
         return at
 
 
@@ -119,7 +120,7 @@ class PxrVecEnvAgent:
             raise ValueError(f"sample={sample!r}: one of {SAMPLES}")
         self.name, self.controlled, self.json = name, controlled, json
         self.weights = weights or default_model()
-        self.path = checkpoint(self.weights)
+        self.path = self.weights_path = checkpoint(self.weights) if _of is None else _of.path
         self.device = device or default_device()
         self.sample, self.threads, self.seed = sample, threads, seed
         self.gen = torch.Generator().manual_seed(seed)
@@ -129,6 +130,7 @@ class PxrVecEnvAgent:
         self.buf, self.mirror = None, Mirror()
         self._range = (0, 0)                         # its games' states in the network: the first one and how many
         self._lanes: List[PxrVecEnvAgent] = []
+        self._root = _of is None
         self.exact = np.zeros(0, np.int32)
         self.reset()
 
@@ -137,13 +139,22 @@ class PxrVecEnvAgent:
         return self.net.run
 
     def reset(self):
-        """Forget every game (the next poll may come from another VecEnv)."""
+        """Forget every game (the next poll may come from another VecEnv), the lanes' too."""
+        self._forget()
+        self._range = (0, 0)
+        self.gen.manual_seed(self.seed)
+        if self._root:
+            self.net.used = 0
+            for a in self._lanes:
+                a.reset()
+
+    def _forget(self):
         self.seats, self._submitted = None, None
         self._lines: Dict[tuple, List[str]] = {}
         self.stats = {"decisions": 0, "forced": 0, "asked": 0, "new_games": 0, "t_events": 0.0, "t_decide": 0.0}
 
     def close(self):
-        pass
+        self.seats, self._submitted, self.buf = None, None, None        # (`stats` stay readable)
 
     def describe(self) -> dict:
         f = self.run.f
@@ -170,6 +181,10 @@ class PxrVecEnvAgent:
         ctrl = controlled_mask(self, poll)
         ctrl = np.ones((n_games, 4), bool) if ctrl is None else np.asarray(ctrl, bool)
         if self.seats is None:
+            running = ctrl.any(1) & ~np.asarray(poll["new_game"], bool) & (np.diff(poll["ev_offsets"][::4]) > 0)
+            if running.any():
+                raise RuntimeError(f"pxr: game {int(running.argmax())} is already running (after an error or a reset(), go on "
+                                   "with a new VecEnv)")
             self._begin(n_games)
         self.stats["new_games"] += int((np.asarray(poll["new_game"], bool) & ctrl.any(1)).sum())
         try:
@@ -180,7 +195,7 @@ class PxrVecEnvAgent:
             self.stats["forced"] += int((picks >= 0).sum())
             batch = self._batch(int((picks < 0).sum()))
         except BaseException:
-            self.reset()                             # the seats stop after an error: start every game again
+            self._forget()                           # the seats stop after an error: every game has to start again
             raise
         self._submitted = poll, rows, picks, batch
         self.stats["t_decide"] += time.perf_counter() - t0
@@ -200,7 +215,7 @@ class PxrVecEnvAgent:
                     picks[j] = k
                 batch = self._batch()
         except BaseException:
-            self.reset()
+            self._forget()
             raise
         n = int(poll["n_decisions"])
         out, self.exact = np.full(n, -1, np.int16), np.full(n, -1, np.int32)
@@ -276,7 +291,8 @@ class PxrVecEnvAgent:
             lg = self.run(self.run.stage(x, self.mirror))
             if self.sample == "stochastic":
                 return lg, x["legal"], None
-            pick = lg.argmax(1)
+            top, pick = lg.max(1)
+            pick = pick.where(top.isfinite(), -1)             # NaN / inf: `_wait` raises
             if pick.device.type != "cuda":
                 return pick, None, None
             host = torch.empty(len(pick), dtype=pick.dtype, pin_memory=True)
@@ -294,4 +310,7 @@ class PxrVecEnvAgent:
             return torch.multinomial(p, 1, generator=self.gen)[:, 0].numpy()
         if done is not None:
             done.synchronize()
-        return out.cpu().numpy()
+        out = out.cpu().numpy()
+        if (out < 0).any():
+            raise RuntimeError("pxr: the network returned non-finite values")
+        return out

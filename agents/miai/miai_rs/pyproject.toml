@@ -14,3 +14,11 @@ requires-python = ">=3.10"
 [tool.maturin]
 module-name = "miai_rs"
 features = ["extension-module"]
+
+[tool.uv]
+# rebuild the wheel when a source file changes, not only pyproject.toml
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "src/**/*" },
+]

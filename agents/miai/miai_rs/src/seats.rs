@@ -249,14 +249,16 @@ struct Seat {
     riichi: Option<MjaiAction>,
     /// our last dahai / chi / pon, to compare with the seat's next own event
     sent: Option<MjaiAction>,
+    /// nothing played yet this round
+    opening: bool,
     checked: u64,
     mismatch: Option<(MjaiAction, MjaiAction)>,
 }
 
 impl Seat {
-    fn new(seat: usize, bot: &str) -> Result<Seat, String> {
+    fn new(seat: usize, bot: &str, east_only: bool) -> Result<Seat, String> {
         Ok(Seat {
-            enc: MikiriEncoder::new(seat, bot, false)?,
+            enc: MikiriEncoder::new(seat, bot, east_only)?,
             cells: Vec::new(),
             mask: Vec::new(),
             frames: Vec::new(),
@@ -265,6 +267,7 @@ impl Seat {
             pending: None,
             riichi: None,
             sent: None,
+            opening: false,
             checked: 0,
             mismatch: None,
         })
@@ -282,13 +285,20 @@ impl Seat {
 
     fn apply(&mut self, e: &Event) -> Result<(), String> {
         let own = e.actor == self.enc.seat as i32;
+        let opening = self.opening;
+        if e.ty == EvType::StartKyoku {
+            self.opening = true;
+        } else if own && !matches!(e.ty, EvType::Tsumo | EvType::Reach | EvType::ReachAccepted) {
+            self.opening = false;
+        }
         if own && !matches!(e.ty, EvType::Reach | EvType::ReachAccepted) {
             if let Some(sent) = self.sent.take() {
                 let got = played(e);
                 if got.ty == sent.ty {
                     self.checked += 1;
                     let same = got.pai == sent.pai
-                        && got.tsumogiri == sent.tsumogiri
+                        // Mahjong Soul's rule shows the dealer's drawn tile as tedashi on the first discard
+                        && (got.tsumogiri == sent.tsumogiri || (opening && sent.tsumogiri == Some(true)))
                         && same_tiles(got.consumed.as_deref(), sent.consumed.iter().flatten().copied());
                     if !same {
                         self.mismatch = Some((sent, got));
@@ -386,6 +396,7 @@ pub struct Decisions {
 
 pub struct Seats {
     bot: String,
+    east_only: bool,
     games: usize,
     seats: Vec<Option<Box<Seat>>>,
     ctrl: Vec<bool>,
@@ -397,7 +408,7 @@ pub struct Seats {
 }
 
 impl Seats {
-    pub fn new(games: usize, bot: &str, threads: usize) -> Result<Seats, String> {
+    pub fn new(games: usize, bot: &str, threads: usize, east_only: bool) -> Result<Seats, String> {
         crate::state::bot_weights(bot)?;
         let pool = if threads > 1 {
             Some(rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| e.to_string())?)
@@ -406,6 +417,7 @@ impl Seats {
         };
         Ok(Seats {
             bot: bot.to_string(),
+            east_only,
             games,
             seats: (0..4 * games).map(|_| None).collect(),
             ctrl: vec![false; 4 * games],
@@ -440,8 +452,14 @@ impl Seats {
         ev.check(n)?;
         self.ctrl.copy_from_slice(ctrl);
         for k in 0..n {
-            if ctrl[k] && (self.seats[k].is_none() || new_game[k / 4]) {
-                self.seats[k] = Some(Box::new(Seat::new(k % 4, &self.bot)?));
+            let events = ev.ev_offsets[k + 1] > ev.ev_offsets[k];
+            if ctrl[k] && new_game[k / 4] {
+                self.seats[k] = Some(Box::new(Seat::new(k % 4, &self.bot, self.east_only)?));
+            } else if !ctrl[k] && events {
+                self.seats[k] = None; // it misses these events: it cannot play on in this game
+            } else if ctrl[k] && events && self.seats[k].is_none() {
+                let (g, s) = (k / 4, k % 4);
+                return Err(format!("miai: seat {s} of game {g} joined in the middle of the game (a seat can only start with one)"));
             }
         }
         let one = |(k, s): (usize, &mut Option<Box<Seat>>)| -> Result<(), String> {

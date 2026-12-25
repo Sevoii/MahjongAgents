@@ -73,11 +73,11 @@ class _Graph:
         d = _split_buffer(self.dev, views)
         self._staging, self._next = [], 0           # [(pinned tensor, its numpy view, event of its last copy)]
         prec = Precision("tf32" if amp == "tf32" else None)     # `fused` casts for itself: no autocast
-        stream.wait_stream(torch.cuda.current_stream())
+        stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream), torch.no_grad(), prec:
             for _ in range(2):                      # warm-up: cuBLAS handles, static bias tables
                 fn(d)
-        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.current_stream(device).wait_stream(stream)
         self.graph = torch.cuda.CUDAGraph()
         # no garbage collection meanwhile: it may free another network's graphs, which invalidates a capture
         collecting = gc.isenabled()
@@ -177,7 +177,7 @@ class GraphNet:
             # warm-up and capture on streams of this object's own: cuBLAS keeps one workspace per stream, a graph replays with
             # the workspace it was captured with, and torch frees a stream's workspace when a graph captured on it is
             # destroyed. So graphs that go at different times (heads when the buffers grow, other networks') need their own.
-            self._streams[pool] = torch.cuda.Stream()
+            self._streams[pool] = torch.cuda.Stream(self.fused.device)
         return _Graph(layout, fn, self.fused.device, self._pools[pool], self._streams[pool], self.amp)
 
     def _backbone(self, block, events, r0: int, r1: int):

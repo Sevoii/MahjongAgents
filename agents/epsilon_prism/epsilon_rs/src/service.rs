@@ -90,6 +90,8 @@ pub struct Stream {
     pub pending_offered: bool,
     pub broken: bool,
     pub error: Option<String>,
+    /// index of the event being applied, in the run it came with
+    at: usize,
     pub replay_state: bool,
     pub kan_actor: i32,
     pub repair_tsumogiri: bool,
@@ -115,6 +117,7 @@ impl Stream {
             pending_offered: false,
             broken: false,
             error: None,
+            at: 0,
             replay_state,
             kan_actor: -1,
             repair_tsumogiri,
@@ -124,6 +127,14 @@ impl Stream {
             records: EventRecords::default(),
             facts: RoundFacts::default(),
         }
+    }
+
+    /// Forget the round (after an error), as if the stream had just been opened.
+    fn start_over(&mut self) {
+        let (events, repairs) = (self.event_count, self.repairs);
+        let id = std::mem::take(&mut self.id);
+        *self = Stream::new(&id, self.seat, self.replay_state, self.repair_tsumogiri);
+        (self.event_count, self.repairs) = (events, repairs);
     }
 
     pub fn state(&self) -> &GameState {
@@ -420,13 +431,29 @@ impl Service {
 
 impl Workspace {
     pub(crate) fn step_inner<E: Events + ?Sized>(&mut self, s: &mut Stream, events: &E, opts: &StepOptions) -> StepResult {
+        // a broken stream starts over with the next round: its start_kyoku carries everything
+        let round_from = |from: usize| (from..events.len()).rev().find(|&i| events.kind(i) == Ok(EventKind::StartKyoku));
+        let mut from = 0;
+        if s.broken {
+            if let Some(i) = round_from(0) {
+                s.start_over();
+                from = i;
+            }
+        }
         if s.broken {
             let mut r = StepResult::new(&s.id, 0);
             r.kind = "error";
             r.error = Some(format!("stream broken: {}", s.error.as_deref().unwrap_or("")));
             return r;
         }
-        match self.step_events(s, events, opts) {
+        let mut result = self.step_events(s, events, from, opts);
+        if let (Err(e), Some(i)) = (&result, round_from(s.at + 1)) {
+            let error = e.clone();
+            s.start_over();
+            s.error = Some(error);
+            result = self.step_events(s, events, i, opts);
+        }
+        match result {
             Ok(r) => r,
             Err(e) => {
                 s.broken = true;
@@ -440,9 +467,10 @@ impl Workspace {
         }
     }
 
-    fn step_events<E: Events + ?Sized>(&mut self, s: &mut Stream, events: &E, opts: &StepOptions) -> Res<StepResult> {
+    fn step_events<E: Events + ?Sized>(&mut self, s: &mut Stream, events: &E, from: usize, opts: &StepOptions) -> Res<StepResult> {
         let n = events.len();
-        for i in 0..n {
+        for i in from..n {
+            s.at = i;
             let ev = events.event(i, s.seat)?;
             s.apply_event(&ev)?;
             if i + 1 == n {

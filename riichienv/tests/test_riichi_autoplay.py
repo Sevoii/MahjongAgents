@@ -1,5 +1,7 @@
 from riichienv import Action, ActionType, RiichiEnv
 
+from .env.helper import loose_hand
+
 
 def test_riichi_autoplay():
     env = RiichiEnv(seed=42)
@@ -43,10 +45,10 @@ def test_riichi_autoplay():
     # We need to make sure 100 is not claimable by anyone.
     # Safest is to empty hands of others or give them non-matching tiles.
     hands = env.hands
-    hands[1] = [0] * 13
-    hands[2] = [0] * 13
+    hands[1] = loose_hand(0)
+    hands[2] = loose_hand(2)
     # P3 needs 100 in hand
-    hands[3] = [0] * 12 + [100]
+    hands[3] = loose_hand(3, 12) + [100]
     env.hands = hands
 
     # P3 discards 100

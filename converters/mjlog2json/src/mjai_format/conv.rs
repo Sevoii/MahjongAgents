@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Derived from convlog/src/conv.rs of https://github.com/Equim-chan/mjai-reviewer (Equim, Apache-2.0: LICENSE-APACHE).
+// Changed: reads this crate's typed tenhou model, other tile type, checks and errors, more draw and riichi cases.
 use crate::mjai_format::mjai::Event;
 use crate::mjai_format::Tile;
-use crate::t;
 use crate::tenhou_format::model::{self as th, Direction, IncomingTile, OutgoingTile, Round, RoundResult, TenhouJson};
 use std::collections::hash_map::Entry;
 
@@ -112,7 +114,7 @@ fn tenhou_kyoku_to_mjai_events(round: &Round) -> Result<Vec<Event>> {
     let dora_indicators: Vec<Tile> = round.settings.dora.iter().map(|&t| Tile::from(t)).collect();
     let ura_indicators: Vec<Tile> = round.settings.ura_dora.iter().map(|&t| Tile::from(t)).collect();
 
-    let mut haipai = [[t!(?); 13]; 4];
+    let mut haipai = [[Tile::HIDDEN; 13]; 4];
     for (a, player) in round.players.iter().enumerate() {
         let hand: Vec<Tile> = player.hand.iter().map(|&t| Tile::from(t)).collect();
         haipai[a] = <[Tile; 13]>::try_from(hand.as_slice()).map_err(|_| ConvertError::InvalidHand {
@@ -141,10 +143,10 @@ fn tenhou_kyoku_to_mjai_events(round: &Round) -> Result<Vec<Event>> {
     // Then emit the events in order.
     let oya = kyoku_num % 4;
     let bakaze = match kyoku_num / 4 {
-        0 => t!(E),
-        1 => t!(S),
-        2 => t!(W),
-        _ => t!(N),
+        0 => Tile::EAST,
+        1 => Tile::SOUTH,
+        2 => Tile::WEST,
+        _ => Tile::NORTH,
     };
 
     let attempt = |backtracks: &mut AHashMap<Tile, BackTrack>| -> Result<Vec<Event>> {
@@ -182,7 +184,7 @@ fn tenhou_kyoku_to_mjai_events(round: &Round) -> Result<Vec<Event>> {
         let mut discard_idxs = [0; 4];
 
         let mut reach_flag: Option<usize> = None;
-        let mut last_discard = t!(?);
+        let mut last_discard = Tile::HIDDEN;
         let mut last_actor: Option<u8> = None;
         let mut need_new_dora_at_discard = false;
         // This is for Kakan only because chankan is possible until an actual
@@ -340,6 +342,12 @@ fn tenhou_kyoku_to_mjai_events(round: &Round) -> Result<Vec<Event>> {
             // Here it simply checks if there is no more take for every single
             // actor.
             if (0..4).all(|a| take_idxs[a] >= take_events[a].len()) {
+                // The riichi that makes four of them ends the round, but its stick is paid.
+                if let (Some(a), RoundResult::Ryuukyoku { reason, .. }) = (reach_flag, &round.result) {
+                    if *reason != th::ExtraRyuukyokuReason::SanchaHoura {
+                        events.push(Event::ReachAccepted { actor: a as u8 });
+                    }
+                }
                 events.extend(end_events.iter().cloned());
                 break;
             }
@@ -523,7 +531,7 @@ fn finalize_discards(takes: &[Event], discards: &mut Vec<Event>) {
                         actor,
                     }
                 }
-            } else if pai == t!(?) {
+            } else if pai == Tile::HIDDEN {
                 // `take` is daiminkan, skip one discard and immediately consume
                 // the next take.
                 discards.remove(di);
@@ -593,7 +601,7 @@ fn discard_action_to_events(actor: u8, discards: &[OutgoingTile]) -> Vec<Event> 
             OutgoingTile::Discard(t) => ret.push(Event::Dahai { actor, pai: Tile::from(t), tsumogiri: false }),
 
             // must be filled later
-            OutgoingTile::Tsumogiri => ret.push(Event::Dahai { actor, pai: t!(?), tsumogiri: true }),
+            OutgoingTile::Tsumogiri => ret.push(Event::Dahai { actor, pai: Tile::HIDDEN, tsumogiri: true }),
 
             // A reach declare consists of two events (reach + dahai).
             OutgoingTile::Riichi(t) => {
@@ -602,7 +610,7 @@ fn discard_action_to_events(actor: u8, discards: &[OutgoingTile]) -> Vec<Event> 
             }
             OutgoingTile::TsumogiriRiichi => {
                 ret.push(Event::Reach { actor });
-                ret.push(Event::Dahai { actor, pai: t!(?), tsumogiri: true });
+                ret.push(Event::Dahai { actor, pai: Tile::HIDDEN, tsumogiri: true });
             }
 
             // The exporter writes the three black tiles and then the (possibly red) fourth.
@@ -618,11 +626,25 @@ fn discard_action_to_events(actor: u8, discards: &[OutgoingTile]) -> Vec<Event> 
             }),
 
             // daiminkan placeholder, removed by `finalize_discards`
-            OutgoingTile::Dummy => ret.push(Event::Dahai { actor, pai: t!(?), tsumogiri: false }),
+            OutgoingTile::Dummy => ret.push(Event::Dahai { actor, pai: Tile::HIDDEN, tsumogiri: false }),
         }
     }
 
     ret
+}
+
+/// RiichiEnv's name of a special draw (None: the wall ran out).
+fn draw_reason(reason: &th::ExtraRyuukyokuReason) -> Option<&'static str> {
+    use th::ExtraRyuukyokuReason::*;
+    match reason {
+        KyuusyuKyuuhai => Some("kyushu_kyuhai"),
+        SuufuuRenda => Some("sufuurenta"),
+        SuuchaRiichi => Some("suucha_riichi"),
+        SuukanSanra => Some("suukansanra"),
+        SanchaHoura => Some("sanchaho"),
+        NagashiMangan => Some("nagashimangan"),
+        _ => None,
+    }
 }
 
 fn end_kyoku_events(round: &Round, ura_indicators: &[Tile]) -> Result<Vec<Event>> {
@@ -644,13 +666,13 @@ fn end_kyoku_events(round: &Round, ura_indicators: &[Tile]) -> Result<Vec<Event>
                 });
             }
         }
-        RoundResult::Ryuukyoku { delta_points, .. } => {
+        RoundResult::Ryuukyoku { reason, delta_points } => {
             let deltas = if delta_points.is_empty() {
                 [0; 4]
             } else {
                 to_four(delta_points).ok_or_else(|| bad_deltas(delta_points.len()))?
             };
-            events.push(Event::Ryukyoku { deltas: Some(deltas), reason: None });
+            events.push(Event::Ryukyoku { deltas: Some(deltas), reason: draw_reason(reason).map(str::to_string) });
         }
     }
     events.push(Event::EndKyoku);
@@ -666,7 +688,7 @@ mod tests {
         let red = th::Tile::from_u8(51).ok().unwrap();
         let events = discard_action_to_events(0, &[OutgoingTile::Ankan(red)]);
         let Event::Ankan { consumed, .. } = &events[0] else { panic!() };
-        assert!(consumed.contains(&t!(5mr)));
-        assert_eq!(consumed.iter().filter(|t| **t == t!(5m)).count(), 3);
+        assert!(consumed.contains(&"5mr".parse().unwrap()));
+        assert_eq!(consumed.iter().filter(|t| t.to_string() == "5m").count(), 3);
     }
 }

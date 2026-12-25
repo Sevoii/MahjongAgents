@@ -320,9 +320,8 @@ impl Slot {
             match bytes {
                 Ok(gz) => {
                     if let Some(dir) = &cfg.log_dir {
-                        let path = dir.join(format!("game_{:08}_{:016x}.mjai.gz", self.game_id, self.seed));
-                        if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, &gz)) {
-                            self.error = Some(format!("writing {}: {e}", path.display()));
+                        if let Err(e) = write_log(dir, self.game_id, self.seed, &gz) {
+                            self.error = Some(format!("writing a log to {}: {e}", dir.display()));
                         }
                     }
                     self.finished_log = Some(FinishedLog { game_id: self.game_id, seed: self.seed, gz });
@@ -386,6 +385,25 @@ impl Slot {
         }
         Ok(())
     }
+}
+
+/// `game_<id>_<seed>.mjai.gz`. Games started by hand (`reset_game`, `start_game_from_round`) all have the id -1 and may share
+/// a seed: they are named `game_manual_<seed>[_<n>]` and never replace a file.
+fn write_log(dir: &std::path::Path, game_id: i64, seed: u64, gz: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    if game_id >= 0 {
+        return std::fs::write(dir.join(format!("game_{game_id:08}_{seed:016x}.mjai.gz")), gz);
+    }
+    for n in 0u64.. {
+        let suffix = if n == 0 { String::new() } else { format!("_{n}") };
+        let path = dir.join(format!("game_manual_{seed:016x}{suffix}.mjai.gz"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(mut f) => return f.write_all(gz),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 /// Outcome of every answered decision of one window, plus `Some(aborted)` for a three-ron resolution.
@@ -848,7 +866,10 @@ impl VecEnv {
 
     /// A uniformly random legal answer for every decision of the last poll (bit of the mask), from the
     /// internal RNG (`seed` re-seeds it first). Handy for smoke tests and benchmarks.
-    pub fn random_actions(&mut self, seed: Option<u64>) -> Vec<i16> {
+    pub fn random_actions(&mut self, seed: Option<u64>) -> Result<Vec<i16>, VecEnvError> {
+        if !self.polled {
+            return verr("random_actions() needs a poll() first (the decisions changed since the last poll)");
+        }
         if let Some(s) = seed {
             self.rng = StdRng::seed_from_u64(s);
         }
@@ -864,7 +885,7 @@ impl VecEnv {
             }
             out.push(m.trailing_zeros() as i16);
         }
-        out
+        Ok(out)
     }
 
     /// Gzipped mjai logs of games finished since the last call (needs `record_logs`): (game_id, seed, bytes).

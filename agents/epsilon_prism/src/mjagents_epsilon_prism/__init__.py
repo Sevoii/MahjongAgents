@@ -6,9 +6,14 @@ from .model import EpsilonPrism, greedy_pick
 __all__ = ["Batch", "collate", "EpsilonPrism", "greedy_pick", "make_agent", "make_seat_bot"]
 
 
-def make_agent(device="cpu", batch_size: int = 256, **kw):
-    """``EpsilonVecEnvAgent`` for ``riichienv_ext.VecEnv`` (mjagents protocol; sets ``exact`` after every ``act``)."""
+def make_agent(device=None, batch_size: int = 256, **kw):
+    """``EpsilonVecEnvAgent`` for ``riichienv_ext.VecEnv`` (mjagents protocol; sets ``exact`` after every ``act``).
+    ``device`` None = cuda if available else cpu."""
+    import torch
+
     from .vecenv import EpsilonVecEnvAgent
+
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
     name = kw.pop("name", "epsilon_prism")
     agent = EpsilonVecEnvAgent(device=device, batch_size=batch_size, **kw)

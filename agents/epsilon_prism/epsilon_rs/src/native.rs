@@ -116,6 +116,8 @@ struct Seat {
     riichi_pending: bool,
     sent: Option<Move>,
     pending_discard: Option<Move>,
+    /// nothing played yet this round
+    opening: bool,
 }
 
 impl Seat {
@@ -127,6 +129,7 @@ impl Seat {
             riichi_pending: false,
             sent: None,
             pending_discard: None,
+            opening: false,
         }
     }
 }
@@ -145,7 +148,6 @@ enum Reply {
 struct Request {
     row: usize,
     key: usize,
-    mask: u64,
     lo: usize,
     legal: Vec<EngineLegal>,
     reply: Reply,
@@ -168,6 +170,16 @@ pub struct Stats {
     pub moves_checked: u64,
     pub move_mismatch: u64,
     pub beyond_mortal: u64,
+    pub fallback_examples: Vec<Value>,
+    pub error_examples: Vec<Value>,
+    pub mismatch_examples: Vec<Value>,
+}
+
+/// Keep the first few of a kind.
+fn example(list: &mut Vec<Value>, make: impl FnOnce() -> Value) {
+    if list.len() < 10 {
+        list.push(make());
+    }
 }
 
 #[derive(Default)]
@@ -191,16 +203,11 @@ const MIN_PER_THREAD: usize = 8;
 /// Requests a thread takes at a time.
 const CHUNK: usize = 4;
 
-/// `fallback`: win > pass > lowest legal bit (kan-select rows: lowest bit).
-fn fallback(mask: u64, kan_select: bool) -> i16 {
-    if !kan_select {
-        for p in [43u32, 45] {
-            if mask >> p & 1 == 1 {
-                return p as i16;
-            }
-        }
-    }
-    mask.trailing_zeros() as i16
+/// `mjagents.stream.fallback_entry`: win > pass > the drawn tile > lowest Mortal-46 id.
+fn fallback(legal: &[EngineLegal], idx: &[u8]) -> Option<usize> {
+    let find = |id: u8| idx.iter().position(|&a| a == id);
+    let drawn = || (0..legal.len()).find(|&j| idx[j] < 37 && legal[j].tsumogiri);
+    find(43).or_else(|| find(45)).or_else(drawn).or_else(|| (0..legal.len()).min_by_key(|&j| idx[j]))
 }
 
 /// `legal_entry`: the engine action that is exactly the mjai `m`.
@@ -250,9 +257,10 @@ fn mortal_pick(legal: &[EngineLegal], lidx: &[u8], lkan: &[u8], e: usize) -> usi
 }
 
 /// `_same_move`: `ev` is what the engine played for our `m` (of the same kind).
-fn same_move(m: &Move, ev: &Event) -> bool {
+/// `opening`: it is the seat's first move of the round, where Mahjong Soul's rule shows the dealer's drawn tile as tedashi.
+fn same_move(m: &Move, ev: &Event, opening: bool) -> bool {
     match &ev.body {
-        Body::Discard { pai, tsumogiri } => *pai == m.pai && *tsumogiri == m.tsumogiri,
+        Body::Discard { pai, tsumogiri } => *pai == m.pai && (*tsumogiri == m.tsumogiri || (opening && m.tsumogiri)),
         Body::Call { pai, consumed, .. } => *pai == m.pai && consumed.sorted() == m.consumed.sorted(),
         _ => false,
     }
@@ -375,10 +383,24 @@ impl NativeAgent {
 
     /// Our last discard / chi / pon against what the engine played (the seat's new events are `seat.events[from..]`).
     fn check_moves(stats: &mut Stats, seat: &mut Seat, from: usize, strict: bool) -> Res<()> {
-        let Some(sent) = seat.sent else { return Ok(()) };
         let me = seat.stream.seat;
-        let own = |ev: &&Event| ev.actor == me && !matches!(ev.kind, EventKind::Reach | EventKind::ReachAccepted);
-        let Some(ev) = seat.events[from..].iter().find(own) else { return Ok(()) };
+        let played = |ev: &Event| {
+            ev.actor == me && !matches!(ev.kind, EventKind::Tsumo | EventKind::Reach | EventKind::ReachAccepted)
+        };
+        let new = &seat.events[from..];
+        let opening = seat.opening;
+        for ev in new {
+            if ev.kind == EventKind::StartKyoku {
+                seat.opening = true;
+            } else if played(ev) {
+                seat.opening = false;
+            }
+        }
+        let Some(sent) = seat.sent else { return Ok(()) };
+        let Some(ev) = new.iter().find(|ev| ev.actor == me && !matches!(ev.kind, EventKind::Reach | EventKind::ReachAccepted))
+        else {
+            return Ok(());
+        };
         seat.sent = None;
         let same_kind = matches!(
             (sent.kind, ev.kind),
@@ -386,8 +408,9 @@ impl NativeAgent {
         );
         if same_kind {
             stats.moves_checked += 1;
-            if !same_move(&sent, ev) {
+            if !same_move(&sent, ev, opening) {
                 stats.move_mismatch += 1;
+                example(&mut stats.mismatch_examples, || json!({"sent": sent.to_json(), "event": format!("{ev:?}")}));
                 if strict {
                     return Err(format!("sent {}, engine played {ev:?}", sent.to_json()));
                 }
@@ -454,7 +477,7 @@ impl NativeAgent {
             if ksel || (legal.len() == 1 && !riichi_pending) {
                 if ksel {
                     self.stats.kan_select += 1;
-                    self.out[i] = fallback(p.mask[i], true);
+                    self.out[i] = p.mask[i].trailing_zeros() as i16;
                 } else {
                     self.out[i] = p.leg_idx[lo] as i16;
                     self.exact[i] = 0;
@@ -462,7 +485,7 @@ impl NativeAgent {
                 self.stats.forced += 1;
                 continue;
             }
-            self.reqs.push(Request { row: i, key, mask: p.mask[i], lo, legal, reply: Reply::Pending, block: None });
+            self.reqs.push(Request { row: i, key, lo, legal, reply: Reply::Pending, block: None });
         }
         self.stats.asked += self.reqs.len() as u64;
         Ok(self.reqs.len())
@@ -550,6 +573,8 @@ impl NativeAgent {
             Reply::Fail { error } => {
                 if error {
                     self.stats.errors += 1;
+                    let s = &seat.stream;
+                    example(&mut self.stats.error_examples, || json!({"stream": s.id, "events": s.event_count, "error": s.error}));
                 } else {
                     self.stats.no_window += 1;
                 }
@@ -579,11 +604,14 @@ impl NativeAgent {
             Some(e) => e,
             None => {
                 self.stats.fallback += 1;
+                example(&mut self.stats.fallback_examples, || {
+                    let legal: Vec<String> = rq.legal.iter().map(|x| format!("{x:?}")).collect();
+                    json!({"stream": seat.stream.id, "move": mv.as_ref().map(Move::to_json), "legal": legal})
+                });
                 if self.strict {
                     return Err(format!("no legal engine action for {mv:?} at stream {key}"));
                 }
-                let a = fallback(rq.mask, false) as u8;
-                (0..rq.legal.len()).find(|&j| self.leg_idx[rq.lo + j] == a).ok_or("fallback action not in the legal list")?
+                fallback(&rq.legal, &self.leg_idx[rq.lo..rq.lo + rq.legal.len()]).ok_or("a decision without legal actions")?
             }
         };
         self.out[rq.row] = self.leg_idx[rq.lo + e] as i16;
@@ -604,6 +632,13 @@ impl NativeAgent {
             ("new_games", s.new_games), ("errors", s.errors), ("stale_windows", s.stale_windows), ("no_window", s.no_window),
             ("kan_select", s.kan_select), ("inexact", s.inexact), ("moves_checked", s.moves_checked),
             ("move_mismatch", s.move_mismatch), ("beyond_mortal", s.beyond_mortal),
+        ] {
+            m.insert(k.into(), json!(v));
+        }
+        for (k, v) in [
+            ("fallback_examples", &s.fallback_examples),
+            ("error_examples", &s.error_examples),
+            ("mismatch_examples", &s.mismatch_examples),
         ] {
             m.insert(k.into(), json!(v));
         }

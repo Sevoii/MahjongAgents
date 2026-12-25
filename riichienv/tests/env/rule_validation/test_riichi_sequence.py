@@ -16,7 +16,7 @@ was set, causing a mismatch with Mortal's internal state.
 
 from riichienv import ActionType, Phase
 
-from ..helper import helper_setup_env
+from ..helper import helper_setup_env, loose_hand
 
 
 class TestRiichiSequenceHandling:
@@ -145,9 +145,9 @@ class TestRiichiSequenceHandling:
         env = helper_setup_env(
             seed=42,
             hands=[
-                [0] * 13,
-                [0] * 13,
-                [0] * 13,
+                loose_hand(0),
+                loose_hand(1),
+                loose_hand(2),
                 hand,
             ],
             current_player=3,

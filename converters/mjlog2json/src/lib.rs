@@ -1,5 +1,4 @@
 pub mod api;
-pub mod macros;
 pub mod mjai_format;
 pub mod tenhou_format;
 pub mod xml_format;

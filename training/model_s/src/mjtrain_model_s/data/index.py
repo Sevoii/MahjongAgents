@@ -4,13 +4,15 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import perf_counter
 
 import numpy as np
 
-DATA_ROOT = Path(__file__).resolve().parents[5] / "data"  # <repo>/data; pass explicit paths elsewhere
+# $MODEL_S_DATA_ROOT, else <repo>/data
+DATA_ROOT = Path(os.environ.get("MODEL_S_DATA_ROOT") or Path(__file__).resolve().parents[5] / "data")
 SPLITS = {"train": 0, "val": 1, "test": 2}
 DTYPES = {
     "shard": np.uint16, "local": np.uint32, "db_id": np.uint32,
@@ -46,10 +48,16 @@ def split_counts(split):
     return {key: int((split == code).sum()) for key, code in SPLITS.items()}
 
 
+def log_id_mod(log_ids):
+    """md5(log id) mod 100 per game: 0 = val, 1 = test, the rest train."""
+    return np.fromiter((int.from_bytes(hashlib.md5(x, usedforsecurity=False).digest(), "big") % 100 for x in log_ids),
+                       dtype=np.uint8, count=len(log_ids))
+
+
 def build_index(shards_dir, index_dir):
     start = perf_counter()
     shards_dir, index_dir = Path(shards_dir).resolve(), Path(index_dir)
-    shards = sorted(shards_dir.glob("shard_*.npz"))
+    shards = sorted(p for p in shards_dir.glob("shard_*.npz") if not p.name.endswith(".tmp.npz"))
     if not shards or len(shards) > 65536:
         raise ValueError(f"Invalid shard count: {len(shards)}")
     columns = {name: [] for name in DTYPES}
@@ -58,11 +66,7 @@ def build_index(shards_dir, index_dir):
         with np.load(path, allow_pickle=False) as shard:
             db_id = shard["g_db_id"]
             n = len(db_id)
-            mod = np.fromiter(
-                (int.from_bytes(hashlib.md5(log_id, usedforsecurity=False).digest(), "big") % 100
-                 for log_id in shard["g_log_id"]),
-                dtype=np.uint8, count=n,
-            )
+            mod = log_id_mod(shard["g_log_id"])
             if not np.array_equal(mod == 0, shard["g_is_val"]):
                 raise ValueError(f"Validation split disagrees with g_is_val in {path}")
             go = shard["g_go_type"]

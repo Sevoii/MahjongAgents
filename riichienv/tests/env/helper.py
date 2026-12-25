@@ -1,6 +1,17 @@
 from riichienv import Meld, Phase, RiichiEnv
 
 
+# 3 / 6 / 9 of each suit and the honors: no two of them make a pair, a chi or a pon
+_LOOSE_KINDS = (2, 5, 8, 11, 14, 17, 20, 23, 26, 27, 28, 29, 30, 31, 32, 33)
+
+
+def loose_hand(copy: int, n: int = 13, without: tuple[int, ...] = ()) -> list[int]:
+    """n closed tiles that can claim nothing: copy `copy` (0..3) of n different kinds, none of the kinds `without`."""
+    kinds = [k for k in _LOOSE_KINDS if k not in without]
+    assert n <= len(kinds)
+    return [4 * k + copy for k in kinds[:n]]
+
+
 def helper_setup_env(
     seed: int = 42,
     game_mode: int = 0,

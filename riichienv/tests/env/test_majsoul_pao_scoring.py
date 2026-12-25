@@ -28,6 +28,7 @@ class TestPaoCompositeYakuman:
             109,
             110,  # East
             112,  # South (Wait)
+            113,  # South (drawn)
         ]
 
         current_hands = env.hands

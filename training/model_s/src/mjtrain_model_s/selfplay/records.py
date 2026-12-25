@@ -38,6 +38,7 @@ Storage: ``save_records(path, records)`` writes ``<path>.npz`` (flat arrays + ``
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -370,9 +371,13 @@ def save_records(path, records: Sequence[GameRecord]) -> Path:
     arrays["g_final_scores"] = np.array([r.meta["final_scores"] for r in records], np.int32).reshape(-1, 4)
     arrays["g_final_ranks"] = np.array([r.meta["final_ranks"] for r in records], np.uint8).reshape(-1, 4)
     stem.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(stem.with_suffix(".npz"), **arrays)
-    stem.with_suffix(".json").write_text(json.dumps({"format": FORMAT, "n_games": len(records),
-                                                     "games": [r.meta for r in records]}, indent=1))
+    info = json.dumps({"format": FORMAT, "n_games": len(records), "games": [r.meta for r in records]}, indent=1)
+    tmp = stem.with_name(stem.name + ".tmp")
+    tmp.write_text(info)
+    os.replace(tmp, stem.with_suffix(".json"))
+    with tmp.open("wb") as f:
+        np.savez_compressed(f, **arrays)
+    os.replace(tmp, stem.with_suffix(".npz"))        # last: readers look for the npz
     return stem.with_suffix(".npz")
 
 

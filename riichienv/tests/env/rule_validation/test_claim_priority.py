@@ -1,6 +1,6 @@
 from riichienv import Action, ActionType, Phase
 
-from ..helper import helper_setup_env
+from ..helper import helper_setup_env, loose_hand
 
 
 class TestClaimPriority:
@@ -20,9 +20,9 @@ class TestClaimPriority:
         env = helper_setup_env(
             seed=1,
             hands=[
-                [57] + [2] * 12,  # P0
-                [62, 65] + [0] * 11,  # P1
-                [56, 58] + [1] * 11,  # P2
+                [57] + loose_hand(2, 12, without=(14,)),  # P0
+                [62, 65] + loose_hand(0, 11, without=(14, 17)),  # P1
+                [56, 58] + loose_hand(1, 11, without=(14, 17)),  # P2
                 [12, 16, 19, 21, 48, 59, 64, 77, 81, 89, 104, 130, 133],  # P3
             ],
             current_player=0,

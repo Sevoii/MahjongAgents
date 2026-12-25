@@ -18,8 +18,18 @@ Optional:
 * ``exact``: after ``act``, an ``int32[n_decisions]`` attribute (-1 = none) picking one entry of each row's legal
   engine-action list (``leg_offsets``); runners then call ``env.step(actions, exact=exact)`` so the engine plays that
   exact action (e.g. tedashi vs tsumogiri, a call with or without the red five) instead of its Mortal-46 tie-break.
-* ``reset()``: forget all per-stream state; called by ``play_match`` before each new VecEnv.
+* ``lane(k)`` and ``submit(poll)``: several VecEnvs taking turns on one network. ``lane(k)`` is the agent of VecEnv ``k`` (0:
+  the agent itself) with its own streams; ``submit`` starts on a poll without waiting for the GPU and ``act`` with the same
+  poll finishes it.
+* ``reset()``: forget all per-stream state. Runners call it before each new VecEnv: first on the agent, then on every lane
+  they use. On the agent itself it also covers its lanes.
 * ``close()``: release engines / threads.
+* ``weights_path``: the weights file, for ``mjagents.provenance``.
+* ``stats``: a dict of counters. ``play_match`` reports the integers and warns when ``fallback``, ``errors`` or
+  ``move_mismatch`` went up.
+
+A stream can only start with a game: turning ``controlled`` on for a seat in the middle of one, after its events were
+skipped, is an error.
 * ``name``: a short label used in match tables.
 
 Each agent package exposes a factory ``make_agent(**config) -> Agent`` and registers it under the entry point group

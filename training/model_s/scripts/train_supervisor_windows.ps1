@@ -25,7 +25,9 @@ $live = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 if ($live.Count) { Say "trainer for $Name is already running (pid $($live.ProcessId -join ', ')); this supervisor (pid $PID) exits"; exit 3 }
 
 function Probe {
+    $ErrorActionPreference = "Continue"    # under Stop, PowerShell 5.1 turns the first stderr line of a program into an error
     $j = & $Py @Args0 --probe 2>$null | Select-Object -Last 1
+    if ($LASTEXITCODE -ne 0 -or -not $j) { Say "the probe failed (rc=$LASTEXITCODE); run it by hand: $Py $($Args0 -join ' ') --probe"; exit 1 }
     return ($j | ConvertFrom-Json)
 }
 

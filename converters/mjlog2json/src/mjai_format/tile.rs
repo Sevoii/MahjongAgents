@@ -1,382 +1,151 @@
-// This file is a derived version of Mortal:/libriichi/src/tile.rs
+//! A tile as mjai writes it: `1m`..`9s`, `E S W N P F C`, the red fives `5mr 5pr 5sr`, and `?` for a tile not shown.
 
 use crate::tenhou_format::model as th;
-use crate::{matches_tu8, t, tu8};
-use std::error::Error;
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
-use std::sync::LazyLock;
+use thiserror::Error;
 
-use ahash::AHashMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-const MJAI_PAI_STRINGS_LEN: usize = 3 * 9 + 4 + 3 + 3 + 1;
-const MJAI_PAI_STRINGS: [&str; MJAI_PAI_STRINGS_LEN] = [
-    "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m", // m
-    "1p", "2p", "3p", "4p", "5p", "6p", "7p", "8p", "9p", // p
-    "1s", "2s", "3s", "4s", "5s", "6s", "7s", "8s", "9s", // s
-    "E", "S", "W", "N", "P", "F", "C", // z
-    "5mr", "5pr", "5sr", // a
-    "?",   // unknown
-];
-
-static MJAI_PAI_STRINGS_MAP: LazyLock<AHashMap<&'static str, Tile>> = LazyLock::new(|| {
-    MJAI_PAI_STRINGS
-        .iter()
-        .enumerate()
-        .map(|(id, &s)| (s, Tile::try_from(id).unwrap()))
-        .collect()
-});
-
+/// The tile's tenhou.net/6 number (11-19 m, 21-29 p, 31-39 s, 41-47 honors, 51-53 red fives); 0 for a hidden tile.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Tile(u8);
 
-#[derive(Debug)]
-pub enum InvalidTile {
-    Number(usize),
-    String(String),
-}
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("not an mjai tile: {0:?}")]
+pub struct UnknownTileName(String);
+
+const SUITS: &str = "mps";
+const HONORS: &str = "ESWNPFC";
 
 impl Tile {
-    /// # Safety
-    /// Calling this method with an out-of-bounds tile ID is undefined behavior.
-    #[inline]
-    #[must_use]
-    pub const unsafe fn new_unchecked(id: u8) -> Self {
-        Self(id)
+    pub const HIDDEN: Tile = Tile(0);
+    pub const EAST: Tile = Tile(41);
+    pub const SOUTH: Tile = Tile(42);
+    pub const WEST: Tile = Tile(43);
+    pub const NORTH: Tile = Tile(44);
+
+    pub const fn is_red(self) -> bool {
+        self.0 / 10 == 5
     }
 
-    #[inline]
-    #[must_use]
-    pub const fn as_u8(self) -> u8 {
-        self.0
-    }
-    #[inline]
-    #[must_use]
-    pub const fn as_usize(self) -> usize {
-        self.0 as usize
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn deaka(self) -> Self {
-        match self.0 {
-            tu8!(5mr) => t!(5m),
-            tu8!(5pr) => t!(5p),
-            tu8!(5sr) => t!(5s),
-            _ => self,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn akaize(self) -> Self {
-        match self.0 {
-            tu8!(5m) => t!(5mr),
-            tu8!(5p) => t!(5pr),
-            tu8!(5s) => t!(5sr),
-            _ => self,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_aka(self) -> bool {
-        matches_tu8!(self.0, 5mr | 5pr | 5sr)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_jihai(self) -> bool {
-        matches_tu8!(self.0, E | S | W | N | P | F | C)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_yaokyuu(self) -> bool {
-        matches_tu8!(
-            self.0,
-            1m | 9m | 1p | 9p | 1s | 9s | E | S | W | N | P | F | C
-        )
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_unknown(self) -> bool {
-        self.0 >= tu8!(?)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn next(self) -> Self {
-        if self.is_unknown() {
-            return self;
-        }
-        let tile = self.deaka();
-        let kind = tile.0 / 9;
-        let num = tile.0 % 9;
-
-        if kind < 3 {
-            Self(kind * 9 + (num + 1) % 9)
-        } else if num < 4 {
-            Self(3 * 9 + (num + 1) % 4)
+    /// The same tile with a red five counted as a plain one.
+    pub const fn to_black(self) -> Tile {
+        if self.is_red() {
+            Tile(self.0 % 10 * 10 + 5)
         } else {
-            Self(3 * 9 + 4 + (num - 4 + 1) % 3)
+            self
         }
     }
 
-    #[inline]
-    #[must_use]
-    pub const fn prev(self) -> Self {
-        if self.is_unknown() {
-            return self;
-        }
-        let tile = self.deaka();
-        let kind = tile.0 / 9;
-        let num = tile.0 % 9;
-        if kind < 3 {
-            Self(kind * 9 + (num + 9 - 1) % 9)
-        } else if num < 4 {
-            Self(3 * 9 + (num + 4 - 1) % 4)
-        } else {
-            Self(3 * 9 + 4 + (num - 4 + 3 - 1) % 3)
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn augment(self) -> Self {
-        if self.is_unknown() {
-            return self;
-        }
-        let tile = self.deaka();
-        let tid = tile.0;
-        let kind = tid / 9;
-        let ret = match kind {
-            0 => Self(tid + 9),
-            1 => Self(tid - 9),
-            _ => tile,
-        };
-        if self.is_aka() { ret.akaize() } else { ret }
+    /// `None` for a hidden tile.
+    pub fn to_tenhou(self) -> Option<th::Tile> {
+        th::Tile::from_u8(self.0).ok()
     }
 }
 
-/// Tenhou tile number -> mjai tile (`5mr`/`5pr`/`5sr` for 51/52/53).
 impl From<th::Tile> for Tile {
     fn from(tile: th::Tile) -> Self {
-        let id = tile.to_u8();
-        let n = match id {
-            51 => 34,
-            52 => 35,
-            53 => 36,
-            11..=47 => (id / 10 - 1) * 9 + id % 10 - 1,
-            _ => 37, // unknown
-        };
-        Self::try_from(n).expect("tile index is in range")
-    }
-}
-
-impl Tile {
-    /// The tenhou tile number, or `None` for the hidden tile `?`.
-    #[must_use]
-    pub fn to_tenhou(self) -> Option<th::Tile> {
-        let n = self.0;
-        let id = match n {
-            0..=26 => (n / 9 + 1) * 10 + n % 9 + 1,
-            27..=33 => 41 + (n - 27),
-            34 => 51,
-            35 => 52,
-            36 => 53,
-            _ => return None,
-        };
-        th::Tile::from_u8(id).ok()
-    }
-}
-
-impl Default for Tile {
-    fn default() -> Self {
-        t!(?)
-    }
-}
-
-impl TryFrom<u8> for Tile {
-    type Error = InvalidTile;
-
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        Self::try_from(v as usize)
-    }
-}
-
-impl TryFrom<usize> for Tile {
-    type Error = InvalidTile;
-
-    fn try_from(v: usize) -> Result<Self, Self::Error> {
-        if v >= MJAI_PAI_STRINGS_LEN {
-            Err(InvalidTile::Number(v))
-        } else {
-            // SAFETY: `v` has been proven to be in bound.
-            let tile = unsafe { Self::new_unchecked(v as u8) };
-            Ok(tile)
-        }
-    }
-}
-
-impl FromStr for Tile {
-    type Err = InvalidTile;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        MJAI_PAI_STRINGS_MAP
-            .get(s)
-            .copied()
-            .ok_or_else(|| InvalidTile::String(s.to_owned()))
-    }
-}
-
-impl fmt::Debug for Tile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self, f)
+        Tile(tile.to_u8())
     }
 }
 
 impl fmt::Display for Tile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // SAFETY: `Tile` is in-bound iff it is constructed safely.
-        let s = unsafe { MJAI_PAI_STRINGS.get_unchecked(self.0 as usize) };
-        f.write_str(s)
+        let letter = |names: &str, i: u8| names.as_bytes()[usize::from(i) - 1] as char;
+        match (self.0 / 10, self.0 % 10) {
+            (0, _) => f.write_str("?"),
+            (4, honor) => write!(f, "{}", letter(HONORS, honor)),
+            (5, suit) => write!(f, "5{}r", letter(SUITS, suit)),
+            (suit, rank) => write!(f, "{rank}{}", letter(SUITS, suit)),
+        }
     }
 }
 
-impl<'de> Deserialize<'de> for Tile {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let tile = String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)?;
-        Ok(tile)
+impl fmt::Debug for Tile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl FromStr for Tile {
+    type Err = UnknownTileName;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let place = |names: &str, c: u8| names.bytes().position(|x| x == c).map(|i| i as u8 + 1);
+        let code = match *name.as_bytes() {
+            [b'?'] => Some(0),
+            [honor] => place(HONORS, honor).map(|i| 40 + i),
+            [rank @ b'1'..=b'9', suit] => place(SUITS, suit).map(|i| 10 * i + (rank - b'0')),
+            [b'5', suit, b'r'] => place(SUITS, suit).map(|i| 50 + i),
+            _ => None,
+        };
+        code.map(Tile).ok_or_else(|| UnknownTileName(name.to_string()))
     }
 }
 
 impl Serialize for Tile {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
     }
 }
 
-impl fmt::Display for InvalidTile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("not a valid tile: ")?;
-        match self {
-            Self::Number(n) => fmt::Display::fmt(n, f),
-            Self::String(s) => write!(f, "not a valid tile: \"{s}\""),
-        }
-    }
-}
+impl<'de> Deserialize<'de> for Tile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Name;
+        impl de::Visitor<'_> for Name {
+            type Value = Tile;
 
-impl Error for InvalidTile {}
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an mjai tile name")
+            }
 
-/**
- * Added in mjai-reviewer
- */
-use std::cmp::Ordering;
-
-impl Tile {
-    const fn as_ord(self) -> impl Ord {
-        let id = self.0;
-        match id {
-            tu8!(5mr) => 4,
-            tu8!(5pr) => 14,
-            tu8!(5sr) => 24,
-            _ => {
-                let kind = id / 9;
-                let num = id % 9;
-                let ord_id = kind * 10 + num;
-                match ord_id {
-                    4..=8 | 14..=18 | 24..=28 => ord_id + 1,
-                    _ => ord_id,
-                }
+            fn visit_str<E: de::Error>(self, name: &str) -> Result<Tile, E> {
+                name.parse().map_err(E::custom)
             }
         }
+        deserializer.deserialize_str(Name)
     }
 }
-
-impl PartialOrd for Tile {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Tile {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.as_ord().cmp(&other.as_ord())
-    }
-}
-
-#[must_use]
-pub fn tile_set_eq(a: &[Tile], b: &[Tile], ignore_aka: bool) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let mut a_bits = 0_u64;
-    let mut b_bits = 0_u64;
-    for &t in a {
-        let id = if ignore_aka { t.deaka() } else { t }.as_u8();
-        a_bits |= 0b1 << id;
-    }
-    for &t in b {
-        let id = if ignore_aka { t.deaka() } else { t }.as_u8();
-        b_bits |= 0b1 << id;
-    }
-
-    a_bits == b_bits
-}
-
-// End
 
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
 
     #[test]
-    fn convert() {
-        "E".parse::<Tile>().unwrap();
-        "5mr".parse::<Tile>().unwrap();
-        "?".parse::<Tile>().unwrap();
-        Tile::try_from(0_u8).unwrap();
-        Tile::try_from(36_u8).unwrap();
-        Tile::try_from(37_u8).unwrap();
-
-        "".parse::<Tile>().unwrap_err();
-        "0s".parse::<Tile>().unwrap_err();
-        "!".parse::<Tile>().unwrap_err();
-        Tile::try_from(38_u8).unwrap_err();
-        Tile::try_from(u8::MAX).unwrap_err();
-    }
-
-    #[test]
-    fn tenhou_tile_mapping() {
-        for n in 0..37_u8 {
-            let tile = Tile::try_from(n).unwrap();
-            let t = tile.to_tenhou().unwrap();
-            assert_eq!(Tile::from(t), tile);
+    fn names_and_tenhou_numbers() {
+        for (number, name) in [(11, "1m"), (19, "9m"), (25, "5p"), (39, "9s"), (41, "E"), (44, "N"), (45, "P"), (46, "F"),
+                               (47, "C"), (51, "5mr"), (52, "5pr"), (53, "5sr")] {
+            let tile = Tile::from(th::Tile::from_u8(number).ok().unwrap());
+            assert_eq!(tile.to_string(), name);
         }
-        assert_eq!(Tile::from(th::Tile::from_u8(52).ok().unwrap()), t!(5pr));
-        assert_eq!(Tile::from(th::Tile::from_u8(47).ok().unwrap()), t!(C));
-        assert_eq!(Tile::from(th::Tile::default()), t!(?));
-        assert!(t!(?).to_tenhou().is_none());
+        let all: Vec<Tile> = (0..=u8::MAX).filter_map(|x| th::Tile::from_u8(x).ok()).map(Tile::from).collect();
+        assert_eq!(all.len(), 37);
+        for tile in all {
+            assert_eq!(tile.to_string().parse(), Ok(tile));
+            assert_eq!(Tile::from(tile.to_tenhou().unwrap()), tile);
+        }
+        assert_eq!("?".parse(), Ok(Tile::HIDDEN));
+        assert!(Tile::HIDDEN.to_tenhou().is_none());
     }
 
     #[test]
-    fn next_prev() {
-        MJAI_PAI_STRINGS.iter().take(37).for_each(|&s| {
-            let tile: Tile = s.parse().unwrap();
-            assert_eq!(tile.prev().next(), tile.deaka());
-            assert_eq!(tile.next().prev(), tile.deaka());
-        });
+    fn red_fives() {
+        let tile = |name: &str| name.parse::<Tile>().unwrap();
+        for (red, black) in [("5mr", "5m"), ("5pr", "5p"), ("5sr", "5s")] {
+            assert!(tile(red).is_red() && !tile(black).is_red());
+            assert_eq!(tile(red).to_black(), tile(black));
+        }
+        assert_eq!(tile("C").to_black(), tile("C"));
+        assert_eq!(Tile::HIDDEN.to_black(), Tile::HIDDEN);
+    }
+
+    #[test]
+    fn json_and_bad_names() {
+        let tiles: Vec<Tile> = serde_json::from_str(r#"["5sr","?","P"]"#).unwrap();
+        assert_eq!(serde_json::to_string(&tiles).unwrap(), r#"["5sr","?","P"]"#);
+        for bad in ["", "0m", "10m", "1z", "4mr", "5mr ", "e", "X", "\u{4e2d}"] {
+            assert!(bad.parse::<Tile>().is_err(), "{bad}");
+        }
+        assert!(serde_json::from_str::<Tile>("5").is_err());
     }
 }

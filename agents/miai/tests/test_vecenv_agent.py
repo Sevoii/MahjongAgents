@@ -39,7 +39,10 @@ def norm_move(mv: dict) -> tuple:
 def test_resolve_weights():
     assert resolve_weights(None) == (DEFAULT_WEIGHTS, "B")
     assert resolve_weights("4p-H")[0].name == "riichi-4p-H-2612.safetensors" and resolve_weights("4p-H")[1] == "H"
-    assert resolve_weights("x.safetensors") == ("x.safetensors", "B")
+    hard = PACKAGE_DIR / "weights" / "riichi-4p-H-2612.safetensors"
+    assert resolve_weights(str(hard)) == (str(hard), "H")             # a path: the bot follows the file's release
+    with pytest.raises(FileNotFoundError):
+        resolve_weights("x.safetensors")
 
 
 def _legal(entries):

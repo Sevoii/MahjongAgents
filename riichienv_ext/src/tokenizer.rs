@@ -987,8 +987,8 @@ impl Tokenizer {
         if ty != EV_START_GAME && ty != EV_START_KYOKU && ty != EV_END_GAME && !self.r.active {
             return err(format!("event {idx} (type {ty}) outside a round"));
         }
-        // the robbable-kan context lives until the next non-hora event
-        if ty != EV_HORA {
+        // the robbable-kan context lives until the next event other than a hora or the indicator of an earlier kan
+        if ty != EV_HORA && ty != EV_DORA {
             self.r.kan_ctx = None;
         }
         // an unexecuted decision of ours (anything but a pass / agari) must not survive these events

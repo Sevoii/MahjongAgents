@@ -1,6 +1,6 @@
 from riichienv import Action, ActionType, Meld, MeldType, Phase
 
-from ..helper import helper_setup_env
+from ..helper import helper_setup_env, loose_hand
 
 
 class TestPao:
@@ -14,9 +14,9 @@ class TestPao:
             oya=0,
             hands=[
                 [132, 133, 0, 1, 2, 4, 5],
-                [134] + [0] * 12,  # P1 has 134
-                [0] * 13,
-                [0] * 13,
+                [134] + loose_hand(1, 12),  # P1 has 134
+                loose_hand(2),
+                loose_hand(3),
             ],
             melds=[
                 [
@@ -81,10 +81,10 @@ class TestPao:
         # Index 54: P2 Turn 1.
         # Index 55: P3 Turn 1.
         # Index 56: P0 Turn 2.
-        wall = [0] * 200
-        wall[54] = 101
-        wall[55] = 102
-        wall[56] = 103
+        wall = list(range(136))
+        for at, tile in ((54, 101), (55, 102), (56, 103)):
+            other = wall.index(tile)
+            wall[at], wall[other] = tile, wall[at]
 
         env = helper_setup_env(
             seed=42,

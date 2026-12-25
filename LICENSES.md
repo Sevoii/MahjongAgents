@@ -16,3 +16,4 @@ so here and in the package's README. Model weights and third-party engine binari
 | `agents/pxr/` (incl. `pxr_rs/`) | MIT (pxr-mahjong and yamawake code, Shintaro Minami; our adapter; `THIRD_PARTY_NOTICES.md`) | CC BY-NC 4.0, not distributed | [ShintaroMinami/pxr-mahjong](https://github.com/ShintaroMinami/pxr-mahjong), [yamawake-mahjong-arena](https://github.com/ShintaroMinami/yamawake-mahjong-arena) |
 | `riichilab/` | MIT | none | ours |
 | `simulation/` | MIT | none | ours |
+| `converters/` (incl. `mjlog2json/`) | MIT, except `mjlog2json/src/mjai_format/conv.rs`: Apache-2.0 (`mjlog2json/LICENSE-APACHE`) | none | ours; [tsubakisakura/mjlog2json](https://github.com/tsubakisakura/mjlog2json); `convlog` of [Equim-chan/mjai-reviewer](https://github.com/Equim-chan/mjai-reviewer) |

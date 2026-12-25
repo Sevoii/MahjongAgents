@@ -4,7 +4,6 @@
 //! point string rebuilt from the payers' deltas (see [`point_score`]).
 
 use crate::mjai_format::{Event, Tile};
-use crate::tu8;
 use crate::tenhou_format::model::{
     Agari, Direction, ExtraRyuukyokuReason, IncomingTile, OutgoingTile, Round, RoundPlayer, RoundResult, RoundSettings, Rule, TenhouJson,
     Tile as TenhouTile,
@@ -76,9 +75,9 @@ fn ryukyoku_reason(reason: Option<&str>) -> (ExtraRyuukyokuReason, bool) {
         "exhaustivedraw" => (ExtraRyuukyokuReason::Ryuukyoku, true),
         "nagashimangan" => (ExtraRyuukyokuReason::NagashiMangan, true),
         "kyushukyuhai" | "kyuushukyuuhai" => (ExtraRyuukyokuReason::KyuusyuKyuuhai, false),
-        "suufonrenda" | "sufonrenda" => (ExtraRyuukyokuReason::SuufuuRenda, false),
+        "suufonrenda" | "sufonrenda" | "sufuurenta" | "suufuurenda" => (ExtraRyuukyokuReason::SuufuuRenda, false),
         "suuchariichi" | "sucharichi" => (ExtraRyuukyokuReason::SuuchaRiichi, false),
-        "suukansanra" | "sukansanra" => (ExtraRyuukyokuReason::SuukanSanra, false),
+        "suukansanra" | "sukansanra" | "suukansansen" => (ExtraRyuukyokuReason::SuukanSanra, false),
         "sanchaho" | "sanchahou" => (ExtraRyuukyokuReason::SanchaHoura, false),
         _ => (ExtraRyuukyokuReason::Ryuukyoku, true),
     }
@@ -88,20 +87,33 @@ fn ryukyoku_reason(reason: Option<&str>) -> (ExtraRyuukyokuReason, bool) {
 ///
 /// Ron is the discarder's loss, tsumo the payments of the other three. Honba is taken off the
 /// payments; with several ron winners only the first (head-bump) winner is paid honba.
-fn point_score(oya: u8, honba: u8, actor: u8, target: u8, deltas: &[i32; 4], first_winner: bool) -> Score {
+///
+/// Also returns who was liable for a yakuman (pao; the winner when nobody was): on ron a third player who pays, on tsumo
+/// the one who pays more than their share.
+fn point_score(oya: u8, honba: u8, actor: u8, target: u8, deltas: &[i32; 4], first_winner: bool) -> (Score, u8) {
     let honba = i32::from(honba);
+    let paid = |s: u8| (-deltas[s as usize]).max(0);
     if actor != target {
         let bonus = if first_winner { honba * 300 } else { 0 };
-        return Score::Ron(-deltas[target as usize] - bonus);
+        let pao = (0..4).find(|&s| s != actor && s != target && paid(s) > 0);
+        return (Score::Ron(paid(target) + pao.map_or(0, paid) - bonus), pao.unwrap_or(actor));
+    }
+    let net = (0..4).filter(|&s| s != actor).map(paid).sum::<i32>() - honba * 300;
+    let ko_share = |s: u8| if s == oya { net / 2 } else if actor == oya { net / 3 } else { net / 4 };
+    let liable = (0..4).filter(|&s| s != actor).max_by_key(|&s| paid(s) - ko_share(s)).unwrap_or(actor);
+    if net >= 32000 && paid(liable) - honba * 100 > ko_share(liable) {
+        let score = if actor == oya { Score::OyaTsumo(net / 3) } else { Score::KoTsumo(net / 4, net / 2) };
+        return (score, liable);
     }
     let pay = |s: u8| -deltas[s as usize] - honba * 100;
     let payers = (0..4).filter(|&s| s != actor);
-    if actor == oya {
+    let score = if actor == oya {
         Score::OyaTsumo(payers.map(pay).max().unwrap_or(0))
     } else {
         let ko = payers.filter(|&s| s != oya).map(pay).min().unwrap_or(0);
         Score::KoTsumo(ko, pay(oya))
-    }
+    };
+    (score, actor)
 }
 
 struct KyokuBuilder {
@@ -111,7 +123,7 @@ struct KyokuBuilder {
     players: [RoundPlayer; 4],
     result: Option<RoundResult>,
     reach_pending: [bool; 4],
-    /// Per actor: (deaka'd called tile, direction) of every pon, to find the direction of a later kakan.
+    /// Per actor: (called tile, red five as plain, direction) of every pon, to find the direction of a later kakan.
     pon_calls: [Vec<(Tile, Direction)>; 4],
 }
 
@@ -120,11 +132,11 @@ impl KyokuBuilder {
         let Event::StartKyoku { bakaze, dora_marker, kyoku, honba, kyotaku, oya, scores, tehais } = event else {
             unreachable!("KyokuBuilder::new takes a start_kyoku event");
         };
-        let wind = match bakaze.as_u8() {
-            tu8!(E) => 0,
-            tu8!(S) => 1,
-            tu8!(W) => 2,
-            tu8!(N) => 3,
+        let wind = match *bakaze {
+            Tile::EAST => 0,
+            Tile::SOUTH => 1,
+            Tile::WEST => 2,
+            Tile::NORTH => 3,
             _ => return Err(ToTenhouError::InvalidBakaze(*bakaze)),
         };
         if !(1..=4).contains(kyoku) {
@@ -158,7 +170,13 @@ impl KyokuBuilder {
         })
     }
 
-    fn finish(self) -> Result<Round> {
+    fn finish(mut self) -> Result<Round> {
+        for p in &mut self.players {
+            // no discard after the last daiminkan (a win on the rinshan tile): Tenhou writes no 0 then
+            while p.outgoing.last() == Some(&OutgoingTile::Dummy) {
+                p.outgoing.pop();
+            }
+        }
         let result = self.result.ok_or(ToTenhouError::NoResult(self.round))?;
         Ok(Round { settings: self.settings, players: self.players.into(), result })
     }
@@ -196,7 +214,7 @@ impl KyokuBuilder {
                     _ => (c0, c1, p),
                 };
                 self.players[a].incoming.push(IncomingTile::Pon { combination, dir });
-                self.pon_calls[a].push((pai.deaka(), dir));
+                self.pon_calls[a].push((pai.to_black(), dir));
             }
             Event::Daiminkan { actor, target, pai, consumed } => {
                 let a = seat(*actor)?;
@@ -213,14 +231,14 @@ impl KyokuBuilder {
             }
             Event::Ankan { actor, consumed } => {
                 // The tenhou string is the three black tiles and then the (possibly red) fourth.
-                let tile = consumed.iter().copied().find(|t| t.is_aka()).unwrap_or(consumed[3]);
+                let tile = consumed.iter().copied().find(|t| t.is_red()).unwrap_or(consumed[3]);
                 self.players[seat(*actor)?].outgoing.push(OutgoingTile::Ankan(tenhou_tile(tile)?));
             }
             Event::Kakan { actor, pai, consumed } => {
                 let a = seat(*actor)?;
                 let dir = self.pon_calls[a]
                     .iter()
-                    .find(|(p, _)| *p == pai.deaka())
+                    .find(|(p, _)| *p == pai.to_black())
                     .map(|&(_, dir)| dir)
                     .ok_or(ToTenhouError::NoMatchingPon { actor: *actor, pai: *pai })?;
                 let combination = (tenhou_tile(consumed[0])?, tenhou_tile(consumed[1])?, tenhou_tile(consumed[2])?);
@@ -235,12 +253,12 @@ impl KyokuBuilder {
                     self.result = Some(RoundResult::Agari { agari_vec: vec![] });
                 }
                 let Some(RoundResult::Agari { agari_vec }) = &mut self.result else { unreachable!() };
-                let score = point_score(self.oya, self.settings.honba, *actor, *target, &deltas, agari_vec.is_empty());
+                let (score, pao_who) = point_score(self.oya, self.settings.honba, *actor, *target, &deltas, agari_vec.is_empty());
                 agari_vec.push(Agari {
                     delta_points: deltas.to_vec(),
                     who: *actor,
                     from_who: *target,
-                    pao_who: *actor, // pao == who means no pao
+                    pao_who,
                     ranked_score: RankedScore { rank: None, score },
                     yaku: vec![],
                 });
@@ -282,7 +300,11 @@ pub fn mjai_to_tenhou(events: &[Event], east_only: Option<bool>) -> Result<Tenho
                 aka_flag = *a;
             }
             Event::EndGame | Event::None => {}
-            Event::StartKyoku { .. } => current = Some(KyokuBuilder::new(event)?),
+            Event::StartKyoku { .. } => {
+                if let Some(kyoku) = current.replace(KyokuBuilder::new(event)?) {
+                    rounds.push(kyoku.finish()?); // no end_kyoku in between
+                }
+            }
             Event::EndKyoku => {
                 let kyoku = current.take().ok_or_else(|| ToTenhouError::EventOutsideKyoku(event.clone()))?;
                 rounds.push(kyoku.finish()?);
@@ -291,11 +313,16 @@ pub fn mjai_to_tenhou(events: &[Event], east_only: Option<bool>) -> Result<Tenho
         }
     }
 
+    // A log that stops without end_kyoku: the round counts if it has its result, else this is an error.
+    if let Some(kyoku) = current {
+        rounds.push(kyoku.finish()?);
+    }
+
     let east = east_only.unwrap_or(kyoku_first == 4);
     Ok(TenhouJson {
         rounds,
         rule: Rule {
-            disp: if east { "般東喰赤" } else { "般南喰赤" }.to_string(),
+            disp: format!("般{}喰{}", if east { "東" } else { "南" }, if aka_flag { "赤" } else { "" }),
             aka51: aka_flag,
             aka52: aka_flag,
             aka53: aka_flag,
@@ -316,36 +343,58 @@ mod tests {
     #[test]
     fn ron_with_honba() {
         // 2 honba: the discarder pays 3900 + 600
-        let s = point_score(0, 2, 1, 2, &d([0, 4500, -4500, 0]), true);
+        let s = point_score(0, 2, 1, 2, &d([0, 4500, -4500, 0]), true).0;
         assert_eq!(s.to_string(), "3900点");
-        assert_eq!(point_score(0, 0, 3, 0, &d([-8000, 0, 0, 8000]), true).to_string(), "8000点");
+        assert_eq!(point_score(0, 0, 3, 0, &d([-8000, 0, 0, 8000]), true).0.to_string(), "8000点");
     }
 
     #[test]
     fn ko_tsumo() {
         // ko 1000-2000, 1 honba: payers lose 1100 / 1100 / 2100
-        let s = point_score(0, 1, 2, 2, &d([-2100, -1100, 4300, -1100]), true);
+        let s = point_score(0, 1, 2, 2, &d([-2100, -1100, 4300, -1100]), true).0;
         assert_eq!(s.to_string(), "1000-2000点");
     }
 
     #[test]
     fn oya_tsumo() {
         // oya 2000 all, 3 honba: payers lose 2300 each
-        let s = point_score(1, 3, 1, 1, &d([-2300, 6900, -2300, -2300]), true);
+        let s = point_score(1, 3, 1, 1, &d([-2300, 6900, -2300, -2300]), true).0;
         assert_eq!(s.to_string(), "2000点∀");
     }
 
     #[test]
     fn double_ron_only_first_winner_gets_honba() {
         // oya 0 discards... winners 1 and 2 ron seat 3, 1 honba
-        let first = point_score(0, 1, 1, 3, &d([0, 5300, 0, -5300]), true);
-        let second = point_score(0, 1, 2, 3, &d([0, 0, 2000, -2000]), false);
+        let first = point_score(0, 1, 1, 3, &d([0, 5300, 0, -5300]), true).0;
+        let second = point_score(0, 1, 2, 3, &d([0, 0, 2000, -2000]), false).0;
         assert_eq!(first.to_string(), "5000点");
         assert_eq!(second.to_string(), "2000点");
     }
 
     #[test]
+    fn pao() {
+        // seat 2 (not the dealer) wins a yakuman, seat 3 is liable; 1 honba
+        let (s, who) = point_score(0, 1, 2, 2, &d([0, 0, 32300, -32300]), true);
+        assert_eq!((s.to_string().as_str(), who), ("8000-16000点", 3));
+        // the dealer is liable
+        let (s, who) = point_score(0, 0, 2, 2, &d([-32000, 0, 32000, 0]), true);
+        assert_eq!((s.to_string().as_str(), who), ("8000-16000点", 0));
+        // the dealer wins
+        let (s, who) = point_score(1, 0, 1, 1, &d([0, 48000, -48000, 0]), true);
+        assert_eq!((s.to_string().as_str(), who), ("16000点∀", 2));
+        // ron: the discarder (0) and the liable player (3) pay half each, the honba is the latter's
+        let (s, who) = point_score(1, 1, 2, 0, &d([-16000, 0, 32300, -16300]), true);
+        assert_eq!((s.to_string().as_str(), who), ("32000点", 3));
+        // plain wins have none
+        assert_eq!(point_score(0, 1, 2, 2, &d([-16100, -8100, 32300, -8100]), true).1, 2);
+        assert_eq!(point_score(1, 0, 1, 1, &d([-16000, 48000, -16000, -16000]), true).1, 1);
+        assert_eq!(point_score(0, 0, 3, 0, &d([-8000, 0, 0, 8000]), true).1, 3);
+    }
+
+    #[test]
     fn ryukyoku_names() {
+        assert_eq!(ryukyoku_reason(Some("sufuurenta")).0, ExtraRyuukyokuReason::SuufuuRenda);
+        assert_eq!(ryukyoku_reason(Some("suukansansen")).0, ExtraRyuukyokuReason::SuukanSanra);
         assert_eq!(ryukyoku_reason(None), (ExtraRyuukyokuReason::Ryuukyoku, true));
         assert_eq!(ryukyoku_reason(Some("kyushukyuhai")), (ExtraRyuukyokuReason::KyuusyuKyuuhai, false));
         assert_eq!(ryukyoku_reason(Some("Kyushu-Kyuhai")), (ExtraRyuukyokuReason::KyuusyuKyuuhai, false));

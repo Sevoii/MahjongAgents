@@ -294,7 +294,7 @@ pub fn build_output(tk: &Tokenizer, o: &OutOpts) -> Output {
             continue;
         }
         let np = if truncated { pos - start + 1 } else { pos };
-        out.dec_pos.push(np as u16);
+        out.dec_pos.push(u16::try_from(np).expect("a decision beyond token 65,535"));
         let tgt = if ident || d.target > 36 { d.target } else { aug_tile(d.target, &p, rot) };
         out.dec_target.push(tgt);
         out.dec_mask.push(if ident { d.mask } else { aug_mask(d.mask, &p, rot) });

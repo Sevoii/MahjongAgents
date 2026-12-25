@@ -31,6 +31,7 @@ pub struct PollIn<'a> {
     pub res_game: &'a [i32],
     pub res_seat: &'a [u8],
     pub res_outcome: &'a [u8],
+    pub res_kan_tile: &'a [i16],
     pub events: Vec<EventRow>,
     pub ev_off: &'a [i64],
     pub ky: Vec<KyokuRow>,
@@ -46,7 +47,8 @@ pub struct PollIn<'a> {
 #[derive(Clone, Copy, Debug)]
 struct Held {
     action: u8,
-    mask: u64,
+    /// None: no decision was asked (the kan of an exact answer), only the token is pushed
+    mask: Option<u64>,
     ks: bool,
 }
 
@@ -62,26 +64,35 @@ pub struct Live {
     last: Vec<(usize, u8, u64, bool)>,
 }
 
-fn fresh(aux: bool, rule_flags: u16, format: Format, omniscient: bool) -> Game {
+fn fresh(aux: bool, rule_flags: u16, format: Format, omniscient: bool, tonpuusen: bool) -> Game {
     let mut tk: Vec<Tokenizer> = (0..4u8)
-        .map(|s| Tokenizer::new(Config { view: View::Player(s), aux, rule_flags, format, tonpuusen: false }))
+        .map(|s| Tokenizer::new(Config { view: View::Player(s), aux, rule_flags, format, tonpuusen }))
         .collect();
     // the omniscient view uses the same format as the player views
     if omniscient {
-        tk.push(Tokenizer::new(Config { view: View::Omni, aux: false, rule_flags, format, tonpuusen: false }));
+        tk.push(Tokenizer::new(Config { view: View::Omni, aux: false, rule_flags, format, tonpuusen }));
     }
     Game { tk, held: Default::default(), tent: Default::default() }
 }
 
 impl Live {
     pub fn new(n_games: usize, aux: bool, rule_flags: u16) -> Self {
-        Self::with_format(n_games, aux, rule_flags, Format::Game, true)
+        Self::with_format(n_games, aux, rule_flags, Format::Game, true, false)
     }
 
     /// `format` applies to all views, the omniscient one included (round format: absolute seats, `round_format_plan.md` §14).
     /// Without `omniscient` that view is not kept (a fifth of the work of `observe`).
-    pub fn with_format(n_games: usize, aux: bool, rule_flags: u16, format: Format, omniscient: bool) -> Self {
-        Live { games: (0..n_games).map(|_| fresh(aux, rule_flags, format, omniscient)).collect(), last: vec![] }
+    /// `tonpuusen`: the games are East-only (round format).
+    pub fn with_format(
+        n_games: usize,
+        aux: bool,
+        rule_flags: u16,
+        format: Format,
+        omniscient: bool,
+        tonpuusen: bool,
+    ) -> Self {
+        let game = |_| fresh(aux, rule_flags, format, omniscient, tonpuusen);
+        Live { games: (0..n_games).map(game).collect(), last: vec![] }
     }
 
     pub fn n_games(&self) -> usize {
@@ -102,7 +113,7 @@ impl Live {
     fn push_all(g: &mut Game, h: &Held, seat: u8) -> Result<(), TokError> {
         let mut a = ActionIn::new(seat, h.action);
         a.kan_select = h.ks;
-        a.mask = Some(h.mask);
+        a.mask = h.mask;
         for tk in g.tk.iter_mut() {
             tk.push_action(&a)?;
         }
@@ -130,9 +141,14 @@ impl Live {
                 continue;
             }
             let s = p.res_seat[i];
-            let held = std::mem::take(&mut self.games[g].held[s as usize]);
+            let mut held = std::mem::take(&mut self.games[g].held[s as usize]);
             if p.res_outcome[i] == OUT_PREEMPTED {
                 continue;
+            }
+            // a kan answered exactly has no kan-select row: its token comes from the resolution
+            let tile = p.res_kan_tile[i];
+            if tile >= 0 && held.last().is_some_and(|h| !h.ks && h.action == 42) {
+                held.push(Held { action: tile as u8, mask: None, ks: true });
             }
             for h in &held {
                 Self::push_all(&mut self.games[g], h, s).map_err(|e| TokError(format!("game {g} seat {s}: {e}")))?;
@@ -182,7 +198,7 @@ impl Live {
                     .ok_or_else(|| TokError(format!("kan-select row of game {g} seat {s} without a held kan")))?;
                 let mut t = game.tk[s as usize].clone();
                 let mut a = ActionIn::new(s, 42);
-                a.mask = Some(kan.mask);
+                a.mask = kan.mask;
                 t.push_action(&a)?;
                 pos.push(t.n_tokens() as i32 - 1);
                 game.tent[s as usize] = Some(t);
@@ -202,7 +218,7 @@ impl Live {
             if !(0..=45).contains(&a) {
                 return Err(TokError(format!("bad action {a}")));
             }
-            self.games[g].held[s as usize].push(Held { action: a as u8, mask, ks });
+            self.games[g].held[s as usize].push(Held { action: a as u8, mask: Some(mask), ks });
         }
         Ok(())
     }

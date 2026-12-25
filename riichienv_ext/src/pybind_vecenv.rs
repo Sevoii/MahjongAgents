@@ -41,6 +41,30 @@ fn extract_rule(o: Option<&Bound<'_, PyAny>>) -> PyResult<GameRule> {
             _ => Err(PyValueError::new_err(format!("unknown rule preset {s:?}"))),
         };
     }
+    const FIELDS: [&str; 14] = [
+        "allows_ron_on_ankan_for_kokushi_musou",
+        "is_kokushi_musou_13machi_double",
+        "is_suuankou_tanki_double",
+        "is_junsei_chuurenpoutou_double",
+        "is_daisuushii_double",
+        "yakuman_pao_is_liability_only",
+        "sanchaho_is_draw",
+        "kuikae_forbidden",
+        "dealer_first_discard_is_tedashi",
+        "heavenly_hand_picks_best_win_tile",
+        "stable_wall",
+        "chankan_precedes_pending_kan_dora",
+        "kita_ron_precedes_pending_kan_dora",
+        "kita_after_fourth_kan_aborts",
+    ];
+    if let Ok(d) = o.cast::<PyDict>() {
+        for k in d.keys() {
+            let k: String = k.extract()?;
+            if k != "seed_mode" && !FIELDS.contains(&k.as_str()) {
+                return Err(PyValueError::new_err(format!("unknown GameRule field {k:?}")));
+            }
+        }
+    }
     let mut r = GameRule::default_tenhou();
     let get = |name: &str| -> PyResult<Option<bool>> {
         if let Ok(d) = o.cast::<PyDict>() {
@@ -66,6 +90,9 @@ fn extract_rule(o: Option<&Bound<'_, PyAny>>) -> PyResult<GameRule> {
     field!(dealer_first_discard_is_tedashi);
     field!(heavenly_hand_picks_best_win_tile);
     field!(stable_wall);
+    field!(chankan_precedes_pending_kan_dora);
+    field!(kita_ron_precedes_pending_kan_dora);
+    field!(kita_after_fourth_kan_aborts);
     Ok(r)
 }
 
@@ -257,11 +284,11 @@ impl PyVecEnv {
         py.detach(|| self.inner.step_exact(&a, e.as_deref())).map_err(to_py_err)
     }
 
-    /// Uniformly random legal answers for the last poll's decisions (int16 array).
+    /// Uniformly random legal answers for the last poll's decisions (int16 array). Call between `poll` and `step`.
     #[pyo3(signature = (seed=None))]
-    fn random_actions<'py>(&mut self, py: Python<'py>, seed: Option<u64>) -> Bound<'py, PyArray1<i16>> {
-        let a = py.detach(|| self.inner.random_actions(seed));
-        PyArray1::from_vec(py, a)
+    fn random_actions<'py>(&mut self, py: Python<'py>, seed: Option<u64>) -> PyResult<Bound<'py, PyArray1<i16>>> {
+        let a = py.detach(|| self.inner.random_actions(seed)).map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, a))
     }
 
     /// Start slot `i` over with `seed` (does not consume the schedule). Call before `poll`.

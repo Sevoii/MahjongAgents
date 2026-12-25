@@ -214,7 +214,7 @@ fn drive_vecenv_recording(seed: u64, rng_seed: u64) -> (Vec<Window>, Vec<String>
             final_scores = p.final_scores[0];
             break;
         }
-        let a = env.random_actions(Some(rng_seed ^ k.wrapping_mul(0x9e3779b97f4a7c15)));
+        let a = env.random_actions(Some(rng_seed ^ k.wrapping_mul(0x9e3779b97f4a7c15))).unwrap();
         k += 1;
         for (i, &x) in a.iter().enumerate() {
             let seat = p.dec_seat[i];
@@ -380,7 +380,7 @@ fn run_random(n: usize, games: usize, threads: usize, check_streams: bool) -> Ru
             break;
         }
         stats.decisions += p.n_decisions();
-        let a = env.random_actions(Some(7 + k));
+        let a = env.random_actions(Some(7 + k)).unwrap();
         k += 1;
         env.step(&a).unwrap();
     }
@@ -421,7 +421,7 @@ fn schedule_exhaustion_and_reset_game() {
     let mut k = 0;
     let mut p = p;
     while !p.all_done {
-        let a = env.random_actions(Some(k));
+        let a = env.random_actions(Some(k)).unwrap();
         k += 1;
         env.step(&a).unwrap();
         p = env.poll(false).unwrap();
@@ -432,7 +432,7 @@ fn schedule_exhaustion_and_reset_game() {
     assert!(p.active[2] && p.new_game[2] && !p.all_done);
     assert_eq!(p.game_id[2], -1);
     // an unpolled step is refused
-    let a = env.random_actions(None);
+    let a = env.random_actions(None).unwrap();
     env.step(&a).unwrap();
     assert!(env.step(&[]).is_err());
 }

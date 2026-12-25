@@ -788,3 +788,39 @@ def test_non_finite_behaviour_log_probs_raise(round_export):
     runner = SelfPlayRunner(default_env_factory(threads=2), learner, slots=2, seed=3)
     with pytest.raises(FloatingPointError):
         runner.run(n_games=1)
+
+
+def test_exactly_answered_kans_record_their_tile():
+    """An agent that answers a kan by legal-list index gets no kan-select row from the engine; the runner records one, so
+    that the game tokenizes and matches the engine's own log."""
+    kans = []
+
+    class Kans(PollRandomAgent):
+        def act(self, poll):
+            out = super().act(poll)
+            self.exact = np.full(len(out), -1, np.int32)
+            for i in np.flatnonzero(~poll["kan_select"].astype(bool)):
+                lo, hi = poll["leg_offsets"][i:i + 2]
+                hit = np.flatnonzero(poll["leg_idx"][lo:hi] == 42)
+                if len(hit) and out[i] >= 0:
+                    out[i], self.exact[i] = 42, hit[-1]
+                    kans.append(len(hit))
+            return out
+
+    class Learner(PollRandomAgent):
+        needs_omniscient = True
+
+        def act(self, poll):
+            out, n = super().act(poll), int(poll["n_decisions"])
+            z = np.zeros(n, np.float32)
+            self.behaviour = {"logp_heads": np.zeros((n, 5), np.float32), "used": np.zeros((n, 5), bool), "logp": z,
+                              "entropy": z, "forced": np.zeros(n, bool), "version": np.zeros(n, np.int32)}
+            return out
+
+    runner = SelfPlayRunner(default_env_factory(threads=2), Learner(7), {"kans": Kans(3)}, slots=16, seed=5,
+                            mixture={"learner": 0.4, "kans": 0.6})
+    recs = runner.run(n_games=32)
+    assert len(kans) > 20
+    for r in recs:
+        for seat in range(4):
+            tokenize_record(r, seat)          # raises if a kan has no tile choice

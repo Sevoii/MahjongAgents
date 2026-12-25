@@ -5,25 +5,21 @@ Copies the main index (same shards, splits and exclusions), keeps only games wit
 `seat_mask` column (bit i = seat i qualifies). Dan codes: 16 7-dan, 17 8-dan, 18 9-dan, 19 10-dan, 20 Tenhou-i.
 
 Usage:
-    .venv/Scripts/python.exe scripts/build_dan_index.py --min-dan 19 --out data/index_10d
+    python training/model_s/scripts/build_dan_index.py --min-dan 19 --out data/index_10d
 """
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from mjtrain_model_s.data.index import load_index, save_index, shards_root  # noqa: E402
+from mjtrain_model_s.data.index import DATA_ROOT, load_index, save_index, shards_root
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--index", default=str(ROOT / "data" / "index" / "games.npz"))
+    ap.add_argument("--index", default=str(DATA_ROOT / "index" / "games.npz"))
     ap.add_argument("--min-dan", type=int, required=True)
     ap.add_argument("--out", required=True, help="output index dir")
     args = ap.parse_args(argv)

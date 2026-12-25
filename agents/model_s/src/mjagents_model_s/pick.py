@@ -78,19 +78,26 @@ def pick_round(out, d, temperature=1.0, greedy=True, with_logp=False):
     a_disc = torch.where(red_ok & (~norm_ok | bit), 34 + kc, disc)
     action = torch.where(ks, kan, torch.where(is_resp, tb["flat_resp"][resp],
                                               torch.where(tc != 0, tb["flat_turn"][tc], a_disc)))
+    # a row whose deciding head has no finite maximum (NaN / inf logits) comes back as NaN: `unpack` raises
+    top = [h.amax(-1).float() for h in heads]
+    ok = torch.isfinite(torch.where(ks, top[3], torch.where(is_resp, top[2], torch.where(ta, top[0], top[1])))) & \
+        (~is_turn | (tc != 0) | torch.isfinite(top[1]))
+    action = torch.where(ok, action.float(), torch.nan)
     if not with_logp:
-        return action.float()[:, None]
+        return action[:, None]
     used_disc = is_turn & (tc == 0)
     used_copy = used_disc & red_ok & norm_ok
     choice = torch.stack([turn, disc, bit.long(), resp, kan], 1)
     used = torch.stack([ta, used_disc, used_copy, is_resp, ks], 1)
     lp, ent = H.logprobs_of_choices(out, choice, used, (is_turn, is_resp, ks, ta), temperature)
-    return torch.cat([action.float()[:, None], lp, used.float(), ent[:, None]], 1)
+    return torch.cat([action[:, None], lp, used.float(), ent[:, None]], 1)
 
 
 def unpack(res, with_logp):
     """Host copy of ``pick_round``'s result -> (actions int16 [N], logp_heads [N,5], used [N,5], entropy [N])."""
     res = res.numpy() if isinstance(res, torch.Tensor) else res
+    if np.isnan(res[:, 0]).any():
+        raise RuntimeError("model_s: the network returned non-finite outputs")
     act = res[:, 0].astype(np.int16)
     if not with_logp:
         return act, None, None, None

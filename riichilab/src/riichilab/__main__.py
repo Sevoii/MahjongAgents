@@ -8,11 +8,10 @@ read too (never committed).
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 
-from mjagents.registry import SEAT_GROUP, available, load_seat_bot
+from mjagents.registry import SEAT_GROUP, available, load_seat_bot, parse_option
 
 from .client import URLS, RiichiLabClient, RiichiLabError
 
@@ -20,7 +19,7 @@ from .client import URLS, RiichiLabClient, RiichiLabError
 def _load_dotenv(path: Path = Path(".env")) -> None:
     if not path.is_file():
         return
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             k, _, v = line.partition("=")
@@ -41,14 +40,10 @@ def main(argv=None) -> None:
         for k, v in sorted(available(SEAT_GROUP).items()):
             print(f"{k:20s} {v}")
         return
-    cfg = {}
-    for kv in a.bot_arg:
-        k, _, v = kv.partition("=")
-        try:
-            v = json.loads(v)
-        except ValueError:
-            pass
-        cfg[k] = v
+    try:
+        cfg = dict(map(parse_option, a.bot_arg))
+    except ValueError as e:
+        ap.error(str(e))
     bot = load_seat_bot(a.bot, **cfg)
     if a.local:
         local = getattr(__import__(type(bot).__module__, fromlist=["test_local"]), "test_local", None)

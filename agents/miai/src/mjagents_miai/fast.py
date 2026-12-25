@@ -321,13 +321,13 @@ class FastMikiri:
         # with the workspace it was captured with. On torch's shared default capture stream that workspace can live in
         # another library's graph pool (e.g. a Model S graph captured earlier in the process) and be freed under us.
         if getattr(self, "_stream", None) is None:
-            self._stream = torch.cuda.Stream()
+            self._stream = torch.cuda.Stream(self.dev)
         s = self._stream
-        s.wait_stream(torch.cuda.current_stream())
+        s.wait_stream(torch.cuda.current_stream(self.dev))
         with torch.cuda.stream(s), torch.no_grad(), _tf32(self.precision == "tf32"):
             for _ in range(2):
                 self._forward(cells, idx, reset, mask, Nb)
-        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.current_stream(self.dev).wait_stream(s)
         graph = torch.cuda.CUDAGraph()
         if self._pool is None:
             self._pool = torch.cuda.graph_pool_handle()

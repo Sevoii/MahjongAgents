@@ -651,6 +651,8 @@ impl<'a, B: Board> View<'a, B> {
             player_wind: 27 + self.wind,
             round_wind: 27 + self.round,
             dora_indicators: st.doras().iter().map(|&i| i / 4).collect(),
+            // As the original does (pxr-mahjong 87a59b0, native/pxr_rs/src/play/inputs.rs:654): the DP counts the dora
+            // indicators over `melds` too, so a dora in a meld counts twice. Kept, so that the network gets the inputs it was made for.
             meld_dora_han: self
                 .melds
                 .iter()

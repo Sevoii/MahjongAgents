@@ -12,6 +12,7 @@ import numpy as np
 HOUOU_WEIGHTS = (90.0, 45.0, 0.0, -135.0)
 START_SCORE = 25000
 Z95 = 1.959963984540054
+MIN_WALLS = 30      # below this a 95% bootstrap interval covers clearly less (about 80% with 5 walls, 90% with 10)
 
 
 @dataclass
@@ -189,7 +190,7 @@ def stable_dan(rank1, rank2, rank4):
     pen(dan) p4``, hence ``dan = 7 + ((90 p1 + 45 p2) / p4 - 135) / 15``. The table only covers 7-10 dan; outside it
     (values below 7 or above 10, ``p4 = 0`` giving ``inf``) the linear extrapolation is only a monotone index. It also
     ignores promotion thresholds and assumes Houou-table opponents, so read it as a comparable strength index
-    (relative to Mortal in the same match), not as a real Tenhou rating. Arrays are broadcast; ``p4 == 0`` gives
+    (relative to the other agents of the match), not as a real Tenhou rating. Arrays are broadcast; ``p4 == 0`` gives
     ``+inf`` (or nan when ``p1 = p2 = 0`` too).
     """
     r1, r2, r4 = (np.asarray(x, dtype=np.float64) for x in (rank1, rank2, rank4))
@@ -341,11 +342,12 @@ def format_markdown(stats: dict, title: str = "Match") -> str:
     pc = lambda d: (f"{_num(None if d['mean'] is None else 100 * d['mean'], 1)}% "  # noqa: E731
                     f"[{_num(None if d['ci_low'] is None else 100 * d['ci_low'], 1)}, "
                     f"{_num(None if d['ci_high'] is None else 100 * d['ci_high'], 1)}]")
-    one = stats["n_walls"] < 2
+    one, few = stats["n_walls"] < 2, stats["n_walls"] < MIN_WALLS
     L = [f"### {title}", "",
          f"{stats['n_walls']} walls, {stats['n_games']} games; {int(100 * stats['ci'])}% bootstrap CI over walls "
          f"({stats['n_boot']} resamples). Placement points {stats['weights']}."
-         + (" Only one wall: intervals are not available." if one else ""), "",
+         + (" Only one wall: intervals are not available." if one else
+            f" Fewer than {MIN_WALLS} walls: the intervals are too narrow, no difference is marked." if few else ""), "",
          "| agent | instances | avg rank | avg pts | score d | 1st | 2nd | 3rd | 4th | top2 | stable dan (approx) |",
          "|---|---|---|---|---|---|---|---|---|---|---|"]
     for n, d in ag.items():
@@ -355,6 +357,7 @@ def format_markdown(stats: dict, title: str = "Match") -> str:
     for k, d in stats["diff"].items():
         L += ["", f"Paired difference per wall, {k}:", "", "| metric | mean [CI] |", "|---|---|"]
         for m in ("avg_rank", "avg_pts", "score_delta", "rank1", "rank4"):
-            L.append(f"| {m} | {f(d[m], 3 if m != 'score_delta' else 0)}{' *' if _signif(d[m]) else ''} |")
-        L.append("\n(* = CI excludes 0)")
+            L.append(f"| {m} | {f(d[m], 3 if m != 'score_delta' else 0)}{' *' if _signif(d[m]) and not few else ''} |")
+        if not few:
+            L.append("\n(* = CI excludes 0)")
     return "\n".join(L)

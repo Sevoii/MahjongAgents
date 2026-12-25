@@ -16,7 +16,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from mjtrain_model_s.train.pretrain import Trainer, load_config
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[3]
 CACHE = REPO / "runs/bench_cache"
 
 

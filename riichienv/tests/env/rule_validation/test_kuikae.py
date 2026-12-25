@@ -1,18 +1,17 @@
 from riichienv import Action, ActionType, Meld, MeldType, Phase
 
-from ..helper import helper_setup_env
+from ..helper import helper_setup_env, loose_hand
 
 
 class TestKuikae:
     def test_kuikae_suji_chi(self) -> None:
         # Setup P2 hand: 2s 3s 4s 4s (Indices: 79, 82, 85, 86)
-        # Junk: 0*9 tiles = 13.
         env = helper_setup_env(
             hands=[
-                [0] * 13,
+                loose_hand(1),
                 [72] + list(range(12)),
-                [79, 82, 85, 86] + [0] * 9,
-                [0] * 13,
+                [79, 82, 85, 86] + loose_hand(2, 9, without=(20, 23, 26)),
+                loose_hand(3),
             ],
             current_player=1,
             phase=Phase.WaitAct,
@@ -43,19 +42,19 @@ class TestKuikae:
     def test_kuikae_suji_chi_avoid_kuikae_deadlock(self) -> None:
         env = helper_setup_env(
             hands=[
-                [0] * 13,
-                [72] + list(range(12)),
+                loose_hand(1, without=(2, 5, 8)),
+                [72] + loose_hand(2, 12, without=(2, 5, 8)),
                 [79, 82, 85, 86],
-                [0] * 13,
+                loose_hand(3, without=(2, 5, 8)),
             ],
             melds=[
-                [
-                    Meld(MeldType.Pon, [108, 109, 110], True, 1),  # East
-                    Meld(MeldType.Pon, [112, 113, 114], True, 1),  # South
-                    Meld(MeldType.Pon, [116, 117, 118], True, 1),  # West
+                [],
+                [],
+                [  # no yaku: 1s completes the hand, but not for a ron
+                    Meld(MeldType.Pon, [8, 9, 10], True, 1),  # 3m
+                    Meld(MeldType.Pon, [20, 21, 22], True, 1),  # 6m
+                    Meld(MeldType.Pon, [32, 33, 34], True, 1),  # 9m
                 ],
-                [],
-                [],
                 [],
             ],
             current_player=1,

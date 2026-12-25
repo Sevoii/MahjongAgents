@@ -12,6 +12,7 @@ import json
 
 import numpy as np
 from mjagents.cuda import abandon, is_cuda_error
+from mjagents.seat import default_action, play_local
 from riichienv import Action, ActionType, Observation
 
 from .agent import BatchedAgent
@@ -101,6 +102,7 @@ class EpsilonSeatBot:
     name = "epsilon_prism"
 
     def __init__(self, device: str = "cpu", agent: BatchedAgent | None = None):
+        self._own_agent = agent is None
         try:
             self.agent = agent or BatchedAgent(device=device)
         except Exception as e:
@@ -112,7 +114,7 @@ class EpsilonSeatBot:
             self.agent.graphs = _CpuFallback(self.agent.graphs)
         self.streams: dict[int, str] = {}
         self._gen = 0
-        self.stats = {"decisions": 0, "inexact": 0, "unmatched": 0, "unmatched_examples": []}
+        self.stats = {"decisions": 0, "inexact": 0, "unmatched": 0, "unmatched_examples": [], "no_move": 0}
 
     def _stream(self, seat: int, events: list) -> str:
         if seat not in self.streams or any(e["type"] == "start_game" for e in events):
@@ -140,13 +142,16 @@ class EpsilonSeatBot:
         self.stats["decisions"] += 1
         move = r.action or {"type": "none"}
         if move.get("type") == "none":
-            return next((a for a in legal if a.action_type == ActionType.Pass), legal[0] if legal else Action(ActionType.Pass))
+            passes = [a for a in legal if a.action_type == ActionType.Pass]
+            if legal and not passes:      # our own turn: Epsilon saw no decision here
+                self.stats["no_move"] += 1
+            return passes[0] if passes else default_action(obs)
         a = match_action(move, legal, getattr(obs, "drawn_tile", None))
         if a is None:
             self.stats["unmatched"] += 1
             if len(self.stats["unmatched_examples"]) < 10:
                 self.stats["unmatched_examples"].append({"move": move, "legal": [a.to_mjai() for a in legal]})
-            return next((x for x in legal if x.action_type == ActionType.Pass), legal[0])
+            return default_action(obs)
         if _key(json.loads(a.to_mjai())) != _key(move):
             self.stats["inexact"] += 1  # red five differs
         return a
@@ -155,33 +160,10 @@ class EpsilonSeatBot:
         for sid in self.streams.values():
             self.agent.close_stream(sid)
         self.streams.clear()
-        self.agent.close()
-
-
-def _player_view(e: dict, seat: int) -> dict:
-    e = dict(e)
-    if e["type"] == "tsumo" and e["actor"] != seat:
-        e["pai"] = "?"
-    elif e["type"] == "start_kyoku":
-        e["tehais"] = [h if s == seat else ["?"] * len(h) for s, h in enumerate(e["tehais"])]
-    return e
+        if self._own_agent:
+            self.agent.close()
 
 
 def test_local(bot: EpsilonSeatBot, game_mode=2, seed=42):
-    """One local game, all four seats played by `bot`. RiichiEnv's local ``new_events()`` leaves out the acting seat's
-    own events, so each seat's stream is built from the omniscient ``env.mjai_log`` (masked to that seat's view)."""
-    from riichienv import RiichiEnv
-
-    env = RiichiEnv(game_mode=game_mode, seed=seed)
-    seen = [0] * 4
-    while not env.done():
-        observations = env.get_observations()
-        log = [json.loads(e) if isinstance(e, str) else e for e in env.mjai_log]
-        for pid in range(4):  # one seat per step; the others get their events when they are asked
-            obs = observations.get(pid)
-            if obs is not None and obs.legal_actions():
-                new = [_player_view(e, pid) for e in log[seen[pid]:]]
-                seen[pid] = len(log)
-                env.step({pid: bot.choose(pid, obs, new)})
-                break
-    return env.scores(), env.ranks(), env
+    """One local game, all four seats played by `bot`."""
+    return play_local(bot.choose, game_mode, seed)

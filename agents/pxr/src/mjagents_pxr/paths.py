@@ -47,8 +47,8 @@ def _md5(path: Path, size: int, mtime: float) -> str:
 
 
 def download(url: str, path: Path, size: int, md5: str) -> None:
-    """Fetch url into path through ``<path>.part``, put in place only when its size and md5 are the given ones."""
-    part = path.with_name(path.name + ".part")
+    """Fetch url into path through a ``.part`` file of this process, put in place only when its size and md5 are the given ones."""
+    part = path.with_name(f"{path.name}.{os.getpid()}.part")
     path.parent.mkdir(parents=True, exist_ok=True)
     print(f"downloading {url} to {path}", file=sys.stderr)
     with urllib.request.urlopen(url) as r, open(part, "wb") as f:

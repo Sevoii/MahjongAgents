@@ -276,7 +276,7 @@ fn read_tables<'py>(py: Python<'py>, game: &Bound<'py, PyDict>) -> PyResult<Tabl
     let (krow, kb, kk, kh, kt, ko, kd, ks, kth) =
         (krow.as_slice()?, kb.as_slice()?, kk.as_slice()?, kh.as_slice()?, kt.as_slice()?, ko.as_slice()?, kd.as_slice()?, ks.as_slice()?, kth.as_slice()?);
     let nk = krow.len();
-    if ks.len() != 4 * nk || kth.len() != 52 * nk {
+    if ks.len() != 4 * nk || kth.len() != 52 * nk || [kb, kk, kh, kt, ko, kd].iter().any(|c| c.len() != nk) {
         return Err(PyValueError::new_err("inconsistent kyoku array lengths"));
     }
     let kyoku: Vec<KyokuRow> = (0..nk)
@@ -308,7 +308,7 @@ fn read_tables<'py>(py: Python<'py>, game: &Bound<'py, PyDict>) -> PyResult<Tabl
     let (orow, okind, oact, otgt, od, ou) =
         (orow.as_slice()?, okind.as_slice()?, oact.as_slice()?, otgt.as_slice()?, od.as_slice()?, ou.as_slice()?);
     let no = orow.len();
-    if od.len() != 4 * no || ou.len() != 5 * no {
+    if od.len() != 4 * no || ou.len() != 5 * no || [okind, oact, otgt].iter().any(|c| c.len() != no) {
         return Err(PyValueError::new_err("inconsistent outcome array lengths"));
     }
     let outcome: Vec<OutcomeRow> = (0..no)
@@ -331,6 +331,9 @@ fn read_tables<'py>(py: Python<'py>, game: &Bound<'py, PyDict>) -> PyResult<Tabl
         let dm = flat::<u64>(py, &dg("mask", "dec_mask")?, "uint64")?;
         let dk = flat::<u8>(py, &dg("kan_select", "dec_kan_select")?, "uint8")?;
         let (dr, dp, da, dm, dk) = (dr.as_slice()?, dp.as_slice()?, da.as_slice()?, dm.as_slice()?, dk.as_slice()?);
+        if [dp.len(), da.len(), dm.len(), dk.len()].iter().any(|&l| l != dr.len()) {
+            return Err(PyValueError::new_err("inconsistent decision array lengths"));
+        }
         for i in 0..dr.len() {
             decs.push(DecRow { event_row: dr[i] as u32, player: dp[i], action: da[i], mask: dm[i], kan_select: dk[i] != 0 });
         }

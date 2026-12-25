@@ -3,9 +3,12 @@
 
 The server does not let a bot back into a game it dropped out of (https://riichi.dev/docs/protocol): it plays default moves
 for the rest of that game, which still counts, and refuses the bot's next connection until the game is over. So
-``run_forever`` reconnects for the next game, and an error of the bot costs one default move, never the connection.
+``run_forever`` reconnects for the next game, and an error or an illegal answer of the bot costs one default move, never the
+connection. The bot thinks in a thread of its own, so that a slow move does not leave the server's pings unanswered.
 """
-from riichienv import Action, ActionType, Observation, RiichiEnv
+from concurrent.futures import ThreadPoolExecutor
+from mjagents.seat import default_action, play_local
+from riichienv import Action, ActionType, Observation
 import websockets
 import asyncio
 import json
@@ -33,8 +36,12 @@ class Rejected(Exception):
     """The server answered the connection with an error message."""
 
 
+class BadMessage(Exception):
+    """The server sent something this client cannot read."""
+
+
 # asyncio's and the socket's errors are OSErrors (TimeoutError too)
-CONNECTION_ERRORS = (OSError, EOFError, websockets.WebSocketException, Rejected)
+CONNECTION_ERRORS = (OSError, EOFError, websockets.WebSocketException, Rejected, BadMessage)
 
 
 def _describe(e: Exception) -> tuple[str, str]:
@@ -52,16 +59,10 @@ def _describe(e: Exception) -> tuple[str, str]:
     return "retry", text
 
 
-def default_action(obs: Observation) -> Action:
-    """What to play when the bot failed: win, else pass, else discard the drawn tile."""
-    legal = obs.legal_actions()
-    for t in (ActionType.Tsumo, ActionType.Ron, ActionType.Pass):
-        for a in legal:
-            if a.action_type == t:
-                return a
-    discards = [a for a in legal if a.action_type == ActionType.Discard]
-    drawn = [a for a in discards if a.tile == obs.drawn_tile]
-    return (drawn or discards or legal or [Action(ActionType.Pass)])[0]
+def _same_action(a: Action, b: Action) -> bool:
+    if a.action_type != b.action_type:
+        return False
+    return a.action_type in (ActionType.Tsumo, ActionType.Ron, ActionType.Pass, ActionType.Riichi) or a.to_mjai() == b.to_mjai()
 
 
 class RiichiLabClient:
@@ -74,14 +75,29 @@ class RiichiLabClient:
         self.url = URLS[mode]
         self.in_game = False
         self.stopping = False
+        self._thread = None      # one thread for all of the bot's moves: CUDA graphs and cuBLAS handles belong to a thread
 
     def act(self, seat: int, obs: Observation) -> Action:
-        """The bot's move; the default one if the bot raises, so that the game goes on."""
+        """The bot's move; the default one if the bot raises or answers something illegal, so that the game goes on."""
         try:
-            return self.bot.act(seat, obs)
+            a = self.bot.act(seat, obs)
+            legal = obs.legal_actions()
+            if legal and not any(_same_action(a, x) for x in legal):
+                raise ValueError(f"illegal answer {a}; legal: {[x.to_mjai() for x in legal]}")
+            a.to_mjai()
+            return a
         except Exception:
             tqdm.write(f"bot failed, playing a default move:\n{traceback.format_exc()}")
             return default_action(obs)
+
+    def _answer(self, seat: int, observation: str) -> tuple[str, dict]:
+        """(status line, mjai reply) for a request's observation."""
+        try:
+            obs = Observation.deserialize_from_base64(observation)
+            status = self.status(obs)
+        except Exception as e:
+            raise BadMessage(f"unreadable observation: {type(e).__name__}: {e}") from e
+        return status, json.loads(self.act(seat, obs).to_mjai())
 
     @staticmethod
     def status(obs: Observation) -> str:
@@ -105,6 +121,7 @@ class RiichiLabClient:
             tqdm.write("Ctrl+C: stopping after this game (press again to quit now)")
 
         old = signal.signal(signal.SIGINT, on_sigint)
+        self._thread = ThreadPoolExecutor(1, "bot")
         games = failures = busy = 0
         try:
             while not self.stopping and not (max_games and games >= max_games):
@@ -141,6 +158,7 @@ class RiichiLabClient:
             tqdm.write("Quit mid-game" if self.in_game else "Quit")
         finally:
             signal.signal(signal.SIGINT, old)
+            self._thread.shutdown(wait=False, cancel_futures=True)
             self.in_game = self.stopping = False
             print(f"Played {games} game{'s' * (games != 1)}")
         return games
@@ -151,7 +169,13 @@ class RiichiLabClient:
             async with websockets.connect(self.url, additional_headers=self.headers) as ws:
                 seat, last = None, ""
                 while True:
-                    msg = json.loads(await ws.recv())
+                    text = await ws.recv()
+                    try:
+                        msg = json.loads(text)
+                    except ValueError as e:
+                        raise BadMessage(f"not JSON: {text[:200]!r}") from e
+                    if not isinstance(msg, dict):
+                        raise BadMessage(f"not an object: {text[:200]!r}")
                     if "type" not in msg:
                         if "error" in msg and seat is None:
                             raise Rejected(msg["error"])
@@ -164,15 +188,12 @@ class RiichiLabClient:
                             self.in_game = True
                             pbar.set_description_str(f"{label}: seat {seat}")
                         case "request_action":
-                            obs = Observation.deserialize_from_base64(
-                                msg["observation"]
-                            )
-                            last = self.status(obs)
+                            last, reply = await asyncio.get_running_loop().run_in_executor(
+                                self._thread, self._answer, seat, msg.get("observation"))
                             stop = " | stopping after this game" if self.stopping else ""
                             pbar.set_description_str(f"{label}: seat {seat} | {last}{stop}", refresh=False)
                             pbar.update(1)
 
-                            reply = json.loads(self.act(seat, obs).to_mjai())
                             if "request_id" in msg:     # a late answer must not be taken for one to the next request
                                 reply["request_id"] = msg["request_id"]
                             await ws.send(json.dumps(reply))
@@ -184,17 +205,4 @@ class RiichiLabClient:
                             break
 
     def test_local(self, game_mode=2, seed=42):
-        env = RiichiEnv(game_mode=game_mode, seed=seed)
-
-        while not env.done():
-            observations = env.get_observations()
-
-            for pid in range(4):
-                obs = observations[pid]
-                actions = obs.legal_actions()
-
-                if actions:
-                    env.step({pid: self.bot.act(pid, obs)})
-                    break
-
-        return env.scores(), env.ranks(), env
+        return play_local(lambda seat, obs, _events: self.bot.act(seat, obs), game_mode, seed)

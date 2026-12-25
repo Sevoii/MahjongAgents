@@ -49,4 +49,4 @@ explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["mjagents/tests", "agents/model_s/tests", "agents/epsilon_prism/tests", "agents/miai/tests", "agents/pxr/tests", "training/model_s/tests",
-             "riichilab/tests", "simulation/tests"]
+             "riichilab/tests", "simulation/tests", "riichienv_ext/tests/py"]

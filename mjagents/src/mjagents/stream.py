@@ -57,24 +57,19 @@ class Request:
 
 
 class ScoreTracker:
-    """Scores / kyotaku through a round, so mjai events can carry ``scores`` like a real mjai server's."""
+    """Scores through a round, so mjai events can carry ``scores`` like a real mjai server's."""
 
     def __init__(self):
         self.scores = [25000] * 4
-        self.kyotaku = 0
 
-    def start(self, scores, kyotaku):
+    def start(self, scores):
         self.scores = list(scores)
-        self.kyotaku = kyotaku
 
     def reach(self, actor):
         self.scores[actor] -= 1000
-        self.kyotaku += 1
 
     def apply(self, deltas):
         self.scores = [a + b for a, b in zip(self.scores, deltas)]
-        if any(d > 0 for d in deltas):
-            self.kyotaku = 0
 
 
 def poll_events(batch, k: int, cache: dict, scores: Optional[ScoreTracker] = None) -> List[dict]:
@@ -97,7 +92,7 @@ def poll_events(batch, k: int, cache: dict, scores: Optional[ScoreTracker] = Non
                  "kyoku": c["kk"][ki], "honba": c["kh"][ki], "kyotaku": c["kt"][ki], "oya": c["ko"][ki],
                  "scores": list(c["ks"][ki]), "tehais": [[tname(x) for x in h] for h in c["kth"][ki]]}
             if scores is not None:
-                scores.start(e["scores"], e["kyotaku"])
+                scores.start(e["scores"])
             ki += 1
         elif t in (T_CHI, T_PON, T_DAIMINKAN):
             e = {"type": ("chi", "pon", "daiminkan")[t - T_CHI], "actor": ea[r], "target": eg[r],
@@ -165,6 +160,19 @@ def fallback(mask: int, kan_select: bool = False) -> int:
             if mask >> pref & 1:
                 return pref
     return (mask & -mask).bit_length() - 1
+
+
+def fallback_entry(idx, tsumogiri) -> int:
+    """Place in a row's legal list (its ``leg_idx`` / ``leg_tsumogiri`` values) to play without an answer: win, else pass,
+    else the drawn tile, else the lowest Mortal-46 id."""
+    idx, tsumogiri = list(idx), list(tsumogiri)
+    for pref in (43, 45):
+        if pref in idx:
+            return idx.index(pref)
+    for i, (a, t) in enumerate(zip(idx, tsumogiri)):
+        if t and a < 37:
+            return i
+    return idx.index(min(idx))
 
 
 def chi_index(called: str, consumed: List[str]) -> int:

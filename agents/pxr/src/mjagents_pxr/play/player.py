@@ -78,7 +78,7 @@ class PxrPlayer:
         self.name, self.ckpt = name, ckpt or os.environ["PXR_CKPT"]
         self.device = device or os.environ.get("PXR_DEVICE") or default_device()
         self.path = checkpoint(self.ckpt)
-        self.step = int(torch.load(self.path, map_location="cpu", weights_only=False, mmap=True).get("step", -1))
+        self.step = int(torch.load(self.path, map_location="cpu", weights_only=True, mmap=True).get("step", -1))
         self.sample = sample or os.environ.get("PXR_SAMPLE") or "deterministic"
         if self.sample not in SAMPLES:
             raise ValueError(f"sample={self.sample!r}: one of {SAMPLES}")

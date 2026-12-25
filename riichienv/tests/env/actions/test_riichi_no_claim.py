@@ -2,7 +2,7 @@ import pytest
 
 from riichienv import Action, ActionType, Phase
 
-from ..helper import helper_setup_env
+from ..helper import helper_setup_env, loose_hand
 
 
 class TestRiichiNoClaim:
@@ -14,10 +14,10 @@ class TestRiichiNoClaim:
         # P0 in Riichi
         env = helper_setup_env(
             hands=[
-                [0, 1, 4, 5, 8, 20, 20, 20, 20, 20, 20, 20, 20],
+                [0, 1, 4, 5, 8, 40, 41, 42, 76, 77, 78, 124, 125],
                 [23, 35, 38, 61, 69, 70, 79, 83, 98, 123, 127, 128, 130],
-                [1, 4, 5, 8, 12, 17, 56, 59, 81, 94, 101, 106, 122],
-                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                [3, 6, 7, 10, 12, 17, 56, 59, 81, 94, 101, 106, 122],
+                loose_hand(1),
             ],
             current_player=3,
             active_players=[3],
@@ -34,10 +34,10 @@ class TestRiichiNoClaim:
         # Test Chi
         env = helper_setup_env(
             hands=[
-                [0, 1, 4, 5, 8, 20, 20, 20, 20, 20, 20, 20, 20],
+                [0, 1, 4, 5, 8, 40, 41, 42, 76, 77, 78, 124, 125],
                 [23, 35, 38, 61, 69, 70, 79, 83, 98, 123, 127, 128, 130],
-                [1, 4, 5, 8, 12, 17, 56, 59, 81, 94, 101, 106, 122],
-                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11],
+                [3, 6, 7, 10, 12, 17, 56, 59, 81, 94, 101, 106, 122],
+                loose_hand(1),
             ],
             current_player=3,
             active_players=[3],

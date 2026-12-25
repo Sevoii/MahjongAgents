@@ -20,7 +20,7 @@ import pytest
 
 import riichienv_ext as X
 import golden
-from helpers import BIG_SHARD, FIXTURE_SHARD, SHARD_DIR
+from helpers import BIG_SHARD, FIXTURE_SHARD, SHARD_DIR, assert_same
 from ref_tokenizer import ref_tokenize
 from tokview import KIND, KIND_NAMES, OUTCOME, dump, fmt, kinds_of, seq
 
@@ -52,15 +52,6 @@ def tok(game, seat=None, **kw):
     if seat is None:
         return X.tokenize_game(game, omniscient=True, **kw)
     return X.tokenize_game(game, seat=seat, **kw)
-
-
-def assert_same(a, b, ctx="", skip=()):
-    assert set(a) >= set(b) - {"n_dropped_rounds"}, (ctx, set(b) - set(a))
-    for k in b:
-        if k in skip:
-            continue
-        assert a[k].shape == b[k].shape, (ctx, k, a[k].shape, b[k].shape)
-        assert np.array_equal(a[k], b[k]), (ctx, k, np.argwhere(a[k] != b[k])[:5].tolist())
 
 
 def find(out, pattern, nth=0):

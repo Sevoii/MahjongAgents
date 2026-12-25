@@ -55,8 +55,6 @@ def room_per(rows: int) -> int:
 
 CALIBRATE = (1, 6, 12, 20, 30, 100, 300, 1000)            # the ticks whose decisions set the INT8 products' scales
 THREADS_PER_ROW = 4                                       # CPU threads per decision of a plain call (`cpus()` at most)
-# torch's threads as the plain runners last set them, and the most they may use (torch's own as set elsewhere)
-_threads = {"set": 0, "cap": 0}
 
 
 def cpus() -> int:
@@ -438,7 +436,12 @@ class Runner:
         by one (plain PyTorch: `_plain`).  only: the rows wanted (int64, on the host; the others' logits mean nothing,
         the games' states go on all the same)."""
         if self.plain:
-            return self._plain(x, only)
+            now = torch.get_num_threads()
+            try:
+                return self._plain(x, only)
+            finally:
+                if torch.get_num_threads() != now:
+                    torch.set_num_threads(now)           # the setting is the whole process's, not ours
         b = self.buf
         staged = None
         if "host" in x:
@@ -475,14 +478,11 @@ class Runner:
         before it)."""
         f, dev = self.f, self.f.dev
         if dev.type == "cpu":
-            now = torch.get_num_threads()
-            if now != _threads["set"]:                           # set elsewhere (or the first call): the most to use
-                _threads["cap"] = now
+            now = torch.get_num_threads()                        # the most to use
             m = len(x["rb"]) if only is None else len(only)
-            n = self.threads or min(self.cpus, _threads["cap"], THREADS_PER_ROW * max(1, m))
+            n = self.threads or min(self.cpus, now, THREADS_PER_ROW * max(1, m))
             if n != now:
                 torch.set_num_threads(n)
-            _threads["set"] = n
         b = {k: v.to(dev, non_blocking=True) for k, v in x.items()
              if k in ROW_KEYS or k in GAME_KEYS or k[:2] in ("e_", "t_") or k == "c_fresh"}
         fresh = b["c_fresh"].long()
@@ -532,7 +532,7 @@ class Runner:
 
 def load_policy(ref: str | Path, device: str | torch.device = "cuda") -> tuple[Policy, dict]:
     """The policy of a registered model or a checkpoint's file, on the device, and the checkpoint."""
-    ck = torch.load(checkpoint(ref), map_location=device, weights_only=False)
+    ck = torch.load(checkpoint(ref), map_location=device, weights_only=True)
     m = Policy(**ck["config"]).to(device).eval()
     m.load_state_dict(ck["model"])
     return m, ck

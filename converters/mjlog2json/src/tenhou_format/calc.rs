@@ -1,7 +1,7 @@
 use crate::tenhou_format::score::*;
 
 fn calc_base_points(fu: u8, han: u8) -> i32 {
-    (fu as i32) << (han+2)
+    (fu as i32) << (han.min(13) + 2)
 }
 
 fn ceil_to_100(x: i32) -> i32 {

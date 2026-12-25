@@ -45,6 +45,10 @@ pub enum MjlogError {
     UnexpectedText,
     #[error("Pei nuki is not supported.")]
     UnexpectedPeiNuki,
+    #[error("three-player games are not supported")]
+    ThreePlayer,
+    #[error("Invalid seed length: {0}")]
+    InvalidSeedLength(usize),
     #[error("Unexpected eof")]
     UnexpectedEof,
     #[error("Unexpected tag: {0}")]
@@ -132,6 +136,9 @@ fn conv_go(e: &BytesStart) -> MjlogResult<Action> {
         room: TenhouRoom::from_u8(room_type_index as u8).unwrap(), // always succeeds because there are enough bits
     };
 
+    if settings.sanma {
+        return Err(MjlogError::ThreePlayer);
+    }
     Ok(Action::GO(ActionGO { settings, lobby }))
 }
 
@@ -183,6 +190,9 @@ fn conv_taikyoku(e: &BytesStart) -> MjlogResult<Action> {
 
 fn conv_init(e: &BytesStart) -> MjlogResult<Action> {
     let seed: Vec<u8> = get_attribute_csv(e, "seed")?;
+    if seed.len() != 6 {
+        return Err(MjlogError::InvalidSeedLength(seed.len()));
+    }
     let ten = get_attribute_csv(e, "ten")?;
     let oya = get_attribute_value(e, "oya")?;
     let hai0 = get_attribute_csv(e, "hai0")?;
@@ -211,7 +221,7 @@ fn conv_reach(e: &BytesStart) -> MjlogResult<Action> {
     match step {
         1 => Ok(Action::REACH1(ActionREACH1 { who })),
         2 => {
-            let ten = get_attribute_csv(e, "ten")?;
+            let ten = try_get_attribute_csv(e, "ten")?.unwrap_or_default(); // old logs have none
             Ok(Action::REACH2(ActionREACH2 { who, ten }))
         }
         _ => Err(MjlogError::InvalidReachStep(step)),

@@ -42,6 +42,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+from mjagents.stream import ScoreTracker, fallback_entry
+
 TILES = [f"{n}{s}" for s in "mps" for n in range(1, 10)] + list("ESWNPFC") + ["5mr", "5pr", "5sr"]
 TILE_ID = {t: i for i, t in enumerate(TILES)}
 BAKAZE = ["E", "S", "W", "N"]
@@ -65,27 +67,6 @@ def kind(x: int) -> int:
 
 def name_kind(t: str) -> int:
     return kind(TILE_ID[t])
-
-
-class ScoreTracker:
-    """Scores / kyotaku through a round, so mjai events can carry ``scores`` like a real mjai server's."""
-
-    def __init__(self):
-        self.scores = [25000] * 4
-        self.kyotaku = 0
-
-    def start(self, scores, kyotaku):
-        self.scores = list(scores)
-        self.kyotaku = kyotaku
-
-    def reach(self, actor):
-        self.scores[actor] -= 1000
-        self.kyotaku += 1
-
-    def apply(self, deltas):
-        self.scores = [a + b for a, b in zip(self.scores, deltas)]
-        if any(d > 0 for d in deltas):
-            self.kyotaku = 0
 
 
 def poll_lists(poll) -> dict:
@@ -120,7 +101,7 @@ def poll_events(c: dict, k: int, scores: Optional[ScoreTracker] = None) -> List[
                  "kyoku": c["kk"][ki], "honba": c["kh"][ki], "kyotaku": c["kt"][ki], "oya": c["ko"][ki],
                  "scores": list(c["ks"][ki]), "tehais": [[tname(x) for x in h] for h in c["kth"][ki]]}
             if scores is not None:
-                scores.start(e["scores"], e["kyotaku"])
+                scores.start(e["scores"])
             ki += 1
         elif t in (T_CHI, T_PON, T_DAIMINKAN):
             e = {"type": ("chi", "pon", "daiminkan")[t - T_CHI], "actor": ea[r], "target": eg[r],
@@ -179,18 +160,6 @@ def name136(t: int) -> str:
     return TILES[_RED136.get(t, t // 4)]
 
 
-def bits(m: int) -> List[int]:
-    return [i for i in range(64) if m >> i & 1]
-
-
-def fallback(mask: int, kan_select: bool = False) -> int:
-    if not kan_select:
-        for pref in (43, 45):
-            if mask >> pref & 1:
-                return pref
-    return (mask & -mask).bit_length() - 1
-
-
 def legal_entry(move: dict, legal: List[tuple]) -> Optional[int]:
     """Index of the engine action in `legal` that is exactly the mjai `move`, or None. `legal` holds (type, tile name,
     sorted consumed names, tsumogiri) per entry (``EpsilonVecEnvAgent._legal``). Exact means: a discard by tile name
@@ -234,10 +203,12 @@ def mortal_pick(legal: List[tuple], lidx: List[int], lkan: List[int], e: int) ->
     return best
 
 
-def _same_move(move: dict, ev: dict) -> bool:
-    """The engine's event for our move shows exactly what was sent (tile, tsumogiri, consumed tiles)."""
+def _same_move(move: dict, ev: dict, opening: bool = False) -> bool:
+    """The engine's event for our move shows exactly what was sent (tile, tsumogiri, consumed tiles). `opening`: the seat's first
+    move of the round, where Mahjong Soul's rule shows the dealer's drawn tile as tedashi."""
     if move["type"] == "dahai":
-        return ev.get("pai") == move["pai"] and bool(ev.get("tsumogiri")) == bool(move.get("tsumogiri"))
+        sent, seen = bool(move.get("tsumogiri")), bool(ev.get("tsumogiri"))
+        return ev.get("pai") == move["pai"] and (sent == seen or (opening and sent))
     return ev.get("pai") == move.get("pai") and sorted(ev.get("consumed", [])) == sorted(move.get("consumed", []))
 
 
@@ -260,6 +231,7 @@ class _Stream:
         self.events: List[dict] = []
         self.riichi_pending = False
         self.sent: Optional[dict] = None    # our last discard / call, checked against the engine's next own event
+        self.opening = False                # nothing played yet this round
         self.last_detail = None
 
 
@@ -308,6 +280,11 @@ class EpsilonVecEnvAgent:
                       "move_mismatch": 0, "mismatch_examples": [], "beyond_mortal": 0, "beyond_mortal_examples": []}
 
     # -- streams
+    @property
+    def weights_path(self):
+        from .model import DEFAULT_WEIGHTS
+        return DEFAULT_WEIGHTS
+
     def _new_stream(self, key, seat):
         old = self._streams.get(key)
         if old is not None:
@@ -320,6 +297,12 @@ class EpsilonVecEnvAgent:
     def _check_moves(self, st, events):
         """Our last discard / call must come back as exactly that event (a call may be preempted: then the seat's
         next own event is something else and nothing is checked)."""
+        opening = st.opening
+        for ev in events:
+            if ev["type"] == "start_kyoku":
+                st.opening = True
+            elif ev.get("actor") == st.seat and ev["type"] not in ("tsumo", "reach", "reach_accepted"):
+                st.opening = False
         if st.sent is None:
             return
         for ev in events:
@@ -327,7 +310,7 @@ class EpsilonVecEnvAgent:
                 continue
             if ev["type"] == st.sent["type"]:
                 self.stats["moves_checked"] += 1
-                if not _same_move(st.sent, ev):
+                if not _same_move(st.sent, ev, opening):
                     self.stats["move_mismatch"] += 1
                     if len(self.stats["mismatch_examples"]) < 10:
                         self.stats["mismatch_examples"].append({"sent": st.sent, "event": ev})
@@ -450,7 +433,7 @@ class EpsilonVecEnvAgent:
             if ksel[i] or (len(legal) == 1 and not st.riichi_pending):   # one engine action: nothing to choose
                 if ksel[i]:   # only reached by Mortal-46 answers; ours are exact and skip the kan-select stage
                     self.stats["kan_select"] += 1
-                    out[i] = fallback(masks[i], True)
+                    out[i] = (masks[i] & -masks[i]).bit_length() - 1
                 else:
                     out[i], self.exact[i] = lidx[lc["lo"][i]], 0
                 self.stats["forced"] += 1
@@ -469,8 +452,8 @@ class EpsilonVecEnvAgent:
                         ex.append({"key": rq.key, "legal": rq.legal, "detail": rq.state.last_detail})
                     if self.strict:
                         raise RuntimeError(f"{self.name}: no legal engine action for {rq.state.last_detail} at {rq.key}")
-                    a = fallback(rq.mask)
-                    e = next(j for j in range(lc["lo"][rq.row], lc["lo"][rq.row + 1]) if lidx[j] == a) - lc["lo"][rq.row]
+                    a, b = lc["lo"][rq.row], lc["lo"][rq.row + 1]
+                    e = fallback_entry(lidx[a:b], lc["lts"][a:b])
                 lo = lc["lo"][rq.row]
                 out[rq.row] = lidx[lo + e]
                 self.exact[rq.row] = e
@@ -529,6 +512,8 @@ class EpsilonVecEnvAgent:
             self.agent.close_stream(st.sid)
         self._streams.clear()
         self._scores.clear()
+        for a in self._lanes:
+            a.reset()
 
     def close(self):
         if self._own_agent:

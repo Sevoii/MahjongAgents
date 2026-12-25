@@ -72,7 +72,8 @@ Complete self-play games on an RTX 3060 and a Ryzen 7 5700X, fp16 (the default o
     python mjagents/bench/bench_agents.py epsilon_prism --games 4096 --slots 1024 --lanes 2 --threads 8 --warmup 64 --agent-arg epsilon_prism.encode_threads=8
 
 With `play_match(..., lanes=2)` two pools of games take turns: one's engine step and encoding run while the GPU works on
-the other's decisions (`EpsilonVecEnvAgent.lane` / `submit`). The games played are the same. The GPU alone
+the other's decisions (`EpsilonVecEnvAgent.lane` / `submit`). The batches differ, so fp16 rounding
+can decide a near-tie between two moves the other way (as any change of `--slots` can). The GPU alone
 needs ~14.5 us a decision.
 
 Three steps run as CUDA kernels of our own (`kernels.py`: the attention biases, the candidates' attention, the embedding

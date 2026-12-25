@@ -232,7 +232,7 @@ def _atomic_write_text(path, text):
 
 def clean_tmp(run_dir):
     for p in Path(run_dir).glob("*.tmp-*"):
-        if re.match(r"^(ckpt_\d+|best_\d+|best\.json)\.tmp-[0-9a-f]{8}$", p.name):
+        if re.match(r"^(ckpt_\d+(?:_\d+)?|best_\d+|best\.json)\.tmp-[0-9a-f]{8}$", p.name):
             shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 
 

@@ -18,7 +18,7 @@ impl Default for ScoreRank {
     }
 }
 
-const RANKS: [(&str, ScoreRank); 5] = [("満貫", ScoreRank::Mangan), ("跳満", ScoreRank::Haneman), ("倍満", ScoreRank::Baiman), ("三倍満", ScoreRank::Sanbaiman), ("役満", ScoreRank::Yakuman)];
+const RANKS: [(&str, ScoreRank); 6] = [("数え役満", ScoreRank::Yakuman), ("満貫", ScoreRank::Mangan), ("跳満", ScoreRank::Haneman), ("倍満", ScoreRank::Baiman), ("三倍満", ScoreRank::Sanbaiman), ("役満", ScoreRank::Yakuman)];
 
 #[derive(Debug, PartialEq)]
 pub enum Score {
@@ -78,7 +78,13 @@ impl std::str::FromStr for RankedScore {
     type Err = InvalidRankedScoreError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_exact_ranked_score(s).ok_or(InvalidRankedScoreError)
+        // Names other tools write (`切り上げ満貫8000点`) are dropped: the points at the end are what counts.
+        let points = || {
+            let rest = s.trim_end().trim_end_matches('∀').strip_suffix('点')?;
+            let digits = rest.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-').len();
+            parse_exact_ranked_score(&s.trim_end()[digits..])
+        };
+        parse_exact_ranked_score(s).or_else(points).ok_or(InvalidRankedScoreError)
     }
 }
 
@@ -208,6 +214,15 @@ mod tests {
         for s in ["1000点", "500-1000点", "2000点∀", "30符3飜1000-2000点", "満貫8000点"] {
             assert_eq!(parse_exact_ranked_score(s).unwrap().to_string(), s);
         }
+    }
+
+    #[test]
+    fn unknown_names_keep_the_points() {
+        let parse = |s: &str| s.parse::<RankedScore>().ok();
+        assert_eq!(parse("切り上げ満貫8000点"), Some(RankedScore { rank: None, score: Score::Ron(8000) }));
+        assert_eq!(parse("流し満貫2000-4000点"), Some(RankedScore { rank: None, score: Score::KoTsumo(2000, 4000) }));
+        assert_eq!(parse("数え役満16000点∀"), Some(RankedScore { rank: Some(ScoreRank::Yakuman), score: Score::OyaTsumo(16000) }));
+        assert_eq!(parse("満貫"), None);
     }
 
     #[test]

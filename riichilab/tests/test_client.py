@@ -5,6 +5,7 @@ import json
 import threading
 
 import pytest
+import riichienv
 import websockets
 from riichienv import RiichiEnv
 
@@ -113,3 +114,19 @@ def test_bot_error_plays_a_default_move(play):
 
     result, got, connections, _ = play(["game"], Broken())
     assert (result, connections) == (1, 1) and got[0]["type"] == "dahai"
+
+
+@pytest.mark.parametrize("answer", [None, "illegal", "raise"])
+def test_unusable_answers_become_the_default_move(play, answer):
+    class Bot:
+        threads = set()
+
+        def act(self, seat, obs):
+            self.threads.add(threading.get_ident())
+            if answer == "raise":
+                raise RuntimeError("no idea")
+            return answer and riichienv.Action(riichienv.ActionType.Ron, tile=0)
+
+    result, got, _, _ = play(["game"], bot=Bot(), games=2)
+    assert result == 2 and [m["type"] for m in got] == ["dahai", "dahai"]
+    assert len(Bot.threads) == 1 and threading.get_ident() not in Bot.threads     # one thread for all games

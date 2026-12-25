@@ -98,3 +98,15 @@ root_packages = ["riichienv"]
 [tool.ty.environment]
 python = "./.venv"
 root = ["./src", "."]
+
+[tool.uv]
+# rebuild the wheel when a source file changes, not only pyproject.toml
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.lock" },
+    { file = "riichienv-core/src/**/*" },
+    { file = "riichienv-core/Cargo.toml" },
+    { file = "riichienv-python/src/**/*" },
+    { file = "riichienv-python/Cargo.toml" },
+    { file = "src/**/*" },
+]

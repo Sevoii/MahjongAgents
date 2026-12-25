@@ -61,6 +61,13 @@ def _read_safetensors(path):
     return meta, tensors
 
 
+def read_meta(path) -> dict:
+    """The ``mikiri`` metadata of a weights file (release, game, network shape), without its tensors."""
+    with open(path, "rb") as f:
+        header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+    return json.loads(header["__metadata__"]["mikiri"])
+
+
 def _inv_freq(dim: int, base: float) -> torch.Tensor:
     half = dim // 2
     return torch.tensor([1.0 / (base ** (i / half)) for i in range(half)], dtype=torch.float32)

@@ -15,7 +15,7 @@ class TestRiichiPassAction:
             current_player=0,
             phase=Phase.WaitAct,
             hands=[
-                list(range(13)),
+                [*range(10), 11, 12, 13],  # 1m-3m x4 but one 3m, 4m x2: 3m (10) wins
                 [],
                 [],
                 [],

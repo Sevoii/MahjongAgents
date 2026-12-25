@@ -15,6 +15,7 @@ if REFERENCE_DIR is not None and str(REFERENCE_DIR) not in sys.path:
     sys.path.insert(0, str(REFERENCE_DIR))
 REASON = "parity test: set RIICHIENV_EXT_REFERENCE_DIR (reference encoder and shards)"
 
+import numpy as np  # noqa: E402
 import riichienv_ext as X  # noqa: E402
 from riichienv import RiichiEnv, calculate_shanten  # noqa: E402
 
@@ -91,3 +92,12 @@ def play_game(seed: int, greedy: bool = True, stats=None, rule_mode: str = "4p-r
     log = list(env.mjai_log)
     assert not any(str(e.get("reason", "")).startswith("Error") for e in log)
     return log, decisions
+
+
+def assert_same(a, b, ctx="", skip=()):
+    assert set(a) >= set(b) - {"n_dropped_rounds"}, (ctx, set(b) - set(a))
+    for k in b:
+        if k in skip:
+            continue
+        assert a[k].shape == b[k].shape, (ctx, k, a[k].shape, b[k].shape)
+        assert np.array_equal(a[k], b[k]), (ctx, k, np.argwhere(a[k] != b[k])[:5].tolist())

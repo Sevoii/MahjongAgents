@@ -518,6 +518,9 @@ impl Head {
                 Score::Response(g) | Score::Turn(g) => delta[g as usize],
                 Score::Zero => 0.0,
             };
+            if row.iter().any(|s| !score(s).is_finite()) {
+                return Err("epsilon: the network returned non-finite values".into());
+            }
             // the best discard or riichi of the row, which kan / tsumo / kyushu are relative to
             let mut peak = f32::NEG_INFINITY;
             for s in row.iter().filter(|s| matches!(s, Score::Value(_) | Score::Riichi(..))) {

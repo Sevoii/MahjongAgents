@@ -285,7 +285,7 @@ Round format (`format="round"`, `docs/plans/round_format_plan.md` §10, §14): o
 
 Token kinds: `0 GAME_START, 1 ROUND_START, 2 DORA, 3 ROUND_END, 4 REVEAL, 5 URA, 6 GAME_END, 7 SELF_DRAW, 8 OPP_TURN,
 9 OPP_DRAW, 10 OPP_CALL, 11 RIICHI_ACCEPTED, 12 ACT_DISCARD, 13 ACT_RIICHI, 14 ACT_CHI, 15 ACT_PON, 16 ACT_KAN,
-17 ACT_KAN_SELECT, 18 ACT_AGARI, 19 ACT_RYUKYOKU, 20 ACT_PASS` (`X.KINDS`). ROUND_START: `actor` oya, `target` own seat
+17 ACT_KAN_SELECT, 18 ACT_AGARI, 19 ACT_RYUKYOKU, 20 ACT_PASS, 21 SEAT` (`X.KINDS`; SEAT: round format only). ROUND_START: `actor` oya, `target` own seat
 wind, `tile` first dora indicator. URA: `tile` + `meld` = up to 5 ura indicators. The omniscient view has no ACT tokens,
 no SELF_DRAW and no decisions: every seat is an OPP_TURN / OPP_DRAW / OPP_CALL with visible draws.
 
@@ -384,7 +384,7 @@ public reason is read as sanchahou.
 starts = live.round_starts(games, seats)            # int64[B]: first token of the current round per stream
 n, offsets = live.export_packed(games, seats, order, start, stop, out, n_pad=None)
 offs, nbytes = riichienv_ext.packed_layout(n_pad)   # section offsets (bytes) and total size for n_pad tokens
-fields = riichienv_ext.packed_fields()              # [(name, dtype, per-token shape)] of the 14 sections
+fields = riichienv_ext.packed_fields()              # names of the 14 sections, in order
 ```
 
 `export_packed` writes tokens `[start[i], stop[i])` of stream `(games[i], seats[i])`, for `i` in `order`, concatenated, into

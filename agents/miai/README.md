@@ -1,4 +1,4 @@
-# Miai / Mikiri 2612
+# Miai / Mikiri (4p-2613, 4p-H-2612)
 
 Mikiri is the inference engine of Miai Mahjong by nanomena (https://riichi.miai.moe/; code
 https://github.com/nanomena/mikiri, MIT). This package is a port of its 4-player riichi agent onto riichienv:
@@ -12,7 +12,7 @@ https://github.com/nanomena/mikiri, MIT). This package is a port of its 4-player
 **Status:** the port of the encoder and the network was verified against the upstream engine's outputs (frames, masks and action tables
 byte-identical on 94 streams / 75k frames, hand DPs on 1M random hands, greedy action identical on all 11,722 decision frames on CPU, 11,721 on CUDA with one oracle near-tie); see
 [PORT.md](PORT.md). The native agent `miai` (Rust encoder + PyTorch network, no C++ at play time) plays on
-`riichienv_ext.VecEnv` and picks the same MJAI moves as the C++ engine's greedy session (lock-step numbers in
+`riichienv_ext.VecEnv` and picks the same MJAI moves as the C++ engine's greedy session (compared on the 2612 weights; lock-step numbers in
 [PORT.md](PORT.md), P4). 4-player only.
 
 ## Licenses
@@ -29,7 +29,7 @@ byte-identical on 94 streams / 75k frames, hand DPs on 1M random hands, greedy a
 1. Weights: [`weights/README.md`](weights/README.md) (files, sha256, source).
 2. From the repository root: `uv sync --extra miai` (builds `miai_rs` with maturin; needs the Rust toolchain).
 
-Environment overrides: `MIAI_WEIGHTS` (default network weights), `MIAI_ORACLE_DIR` (fixtures, default `<repo>/data/miai_oracle`).
+Environment overrides: `MIAI_WEIGHTS` (the network when no `weights` are given; its bot follows the file's release), `MIAI_ORACLE_DIR` (fixtures, default `<repo>/data/miai_oracle`).
 
 ## Use
 
@@ -74,8 +74,7 @@ The last row needs 16 GB of GPU memory, the others 8.4 GB. mikiri-mahjax ran at 
 
 **Speed (CPU, 4 torch threads, unoptimized):** about 45 frames/s whatever the batch (compute bound: 4 -> 43, 16 -> 48,
 64 -> 43), i.e. about 3,800 frames per hanchan with Mikiri in all four seats, about 75 s per hanchan, 46-52 hanchan per
-hour. The Rust event side is negligible (about 1 s per 6000 frames). On CUDA (RTX 3060, 100 streams) the native side runs about 700
-frames/s, about 540 games/hour with Mikiri in every seat. The KV cache is always on (one slot per (game, seat)).
+hour. The Rust event side is negligible (about 1 s per 6000 frames). The KV cache is always on (one slot per (game, seat)).
 
 **Experimental: `cublas=True`** (`load_agent("miai", cublas=True)`, off by default; fp16 on CUDA only). torch's fp16 matrix
 products always sum in fp32, which GeForce tensor cores run at half speed. This option calls the cuBLAS that ships with

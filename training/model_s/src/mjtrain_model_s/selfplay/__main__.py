@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -95,7 +96,7 @@ def main(argv=None) -> dict:
     ap.add_argument("--oversample-close", type=float, default=2.0)
     ap.add_argument("--close-gap", type=int, default=4000)
     ap.add_argument("--version", type=int, default=0, help="policy version stamped on the learner's rows")
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=None, help="default: a new one every run (it is in summary.json)")
     ap.add_argument("--chunk-games", type=int, default=64)
     ap.add_argument("--threads", type=int, default=4, help="VecEnv threads")
     ap.add_argument("--torch-threads", type=int, default=4)
@@ -104,6 +105,10 @@ def main(argv=None) -> dict:
     a = ap.parse_args(argv)
     if a.games is None and a.max_seconds is None:
         ap.error("give --games and / or --max-seconds")
+    if a.out.is_dir() and next(a.out.glob("records_*"), None):
+        ap.error(f"{a.out} already has records: give an empty --out")
+    if a.seed is None:
+        a.seed = int.from_bytes(os.urandom(4), "little") >> 1
 
     from mjagents.match import default_env_factory
     from mjtrain_model_s.train.pretrain import apply_system_limits
@@ -127,14 +132,16 @@ def main(argv=None) -> dict:
                             progress=a.progress, lanes=a.lanes)
     a.out.mkdir(parents=True, exist_ok=True)
     chunk, n_chunks, t0 = [], 0, time.time()
-    for rec in runner.iter_games(a.games, a.max_seconds):
-        chunk.append(rec)
-        if len(chunk) >= a.chunk_games:
+    try:
+        for rec in runner.iter_games(a.games, a.max_seconds):
+            chunk.append(rec)
+            if len(chunk) >= a.chunk_games:
+                save_records(a.out / f"records_{n_chunks:06d}", chunk)
+                n_chunks, chunk = n_chunks + 1, []
+    finally:                                 # also the games finished before an error or Ctrl+C
+        if chunk:
             save_records(a.out / f"records_{n_chunks:06d}", chunk)
-            n_chunks, chunk = n_chunks + 1, []
-    if chunk:
-        save_records(a.out / f"records_{n_chunks:06d}", chunk)
-        n_chunks += 1
+            n_chunks += 1
     summary = runner.summary()
     summary.update(chunks=n_chunks, args={k: str(v) for k, v in vars(a).items()}, wall_seconds=time.time() - t0,
                    learner_stats={k: float(sum(x.stats[k] for x in (learner, *learner._lanes.values())))

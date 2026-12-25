@@ -117,7 +117,7 @@ fn conv_hai_to_tile(hai: Hai, red_enable: bool) -> ConvResult<Tile> {
     conv_tile_from_u8(pict_type * 10 + pict_num)
 }
 
-fn get_dora_vec(dora_hyouji: Hai, mid_actions: &[Action]) -> ConvResult<Vec<Tile>> {
+fn get_dora_vec(dora_hyouji: Hai, mid_actions: &[Action], red: bool) -> ConvResult<Vec<Tile>> {
     let dora_hais: Vec<Hai> = once(dora_hyouji)
         .chain(
             mid_actions
@@ -128,15 +128,15 @@ fn get_dora_vec(dora_hyouji: Hai, mid_actions: &[Action]) -> ConvResult<Vec<Tile
         .collect();
     dora_hais
         .iter()
-        .map(|x| conv_hai_to_tile(*x, true))
+        .map(|x| conv_hai_to_tile(*x, red))
         .collect()
 }
 
-fn get_ura_dora(end_action: &Action) -> ConvResult<Vec<Tile>> {
+fn get_ura_dora(end_action: &Action, red: bool) -> ConvResult<Vec<Tile>> {
     match end_action {
         Action::AGARI(ActionAGARI { dora_hai_ura, .. }) => dora_hai_ura
             .iter()
-            .map(|x| conv_hai_to_tile(*x, true))
+            .map(|x| conv_hai_to_tile(*x, red))
             .collect(),
         Action::RYUUKYOKU(_) => Ok(vec![]),
         _ => panic!("unexpected end action"),
@@ -147,9 +147,9 @@ fn get_ura_dora(end_action: &Action) -> ConvResult<Vec<Tile>> {
 /// The ura-dora is only recorded in the winning information of the riichi declarer.
 /// Therefore, in the case of multiple ron, the ura-dora must be retrieved from each winner.
 /// However, if it is found for one player, it will be the same for all winners.
-fn get_ura_dora_vec(end_actions: &[&Action]) -> ConvResult<Vec<Tile>> {
+fn get_ura_dora_vec(end_actions: &[&Action], red: bool) -> ConvResult<Vec<Tile>> {
     for a in end_actions {
-        let ura_dora = get_ura_dora(a)?;
+        let ura_dora = get_ura_dora(a, red)?;
         if !ura_dora.is_empty() {
             return Ok(ura_dora);
         }
@@ -181,7 +181,7 @@ fn conv_rule(settings: &GameSettings) -> ConvResult<Rule> {
     })
 }
 
-fn conv_round_setting(actions: &[Action]) -> ConvResult<RoundSettings> {
+fn conv_round_setting(actions: &[Action], red: bool) -> ConvResult<RoundSettings> {
     let start_action = &actions[0];
     assert!(start_action.is_init());
 
@@ -200,8 +200,8 @@ fn conv_round_setting(actions: &[Action]) -> ConvResult<RoundSettings> {
         honba: init.seed.honba,
         kyoutaku: init.seed.kyoutaku,
         points: init.ten.iter().map(|x| x * 100).collect(),
-        dora: get_dora_vec(init.seed.dora_hyouji, actions)?,
-        ura_dora: get_ura_dora_vec(&end_actions)?,
+        dora: get_dora_vec(init.seed.dora_hyouji, actions, red)?,
+        ura_dora: get_ura_dora_vec(&end_actions, red)?,
     })
 }
 
@@ -361,7 +361,7 @@ fn conv_agari(v: &ActionAGARI, oya: Player) -> ConvResult<Agari> {
             .fold(0, |sum, YakuPair { level, .. }| sum + level.get_number());
         (yaku, conv_ranked_score_yakuman(v, num, oya))
     } else {
-        panic!("unexpected");
+        return Err(ConvError::InvalidRoundFormat);
     };
 
     Ok(Agari {
@@ -432,8 +432,8 @@ fn conv_round_result(actions: &[Action]) -> ConvResult<RoundResult> {
     Err(ConvError::InvalidRoundFormat)
 }
 
-fn conv_tiles(xs: &[Hai]) -> ConvResult<Vec<Tile>> {
-    xs.iter().map(|&x| conv_hai_to_tile(x, true)).collect()
+fn conv_tiles(xs: &[Hai], red: bool) -> ConvResult<Vec<Tile>> {
+    xs.iter().map(|&x| conv_hai_to_tile(x, red)).collect()
 }
 
 // tenhou json's initial hand order:
@@ -466,7 +466,7 @@ fn conv_dir(d: crate::xml_format::model::Direction) -> crate::tenhou_format::mod
     }
 }
 
-fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<OutgoingTile>)> {
+fn replay_actions(actions: &[&Action], red: bool) -> ConvResult<(Vec<IncomingTile>, Vec<OutgoingTile>)> {
     let mut incoming = vec![];
     let mut outgoing = vec![];
     let mut reach_declared = false;
@@ -475,7 +475,7 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
     for a in actions {
         match a {
             Action::DRAW(x) => {
-                let tile = conv_hai_to_tile(x.hai, true)?;
+                let tile = conv_hai_to_tile(x.hai, red)?;
                 incoming.push(IncomingTile::Tsumo(tile));
                 last_draw = Some(x.hai);
             }
@@ -489,7 +489,7 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
                         }
                     }
                     _ => {
-                        let tile = conv_hai_to_tile(x.hai, true)?;
+                        let tile = conv_hai_to_tile(x.hai, red)?;
                         if reach_declared {
                             outgoing.push(OutgoingTile::Riichi(tile))
                         } else {
@@ -520,9 +520,9 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
 
                         let incoming_tile = IncomingTile::Chii {
                             combination: (
-                                conv_hai_to_tile(orders.0, true)?,
-                                conv_hai_to_tile(orders.1, true)?,
-                                conv_hai_to_tile(orders.2, true)?,
+                                conv_hai_to_tile(orders.0, red)?,
+                                conv_hai_to_tile(orders.1, red)?,
+                                conv_hai_to_tile(orders.2, red)?,
                             ),
                         };
                         incoming.push(incoming_tile);
@@ -536,9 +536,9 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
                         let dir = conv_dir(src_dir);
                         // mjlog: sorted in ascending order.
                         // tenhou json: the placement order on the board.
-                        if called.is_number5() {
-                            let called_tile = conv_hai_to_tile(called, true)?;
-                            let unused_tile = conv_hai_to_tile(unused, true)?;
+                        if red && called.is_number5() {
+                            let called_tile = conv_hai_to_tile(called, red)?;
+                            let unused_tile = conv_hai_to_tile(unused, red)?;
                             let tile = called_tile.to_black();
 
                             if unused_tile.is_red() {
@@ -571,7 +571,7 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
                             }
                         } else {
                             // combination, called, unused, all the same
-                            let tile = conv_hai_to_tile(called, true)?;
+                            let tile = conv_hai_to_tile(called, red)?;
                             incoming.push(IncomingTile::Pon {
                                 dir,
                                 combination: (tile, tile, tile),
@@ -588,9 +588,9 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
 
                         // mjlog: sorted in ascending order.
                         // tenhou json: the placement order on the board.
-                        if called.is_number5() {
-                            let called_tile = conv_hai_to_tile(called, true)?;
-                            let added_tile = conv_hai_to_tile(added, true)?;
+                        if red && called.is_number5() {
+                            let called_tile = conv_hai_to_tile(called, red)?;
+                            let added_tile = conv_hai_to_tile(added, red)?;
                             let tile = called_tile.to_black();
 
                             if added_tile.is_red() {
@@ -632,7 +632,7 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
                             }
                         } else {
                             // combination, called, added, all the same
-                            let tile = conv_hai_to_tile(called, true)?;
+                            let tile = conv_hai_to_tile(called, red)?;
                             outgoing.push(OutgoingTile::Kakan {
                                 dir,
                                 combination: (tile, tile, tile),
@@ -642,8 +642,8 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
                     }
                     Meld::Daiminkan { dir: src_dir, hai } => {
                         let dir = conv_dir(src_dir);
-                        if hai.is_number5() {
-                            let called_tile = conv_hai_to_tile(hai, true)?;
+                        if red && hai.is_number5() {
+                            let called_tile = conv_hai_to_tile(hai, red)?;
                             let tile = called_tile.to_black();
 
                             if called_tile.is_red() {
@@ -670,7 +670,7 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
                                 incoming.push(IncomingTile::Daiminkan { combination, dir });
                             }
                         } else {
-                            let tile = conv_hai_to_tile(hai, true)?;
+                            let tile = conv_hai_to_tile(hai, red)?;
                             incoming.push(IncomingTile::Daiminkan {
                                 combination: (tile, tile, tile, tile),
                                 dir,
@@ -681,7 +681,10 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
                     Meld::Ankan { hai } => {
                         // NOT CLEAR
                         // I think the red 5 is always recorded when ankan of 5.
-                        outgoing.push(OutgoingTile::Ankan(conv_hai_to_tile(hai, true)?.to_red()))
+                        outgoing.push(OutgoingTile::Ankan({
+                            let tile = conv_hai_to_tile(hai, red)?;
+                            if red { tile.to_red() } else { tile }
+                        }))
                     }
                 }
             }
@@ -697,19 +700,19 @@ fn replay_actions(actions: &[&Action]) -> ConvResult<(Vec<IncomingTile>, Vec<Out
     Ok((incoming, outgoing))
 }
 
-fn conv_round_players(actions: &[Action]) -> ConvResult<Vec<RoundPlayer>> {
+fn conv_round_players(actions: &[Action], red: bool) -> ConvResult<Vec<RoundPlayer>> {
     let init_action = actions[0].as_init().unwrap();
 
     let mut players = vec![];
     for (i, h) in init_action.hai.iter().enumerate() {
-        let mut hand = conv_tiles(h)?;
+        let mut hand = conv_tiles(h, red)?;
         hand.sort_by_key(get_initial_hand_order);
 
         let player_actions: Vec<&Action> = actions
             .iter()
             .filter(|x| is_valid_player_action(x, Player::new(i as u8)))
             .collect();
-        let (incoming, outgoing) = replay_actions(&player_actions)?;
+        let (incoming, outgoing) = replay_actions(&player_actions, red)?;
 
         players.push(RoundPlayer {
             hand,
@@ -720,19 +723,19 @@ fn conv_round_players(actions: &[Action]) -> ConvResult<Vec<RoundPlayer>> {
     Ok(players)
 }
 
-fn conv_round(actions: &[Action]) -> ConvResult<Round> {
+fn conv_round(actions: &[Action], red: bool) -> ConvResult<Round> {
     Ok(Round {
-        settings: conv_round_setting(actions)?,
-        players: conv_round_players(actions)?,
+        settings: conv_round_setting(actions, red)?,
+        players: conv_round_players(actions, red)?,
         result: conv_round_result(actions)?,
     })
 }
 
-fn conv_rounds(actions: &[Action], indices: &[(usize, usize)]) -> ConvResult<Vec<Round>> {
+fn conv_rounds(actions: &[Action], indices: &[(usize, usize)], red: bool) -> ConvResult<Vec<Round>> {
     let mut rounds = vec![];
 
     for &(start, end) in indices {
-        rounds.push(conv_round(&actions[start..end])?);
+        rounds.push(conv_round(&actions[start..end], red)?);
     }
 
     Ok(rounds)
@@ -822,7 +825,7 @@ pub fn conv_to_tenhou_json(mjlog: &Mjlog) -> ConvResult<TenhouJson> {
     Ok(TenhouJson {
         ver: 2.3, // Using this conversion system
         reference: String::new(),
-        rounds: conv_rounds(&mjlog.actions, &round_indices)?,
+        rounds: conv_rounds(&mjlog.actions, &round_indices, !action_go.settings.no_red)?,
         connections: conv_connections(&mjlog.actions, &round_indices)?,
         ratingc: "PF4".to_string(), // What does this mean?
         rule: conv_rule(&action_go.settings)?,

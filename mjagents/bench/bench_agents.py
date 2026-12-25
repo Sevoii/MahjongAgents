@@ -14,6 +14,7 @@ import json
 import time
 
 from mjagents import default_env_factory, load_agent, play_match
+from mjagents.registry import agent_labels, agent_options
 
 
 def bench(name: str, games: int, slots: int, device: str, threads, seed: int, agent_args: dict,
@@ -60,18 +61,13 @@ def main(argv=None):
     ap.add_argument("--json", default=None)
     ap.add_argument("--warmup", type=int, default=8, help="untimed games first (graph captures etc.); 0 = none")
     a = ap.parse_args(argv)
-    cfg = {n: {} for n in a.agents}
-    for kv in a.agent_arg:
-        key, _, val = kv.partition("=")
-        n, _, k = key.partition(".")
-        try:
-            val = json.loads(val)
-        except ValueError:
-            pass
-        cfg.setdefault(n, {})[k] = val
+    try:
+        cfg = agent_options(a.agents, a.agent_arg)
+    except ValueError as e:
+        ap.error(str(e))
     rows = []
-    for n in a.agents:
-        r = bench(n, a.games, a.slots or a.games, a.device, a.threads, a.seed, cfg.get(n, {}), a.warmup, a.lanes)
+    for label, n in zip(agent_labels(a.agents), a.agents):
+        r = bench(n, a.games, a.slots or a.games, a.device, a.threads, a.seed, cfg[label], a.warmup, a.lanes)
         rows.append(r)
         print(f"{r['agent']:>14} {r['device']:>5} {r['games']:>4} games / {r['slots']:>3} slots  "
               f"{r['seconds']:>8.1f} s  {r['games_per_s']:>7.3f} games/s  {r['rounds_per_s']:>7.2f} rounds/s "

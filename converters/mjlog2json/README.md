@@ -12,8 +12,9 @@ mjlog XML --parse_xml--> TenhouJson <--tenhou_from_json / tenhou_to_json--> tenh
 ```
 
 Adapted from [tsubakisakura/mjlog2json](https://github.com/tsubakisakura/mjlog2json) (dual MIT / Apache-2.0; used
-here under MIT, see `LICENSE`). Our additions: the tenhou -> mjai converter (`src/mjai_format/conv.rs`, from Mortal),
-the mjai -> tenhou converter (`src/mjai_format/to_tenhou.rs`) and the pyo3 bindings.
+here under MIT, see `LICENSE`). Our additions: the tenhou -> mjai converter (`src/mjai_format/conv.rs`, derived from
+`convlog` in [Equim-chan/mjai-reviewer](https://github.com/Equim-chan/mjai-reviewer), Apache-2.0, see
+`LICENSE-APACHE`), the mjai -> tenhou converter (`src/mjai_format/to_tenhou.rs`) and the pyo3 bindings.
 
 ```python
 import mjlog2json
@@ -40,7 +41,7 @@ Build: `maturin develop --release` (or install `../` with pip / uv, which builds
   Differences from the Python: a red five in an ankan is always written last; `aka51/52/53` follow
   `start_game.aka_flag` (default on); `sc` is empty (mjai has no uma); east-only is read from
   `start_game.kyoku_first == 4` (the convention the xml -> mjai side writes) unless `east_only` is given.
-* **tenhou JSON parsing** is lenient like the Mortal parser it replaces: `ver`, `ref`, `ratingc`, `lobby`, `dan`,
+* **tenhou JSON parsing** is lenient like the convlog parser it replaces: `ver`, `ref`, `ratingc`, `lobby`, `dan`,
   `rate`, `sx`, `sc` may be missing; `rule.aka` stands for all three red fives; a win may have no rank and no yaku;
   unknown yaku names are skipped and an unknown draw reason reads as `流局`. Malformed melds and win lists are errors,
   never panics.
