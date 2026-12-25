@@ -8,11 +8,13 @@
 //! * [`state`]: per-seat table state and event application (port of `table_state.hpp` and `mjai_session.cpp`).
 //! * [`projection`]: frame cells, legal mask, yaku check (port of `projection.cpp`).
 //! * [`session`]: `MikiriEncoder` (frames, decision gating, pending riichi, policy id -> MJAI action).
+//! * [`seats`]: every seat of a batched VecEnv, from poll arrays to frames and engine moves.
 //! * `py` (feature `python`): the Python module `miai_rs`.
 
 pub mod dp_distance;
 pub mod event;
 pub mod projection;
+pub mod seats;
 pub mod session;
 pub mod state;
 

@@ -18,6 +18,8 @@ the same network with
 * fp16 only: the embedding, the norms, the split into heads (with rotation and ring writes) and the temporal attention
   are CUDA kernels (``kernels.py``; ``kernels=False`` runs the torch versions). The attention reads each stream's
   history where it lies in the ring instead of copying all ``window`` slots of it out first;
+* ``cublas=True`` (experimental, fp16 only, off by default): the blocks' matrix products also sum in fp16
+  (``mjagents.cublas``), twice the rate on GeForce tensor cores for about twice the rounding error;
 * no host synchronization inside ``step`` (resets via ``torch.where``), so it can be captured;
 * ``step(..., n_out=n)`` returns logits for the first ``n`` rows only: the other rows (frames whose logits nobody
   reads) stop after the last layer has written its k / v, skipping the rest of that layer and the readout;
@@ -66,9 +68,11 @@ class FastMikiri:
     kept). ``graphs=False`` runs eagerly (on CPU use the reference instead)."""
 
     def __init__(self, net: MikiriNet, n_streams: int = 0, graphs: Optional[bool] = None,
-                 buckets=BUCKETS, precision: str = "tf32", kernels: bool = True):
+                 buckets=BUCKETS, precision: str = "tf32", kernels: bool = True, cublas: bool = False):
         if precision not in ("tf32", "fp16"):
             raise ValueError(f"precision must be 'tf32' or 'fp16', got {precision!r}")
+        if cublas and (precision != "fp16" or net.device.type != "cuda"):
+            raise ValueError("cublas=True needs precision='fp16' and a CUDA device")
         self.precision = precision
         self.net, self.a = net, net.spec
         a = self.a
@@ -106,6 +110,10 @@ class FastMikiri:
             except (OSError, RuntimeError) as e:
                 without_kernels("miai", e)
                 self.kernels = False
+        self.gemm = None
+        if cublas:
+            from mjagents.cublas import HalfGemm
+            self.gemm = HalfGemm()
         self.n_streams = 0
         self.kv = None
         self.pos = None
@@ -128,6 +136,8 @@ class FastMikiri:
         kv = torch.zeros(a["layers"], 2, rows, kh, self.cap, a["temporal_head_dim"], dtype=rdt, device=self.dev)
         pos = torch.zeros(rows, dtype=torch.long, device=self.dev)
         if self.kv is not None:
+            if self.dev.type == "cuda":
+                torch.cuda.synchronize()    # another lane's steps may still run on the graphs dropped below
             kv[:, :, :self.n_streams] = self.kv[:, :, :self.n_streams]
             pos[:self.n_streams] = self.pos[:self.n_streams]
         self.kv, self.pos, self.n_streams = kv, pos, n_streams
@@ -141,12 +151,20 @@ class FastMikiri:
     def _lin(self, x, name):
         return (x.to(self.mdt) @ self.wb[name].t()).float()
 
+    def _mul(self, x, name):
+        """``x @ W^T`` in the GEMM dtype."""
+        w = self.wb[name]
+        return x @ w.t() if self.gemm is None else self.gemm(x, w)
+
     def _norm(self, x):
         """Pre-norm (no gain), in the residual dtype (= the GEMM input dtype)."""
         return self.norm(x) if self.kernels else _rms(x, self.a["rms_eps"])
 
     def _res(self, x, h, name):
-        """x += h @ W^T in place, one GEMM with fp32 accumulation (the sum is rounded to the residual dtype)."""
+        """x += h @ W^T in place, one GEMM with fp32 accumulation (the sum is rounded to the residual dtype; with
+        ``cublas`` it accumulates in fp16)."""
+        if self.gemm is not None:
+            return self.gemm.add_(x, h.contiguous(), self.wb[name])
         x2 = x.view(-1, x.shape[-1])
         x2.addmm_(h.reshape(-1, h.shape[-1]), self.wb[name].t())
         return x
@@ -156,7 +174,7 @@ class FastMikiri:
         B, K, D = x.shape
         H, d = a["spatial_heads"], a["spatial_head_dim"]
         g = self.gain
-        qkv = self._norm(x) @ self.wb[p + ".qkv.weight"].t()
+        qkv = self._mul(self._norm(x), p + ".qkv.weight")
         q, k, v = qkv.unflatten(-1, (3, H, d)).unbind(2)
         if self.kernels:
             self.spatial_heads.spatial(qkv, w[p + ".q_norm"], w[p + ".k_norm"])
@@ -167,7 +185,7 @@ class FastMikiri:
         return self._res(x, o.transpose(1, 2).reshape(B, K, H * d), p + ".output.weight")
 
     def _ffn(self, x, p):
-        h = torch.relu_(self._norm(x) @ self.wb[p + ".up.weight"].t())
+        h = torch.relu_(self._mul(self._norm(x), p + ".up.weight"))
         return self._res(x, h.mul_(h), p + ".down.weight")
 
     def _temporal(self, x, p, layer, idx, slot, rope, count, n=None):
@@ -175,7 +193,7 @@ class FastMikiri:
         B, K, D = x.shape
         Hq, Hk, d = a["temporal_heads"], a["temporal_kv_heads"], a["temporal_head_dim"]
         G = Hq // Hk                                                      # q head h uses kv head h // G
-        qkv = self._norm(x) @ self.wb[p + ".qkv.weight"].t()
+        qkv = self._mul(self._norm(x), p + ".qkv.weight")
         if self.kernels:
             keys, values = self.kv[layer, 0], self.kv[layer, 1]
             q = self.temporal_heads.temporal_(qkv, self.w[p + ".q_norm"], self.w[p + ".k_norm"], rope, keys, values, idx, slot)
@@ -325,14 +343,15 @@ class FastMikiri:
         ``n_out`` rows (default all ``B``) on the device (only valid until the next ``step`` when graphs are used: copy
         or consume it first). Put the rows whose logits you need first."""
         dev = self.dev
-        cells = torch.as_tensor(cells).to(dev, non_blocking=True).long()
-        idx = torch.as_tensor(stream_idx).to(dev, non_blocking=True).long()
+        cells = torch.as_tensor(cells).to(dev, non_blocking=True)
+        idx = torch.as_tensor(stream_idx).to(dev, non_blocking=True)
         B = cells.shape[0]
-        reset = (torch.zeros(B, dtype=torch.bool) if reset is None else torch.as_tensor(reset)).to(dev).bool()
+        reset = (torch.zeros(B, dtype=torch.bool) if reset is None else torch.as_tensor(reset)).to(dev)
         mask = (torch.ones(B, self.a["actions"], dtype=torch.bool) if mask is None
-                else torch.as_tensor(mask)).to(dev, non_blocking=True).bool()
+                else torch.as_tensor(mask)).to(dev, non_blocking=True)
         n_out = B if n_out is None else min(int(n_out), B)
-        if not self.graphs:
+        if not self.graphs:    # (the copies into a graph's inputs convert the dtypes themselves)
+            cells, idx, reset, mask = cells.long(), idx.long(), reset.bool(), mask.bool()
             with _tf32(self.precision == "tf32"):
                 return self._forward(cells, idx, reset, mask, n_out)
         top = self.buckets[-1]

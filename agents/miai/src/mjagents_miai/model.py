@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""PyTorch port of the Mikiri actor network forward pass (4-player ``riichi-4p-2612`` weights).
+"""PyTorch port of the Mikiri actor network forward pass (4-player ``riichi-4p-2613`` weights).
 
 Port of Mikiri's forward pass (https://github.com/nanomena/mikiri, MIT, Copyright (c) 2026 nanomena); see
 the upstream spec ``spec/format_v1.md`` sections 2-4 and ``core/runtime.cpp`` (tag v2612). The weights are under the
@@ -40,7 +40,7 @@ import torch
 import torch.nn.functional as F
 
 PACKAGE_DIR = Path(__file__).resolve().parents[2]   # agents/miai
-DEFAULT_WEIGHTS = Path(os.environ.get("MIAI_WEIGHTS", PACKAGE_DIR / "weights" / "riichi-4p-2612.safetensors"))
+DEFAULT_WEIGHTS = Path(os.environ.get("MIAI_WEIGHTS", PACKAGE_DIR / "weights" / "riichi-4p-2613.safetensors"))
 ALPHA = 0.003
 MASKED_LOGIT = -1.0e30
 _DT = {"BF16": torch.bfloat16, "F32": torch.float32}

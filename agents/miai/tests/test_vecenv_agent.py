@@ -5,6 +5,8 @@
   ``env.step``): no fallbacks / inexact answers / move mismatches / windows without a frame.
 * ``test_fixture_replay_picks_oracle_actions``: the agent's stream machinery replays recorded streams and picks the
   recorded move on every decision (``MIAI_REPLAY_FULL=1`` for all 94 streams, default: one game + the hand-made ones).
+* ``test_direct_path_matches_dict_path``: the default path (``miai_rs.MikiriSeats``) gives the dict path's answers.
+* ``test_lanes``: two pools of games taking turns play the games one pool plays.
 * ``test_find_entry``: the MJAI move -> engine legal entry mapping (red fives, tsumogiri, kans).
 """
 from __future__ import annotations
@@ -19,9 +21,10 @@ pytest.importorskip("miai_rs")
 pytest.importorskip("riichienv_ext")
 
 from mjagents_miai import oracle  # noqa: E402
-from mjagents_miai.model import DEFAULT_WEIGHTS  # noqa: E402
+from mjagents_miai.model import DEFAULT_WEIGHTS, PACKAGE_DIR  # noqa: E402
 from mjagents_miai.vecenv import MiaiVecEnvAgent, find_entry, resolve_weights  # noqa: E402
 
+ORACLE_WEIGHTS = PACKAGE_DIR / "weights" / "riichi-4p-2612.safetensors"   # the release the fixtures were recorded with
 if not DEFAULT_WEIGHTS.exists():
     pytest.skip("Mikiri weights absent (weights/README.md)", allow_module_level=True)
 
@@ -96,6 +99,96 @@ def test_conformance_with_exact_moves():
     assert s["moves_checked"] > 0 and s["asked"] > 0
 
 
+class HashNet:
+    """Stands in for the network: pseudo-random logits from every frame the stream has had since its last reset, so that
+    a lost, reordered or changed frame changes the moves. Fast, and plays every kind of move."""
+
+    spec = {"keys": 39, "slots": 72, "actions": 684}
+
+    def __init__(self):
+        g = torch.Generator().manual_seed(1)
+        self.a = torch.randint(1, 1 << 20, (39 * 72,), generator=g)
+        self.b = torch.randint(1, 1 << 20, (684,), generator=g)
+        fam = torch.arange(684) % 20
+        self.bias = 300 * ((fam >= 4) & (fam <= 8)) + 2000 * ((fam == 9) | (fam == 10))    # riichi and kans; wins
+        self.bias[680:] = 0
+
+    def new_cache(self, n):
+        from types import SimpleNamespace
+        return SimpleNamespace(n_streams=n, kv=[], pos=torch.zeros(n, dtype=torch.long))
+
+    def step(self, cells, cache, idx, reset, mask):
+        assert cells.dtype == torch.long and reset.dtype == torch.bool and len(set(idx.tolist())) == len(idx)
+        h = torch.where(reset, 0, cache.pos[idx]) * 31 + (cells.reshape(len(idx), -1) * self.a).sum(1)
+        cache.pos[idx] = h = h % 1_000_003
+        return torch.where(mask.bool(), (h[:, None] * self.b % 1009 + self.bias).float(), -1e9)
+
+
+def _hash_agent(**kw):
+    a = MiaiVecEnvAgent(device="cpu", strict=True, **kw)
+    a.net = a._shared.net = HashNet()
+    return a
+
+
+COUNTS = ("decisions", "asked", "forced", "fallback", "inexact", "no_window", "kan_select", "forced_disagree",
+          "forced_no_frame", "moves_checked", "move_mismatch", "frames", "forwards", "new_games")
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_direct_path_matches_dict_path(threads):
+    from mjagents import default_env_factory, play_match
+
+    ref, new = _hash_agent(json=True), _hash_agent(threads=threads)
+
+    class Both:
+        def act(self, poll):
+            # some seats belong to nobody we ask: they must stay unanswered on both paths
+            ref.controlled = new.controlled = self.controlled
+            a, b = ref.act(poll), new.act(poll)
+            assert a.dtype == b.dtype and np.array_equal(a, b)
+            assert np.array_equal(ref.exact, new.exact) and new.exact.dtype == ref.exact.dtype
+            self.exact = new.exact
+            return b
+
+    from mjagents.baseline import RandomAgent
+    play_match(default_env_factory(), {"both": Both(), "random": RandomAgent(seed=3)}, "1v3", 8, seed=5, slots=16)
+    ref.reset(), new.reset()
+    play_match(default_env_factory(), {"both": Both()}, [["both"] * 4], 40, seed=50, slots=20)
+    assert {k: ref.stats[k] for k in COUNTS} == {k: new.stats[k] for k in COUNTS}
+    assert new.stats["moves_checked"] > 1000 and new.stats["fallback"] == 0
+
+
+@pytest.mark.parametrize("json", [False, True])
+def test_lanes(json):
+    from mjagents import default_env_factory, play_match
+
+    def games(lanes):
+        a = _hash_agent(json=json)
+        for k in range(1, lanes):
+            assert a.lane(k).net is a.net
+        r = play_match(default_env_factory(), {"miai": a}, [["miai"] * 4], 12, seed=9, slots=6, lanes=lanes)
+        return r.scores, sum(a.lane(k).stats["decisions"] for k in range(lanes))
+
+    (one, n1), (two, n2) = games(1), games(3)
+    assert np.array_equal(one, two) and n1 == n2
+
+
+def test_submit_checks():
+    from mjagents import default_env_factory
+
+    a, env = _hash_agent(), default_env_factory()(2, [1, 2])
+    p = env.poll()
+    a.submit(p)
+    with pytest.raises(RuntimeError, match="submit"):
+        a.submit(p)
+    with pytest.raises(RuntimeError, match="another poll"):
+        a.act(dict(p))
+    a.reset()
+    a.act(p)
+    with pytest.raises(ValueError, match="reset"):
+        a.act(default_env_factory()(3, [1, 2, 3]).poll())
+
+
 # --------------------------------------------------------------------------------------------- fixture replay
 STREAMS = (oracle.list_streams() + oracle.list_streams(handmade=True)) if oracle.OracleDir.exists() else []
 
@@ -136,12 +229,12 @@ def _replay(paths, agent):
     return n_dec
 
 
-@pytest.mark.skipif(not STREAMS, reason="data/miai_oracle fixtures absent")
+@pytest.mark.skipif(not STREAMS or not ORACLE_WEIGHTS.exists(), reason="v2612 weights or data/miai_oracle fixtures absent")
 def test_fixture_replay_picks_oracle_actions():
     full = os.environ.get("MIAI_REPLAY_FULL") == "1"
     games = [p for p in oracle.list_streams() if full or p.name.startswith("g000_")]
     hand = oracle.list_streams(handmade=True)
-    agent = MiaiVecEnvAgent(device="cpu")
+    agent = MiaiVecEnvAgent(device="cpu", weights=ORACLE_WEIGHTS)
     n = 0
     for grp in (games, hand):
         for k in range(0, len(grp), 8):

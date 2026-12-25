@@ -57,6 +57,29 @@ mod suit_table {
         TABLE.get_or_init(|| (0..KINDS * STATES).map(|_| AtomicU64::new(0)).collect())
     }
 
+    /// [`get`] for a suit that holds some of the seat's melds: the capacities `cap` count too, which is too many states
+    /// for a table. A direct-mapped cache of (key ^ value, value) pairs, so an entry torn by a race does not match.
+    pub fn get_capped(kind: usize, hand: &[i32], cap: &[i32], dp: impl FnOnce() -> Rows) -> Rows {
+        const BITS: u32 = 14;
+        static CACHE: OnceLock<Box<[[AtomicU64; 2]]>> = OnceLock::new();
+        let mut key = 4 | kind as u64;
+        for (&h, &c) in hand[..9].iter().zip(&cap[..9]) {
+            debug_assert!((0..=4).contains(&h) && (0..=4).contains(&c));
+            key = key << 6 | (h << 3 | c) as u64;
+        }
+        let cache = CACHE.get_or_init(|| (0..1usize << BITS).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect());
+        let slot = &cache[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BITS)) as usize];
+        let w = slot[1].load(Ordering::Relaxed);
+        if slot[0].load(Ordering::Relaxed) ^ w == key {
+            return unpack(w);
+        }
+        let r = dp();
+        let w = pack(&r);
+        slot[0].store(key ^ w, Ordering::Relaxed);
+        slot[1].store(w, Ordering::Relaxed);
+        r
+    }
+
     #[inline]
     fn pack(r: &Rows) -> u64 {
         let mut w = 1u64 << 63;
@@ -97,6 +120,48 @@ mod suit_table {
         let r = dp();
         slot.store(pack(&r), Ordering::Relaxed);
         r
+    }
+}
+
+/// [`capped_suit_01_triple`] of suits without the seat's own melds, after a forced route took its tiles: 9 counts and one
+/// of 18 capacity patterns, so a hand's 34 edits and its neighbours keep asking for the same few. A direct-mapped cache;
+/// an entry holds its whole key, so a hit is exact and a race only costs a recomputation.
+mod triple_cache {
+    use super::capped_suit_01_triple;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+
+    const BITS: u32 = 16;
+    static CACHE: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+    #[inline]
+    pub fn get(pattern: usize, hand: &[i32; 9], cap: &[i32]) -> [i32; 3] {
+        let mut key = pattern as u64;
+        for &c in hand {
+            key = key << 3 | c as u64; // counts are 0..=4
+        }
+        // 5 + 27 bits of key, 18 bits of value, bit 63 = filled
+        let cache = CACHE.get_or_init(|| (0..1usize << BITS).map(|_| AtomicU64::new(0)).collect());
+        let slot = &cache[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BITS)) as usize];
+        let w = slot.load(Ordering::Relaxed);
+        if w >> 18 == key | 1 << 45 {
+            return [(w & 63) as i32, (w >> 6 & 63) as i32, (w >> 12 & 63) as i32];
+        }
+        let v = capped_suit_01_triple(hand, cap);
+        let packed = v[0] as u64 | (v[1] as u64) << 6 | (v[2] as u64) << 12;
+        slot.store((key | 1 << 45) << 18 | packed, Ordering::Relaxed);
+        v
+    }
+}
+
+/// The capacity pattern of suit `s` once route `r` took its tiles: a run (0..=6), a triplet (7..=15), 123456789 (16) or
+/// nothing (17).
+#[inline]
+fn route_pattern(r: usize, s: usize) -> usize {
+    match r {
+        0..=15 => r,
+        _ if r - 16 == s => 16,
+        _ => 17,
     }
 }
 
@@ -195,6 +260,25 @@ fn pung_stats(items: impl Iterator<Item = (i32, i32)>) -> PungStats {
     (n3, n2_only, c1, c2, c3, best_cap2)
 }
 
+/// `pung_stats` after one tile's count went from `old` to `new` (one apart) at capacity `cap`; None when it has to be
+/// counted again (the best pair among the capacity-2 tiles may have changed).
+#[inline]
+fn edit_stats(mut st: PungStats, old: i32, new: i32, cap: i32) -> Option<PungStats> {
+    if cap == 2 {
+        return None;
+    }
+    if cap >= 3 {
+        let by = new - old;
+        match old.max(new) {
+            1 => st.2 += by,
+            2 => st.3 += by,
+            3 => st.4 += by,
+            _ => {}
+        }
+    }
+    Some(st)
+}
+
 /// Capacity-aware pung/pair DP over `len` ranks (up to 9).
 fn pung_dp(hand: &[i32], cap: &[i32], len: usize) -> Rows {
     let (n3, n2_only, c1, c2, c3, best_cap2) = pung_stats((0..len).map(|r| (hand[r], cap[r])));
@@ -237,14 +321,6 @@ fn pung_pair_cost_core(stats: PungStats, num_sets: i32) -> i32 {
 /// Exact missing-tile cost for `num_sets` pungs and one pair under `cap` over `len` tiles.
 fn pung_pair_cost(hand: &[i32], cap: &[i32], len: usize, num_sets: i32) -> i32 {
     pung_pair_cost_core(pung_stats((0..len).map(|r| (hand[r], cap[r]))), num_sets)
-}
-
-/// Same over a masked subset of 34 tiles.
-fn pung_pair_cost_masked(hand: &[i32], cap: &[i32], mask: &[bool; 34], num_sets: i32) -> i32 {
-    pung_pair_cost_core(
-        pung_stats((0..34).filter(|&t| mask[t]).map(|t| (hand[t], cap[t]))),
-        num_sets,
-    )
 }
 
 /// Exact [3] costs (pair, 1 set, 1 set + pair) for a 9-rank suit under arbitrary capacity.
@@ -840,7 +916,8 @@ pub fn compute_private_distances(
 
     let suit_normal_dp = |sh: &[i32], s: usize| -> Rows {
         if suit_blocked[s] {
-            return physical_suit_dp(sh, &capacity[9 * s..9 * s + 9], true, 3);
+            let c = &capacity[9 * s..9 * s + 9];
+            return suit_table::get_capped(suit_table::NORMAL, sh, c, || physical_suit_dp(sh, c, true, 3));
         }
         suit_table::get(suit_table::NORMAL, sh, || physical_suit_dp(sh, &CAP4, true, 4))
     };
@@ -849,7 +926,7 @@ pub fn compute_private_distances(
         if suit_blocked[s] {
             let c = &capacity[9 * s..9 * s + 9];
             let tcap = [0, c[1], c[2], c[3], c[4], c[5], c[6], c[7], 0];
-            return physical_suit_dp(sh, &tcap, true, 3);
+            return suit_table::get_capped(suit_table::NORMAL, sh, &tcap, || physical_suit_dp(sh, &tcap, true, 3));
         }
         suit_table::get(suit_table::TANYAO, sh, || unrestricted_tanyao_suit_dp(sh))
     };
@@ -999,6 +1076,15 @@ pub fn compute_private_distances(
         (num_sets - 1).max(0)
     };
 
+    let route_triple = |r: usize, s: usize, rh: &[i32; 9], cap: &[i32]| -> [i32; 3] {
+        if suit_blocked[s] {
+            capped_suit_01_triple(rh, cap)
+        } else {
+            triple_cache::get(route_pattern(r, s), rh, cap)
+        }
+    };
+    let base_honor_triple = pung_pair_01_triple(&hand34[27..], &capacity[27..], 7);
+
     // The 19 capacity-exact forced routes (0..6 sanshoku_doujun, 7..15 sanshoku_doukou, 16..18 ittsu).
     let mut routes: Vec<Route> = (0..19).map(|_| Route::new()).collect();
     for r in 0..19i32 {
@@ -1044,12 +1130,11 @@ pub fn compute_private_distances(
             continue;
         }
         for s in 0..3usize {
-            rt.base_triple[s] = capped_suit_01_triple(
-                &rt.rem_hand[9 * s..9 * s + 9],
-                &rt.rem_cap[9 * s..9 * s + 9],
-            );
+            let mut rh = [0i32; 9];
+            rh.copy_from_slice(&rt.rem_hand[9 * s..9 * s + 9]);
+            rt.base_triple[s] = route_triple(r as usize, s, &rh, &rt.rem_cap[9 * s..9 * s + 9]);
         }
-        rt.base_triple[3] = pung_pair_01_triple(&rt.rem_hand[27..], &rt.rem_cap[27..], 7);
+        rt.base_triple[3] = base_honor_triple; // no route takes an honor
         for g in 0..4usize {
             let mut oth = [INF; 3];
             for s in 0..4usize {
@@ -1070,12 +1155,10 @@ pub fn compute_private_distances(
     }
 
     // Whole-hand masks and meld eligibility flags for yakuman & shousangen.
-    let mut mask_all = [false; 34];
     let mut mask_term = [false; 34];
     let mut mask_non_drg = [false; 34];
     let mut mask_non_wind = [false; 34];
     for t in 0..34usize {
-        mask_all[t] = true;
         mask_term[t] = is_terminal(t);
         mask_non_drg[t] = t < 31;
         mask_non_wind[t] = t < 27 || t >= 31;
@@ -1114,6 +1197,63 @@ pub fn compute_private_distances(
         if best >= 0 { 2 - best } else { INF }
     };
 
+    // Whole-hand counts of the unedited hand; an edit changes them at one tile.
+    let all_stats = |h: &[i32; 34]| pung_stats((0..34).map(|t| (h[t], capacity[t])));
+    let term_stats =
+        |h: &[i32; 34]| pung_stats((0..34).filter(|&t| mask_term[t]).map(|t| (h[t], capacity[t])));
+    let base_all = all_stats(hand34);
+    let base_term = term_stats(hand34);
+    let (mut base_k1, mut base_k2) = (0, 0);
+    let (mut base_ok, mut base_op) = (0, 0);
+    let (mut cap_all_1, mut cap_any_2) = (true, false);
+    let mut n4 = 0;
+    let mut base_qc = [0i32; 5]; // [c]: capacity-4 tiles held at least c times
+    for t in 0..34usize {
+        base_k1 += b(hand34[t] >= 1);
+        base_k2 += b(hand34[t] >= 2);
+        if is_orphan(t) {
+            cap_all_1 &= capacity[t] >= 1;
+            cap_any_2 |= capacity[t] >= 2;
+            base_ok += b(hand34[t] > 0);
+            base_op += b(hand34[t] >= 2);
+        }
+        if capacity[t] == 4 {
+            n4 += 1;
+            for c in 1..5 {
+                base_qc[c] += b(hand34[t] >= c as i32);
+            }
+        }
+    }
+    let honors_cost = |h: &[i32; 34]| -> i32 {
+        let mut cost = pung_pair_cost(&h[27..], &capacity[27..], 7, num_sets);
+        if meld_count == 0 {
+            cost = cost.min((27..34).map(|t| (2 - h[t]).max(0)).sum());
+        }
+        cost
+    };
+    let green_cost = |h: &[i32; 34]| -> i32 {
+        let gh = GREEN_TILES.map(|t| h[t]);
+        let gc = GREEN_TILES.map(|t| capacity[t]);
+        let mut best = INF;
+        for r in 0..=num_sets {
+            if r > gc[0] || r > gc[1] || r > gc[2] {
+                break;
+            }
+            let miss = (r - gh[0]).max(0) + (r - gh[1]).max(0) + (r - gh[2]).max(0);
+            let mut rgh = [0i32; 6];
+            let mut rgc = [0i32; 6];
+            for i in 0..6usize {
+                let used = if i < 3 { r } else { 0 };
+                rgh[i] = (gh[i] - used).max(0);
+                rgc[i] = gc[i] - used;
+            }
+            best = best.min(miss + pung_pair_cost(&rgh, &rgc, 6, num_sets - r));
+        }
+        best
+    };
+    let base_honors_cost = if honors_only_melds { honors_cost(hand34) } else { INF };
+    let base_green_cost = if green_melds_ok { green_cost(hand34) } else { INF };
+
     // Evaluate all 16 families for one hand (delta == 0 -> seat, or single-tile edit at `tile`).
     let eval_lane = |tile: usize, delta: i32| -> [i32; NUM_DISTANCE_FAMILIES] {
         let mut out = [INF; NUM_DISTANCE_FAMILIES];
@@ -1123,6 +1263,9 @@ pub fn compute_private_distances(
             h[tile] += delta;
         }
         let g = if delta == 0 { 3 } else { group_of(tile) };
+        let (old, new) = (hand34[tile], h[tile]);
+        // what the edit adds to "tiles held at least c times"
+        let held = |c: i32| b(new >= c) - b(old >= c);
 
         let local_norm = if delta == 0 {
             base_norm[3]
@@ -1147,11 +1290,7 @@ pub fn compute_private_distances(
 
         // 1. Chiitoi
         if meld_count == 0 {
-            let (mut k1, mut k2) = (0, 0);
-            for t in 0..34usize {
-                k1 += b(h[t] >= 1);
-                k2 += b(h[t] >= 2);
-            }
+            let (k1, k2) = (base_k1 + held(1), base_k2 + held(2));
             out[1] = 7 - k2 + (7 - k1).max(0);
         }
 
@@ -1211,7 +1350,12 @@ pub fn compute_private_distances(
         }
 
         // Shared capacity-exact all-pung + pair cost (used by toitoi, sanankou, suuankou).
-        let pure_cost = pung_pair_cost_masked(&h, &capacity, &mask_all, num_sets);
+        let all = if delta == 0 {
+            base_all
+        } else {
+            edit_stats(base_all, old, new, capacity[tile]).unwrap_or_else(|| all_stats(&h))
+        };
+        let pure_cost = pung_pair_cost_core(all, num_sets);
 
         // 7. Toitoi
         if toitoi_allowed {
@@ -1229,6 +1373,11 @@ pub fn compute_private_distances(
         }
 
         // 9. Ittsu, 10. Sanshoku doujun, 11. Sanshoku doukou
+        let honor_triple = if delta != 0 && g == 3 {
+            pung_pair_01_triple(&h[27..], &capacity[27..], 7)
+        } else {
+            base_honor_triple
+        };
         for r in 0..19usize {
             let rt = &routes[r];
             if !rt.valid {
@@ -1245,12 +1394,9 @@ pub fn compute_private_distances(
                     let mut rh = [0i32; 9];
                     rh.copy_from_slice(&rt.rem_hand[9 * g..9 * g + 9]);
                     rh[tile - 9 * g] = (h[tile] - need).max(0);
-                    loc = capped_suit_01_triple(&rh, &rt.rem_cap[9 * g..9 * g + 9]);
+                    loc = route_triple(r, g, &rh, &rt.rem_cap[9 * g..9 * g + 9]);
                 } else {
-                    let mut rh = [0i32; 7];
-                    rh.copy_from_slice(&rt.rem_hand[27..34]);
-                    rh[tile - 27] = (h[tile] - need).max(0);
-                    loc = pung_pair_01_triple(&rh, &rt.rem_cap[27..], 7);
+                    loc = honor_triple;
                 }
             }
             let oth = &rt.other[g];
@@ -1288,47 +1434,24 @@ pub fn compute_private_distances(
             }
             if closed && num_sets >= 1 && (num_sets - 1 + closed_kan_count) >= 3 {
                 let k_rem = num_sets - 1;
-                // `pung_stats` of (h, capacity) over all 34 tiles, adjusted per run below for its 3 tiles (as
-                // `pung_pair_cost_masked` over the hand without the run); best_cap2 from prefix / suffix maxima
-                let add = |st: &mut [i32; 5], hh: i32, cc: i32, sign: i32| {
-                    if cc >= 3 {
-                        st[0] += sign;
-                        st[2] += sign * b(hh >= 1);
-                        st[3] += sign * b(hh >= 2);
-                        st[4] += sign * b(hh >= 3);
-                    } else if cc == 2 {
-                        st[1] += sign;
-                    }
-                };
-                let cap2 = |hh: i32, cc: i32| -> i32 { if cc == 2 { hh.min(2) } else { -1 } };
-                let mut tot = [0i32; 5]; // n3, n2_only, c1, c2, c3
-                let mut pre = [-1i32; 35];
-                let mut suf = [-1i32; 35];
-                for t in 0..34usize {
-                    add(&mut tot, h[t], capacity[t], 1);
-                    pre[t + 1] = pre[t].max(cap2(h[t], capacity[t]));
-                }
-                for t in (0..34usize).rev() {
-                    suf[t] = suf[t + 1].max(cap2(h[t], capacity[t]));
-                }
+                // `pung_pair_cost_masked` over the hand without the run. A closed hand's capacities are 4, or 0 for its
+                // closed kans, so taking a copy leaves every tile a possible pung and only the "held at least c times"
+                // counts move: a tile held c times (1..=3) leaves the c-th.
+                debug_assert!(capacity.iter().all(|&c| c == 4 || c == 0));
+                let (n3, n2_only, c1, c2, c3, _) = all;
                 for s in 0..3usize {
                     for start in 0..7usize {
                         let t0 = 9 * s + start;
                         if capacity[t0] < 1 || capacity[t0 + 1] < 1 || capacity[t0 + 2] < 1 {
                             continue;
                         }
+                        let mut held = [0i32, c1, c2, c3, 0];
                         let miss = b(h[t0] == 0) + b(h[t0 + 1] == 0) + b(h[t0 + 2] == 0);
-                        let mut st = tot;
-                        let mut best_cap2 = pre[t0].max(suf[t0 + 3]);
                         for t in t0..t0 + 3 {
-                            let (nh, nc) = ((h[t] - 1).max(0), capacity[t] - 1);
-                            add(&mut st, h[t], capacity[t], -1);
-                            add(&mut st, nh, nc, 1);
-                            best_cap2 = best_cap2.max(cap2(nh, nc));
+                            held[h[t] as usize] -= 1;
                         }
-                        let rem_cost =
-                            pung_pair_cost_core((st[0], st[1], st[2], st[3], st[4], best_cap2), k_rem);
-                        best_sa = best_sa.min((miss + rem_cost).min(INF));
+                        let st = (n3, n2_only, held[1], held[2], held[3], -1);
+                        best_sa = best_sa.min((miss + pung_pair_cost_core(st, k_rem)).min(INF));
                     }
                 }
             }
@@ -1381,15 +1504,10 @@ pub fn compute_private_distances(
 
             // 15.1 Kokushi musou (respecting owned-copy capacity)
             if meld_count == 0 {
-                let (mut cap_all_1, mut cap_any_2) = (true, false);
-                let (mut ok, mut op) = (0, 0);
-                for t in 0..34usize {
-                    if is_orphan(t) {
-                        cap_all_1 &= capacity[t] >= 1;
-                        cap_any_2 |= capacity[t] >= 2;
-                        ok += b(h[t] > 0);
-                        op += b(h[t] >= 2);
-                    }
+                let (mut ok, mut op) = (base_ok, base_op);
+                if is_orphan(tile) {
+                    ok += held(1);
+                    op += held(2);
                 }
                 if cap_all_1 && cap_any_2 {
                     yk = yk.min(14 - ok - b(op > 0));
@@ -1467,44 +1585,22 @@ pub fn compute_private_distances(
 
             // 15.5 Tsuuiisou (standard + 7 honor pairs)
             if honors_only_melds {
-                yk = yk.min(pung_pair_cost(&h[27..], &capacity[27..], 7, num_sets));
-                if meld_count == 0 {
-                    let mut h7p = 0;
-                    for t in 27..34usize {
-                        h7p += (2 - h[t]).max(0);
-                    }
-                    yk = yk.min(h7p);
-                }
+                yk = yk.min(if g == 3 && delta != 0 { honors_cost(&h) } else { base_honors_cost });
             }
 
             // 15.6 Chinroutou
             if term_melds_ok {
-                yk = yk.min(pung_pair_cost_masked(&h, &capacity, &mask_term, num_sets));
+                let term = if delta == 0 || !mask_term[tile] {
+                    base_term
+                } else {
+                    edit_stats(base_term, old, new, capacity[tile]).unwrap_or_else(|| term_stats(&h))
+                };
+                yk = yk.min(pung_pair_cost_core(term, num_sets));
             }
 
             // 15.7 Ryuuiisou
             if green_melds_ok {
-                let mut gh = [0i32; 6];
-                let mut gc = [0i32; 6];
-                for i in 0..6usize {
-                    gh[i] = h[GREEN_TILES[i]];
-                    gc[i] = capacity[GREEN_TILES[i]];
-                }
-                for r in 0..=num_sets {
-                    if r > gc[0] || r > gc[1] || r > gc[2] {
-                        break;
-                    }
-                    let miss = (r - gh[0]).max(0) + (r - gh[1]).max(0) + (r - gh[2]).max(0);
-                    let mut rgh = [0i32; 6];
-                    let mut rgc = [0i32; 6];
-                    for i in 0..6usize {
-                        let used = if i < 3 { r } else { 0 };
-                        rgh[i] = (gh[i] - used).max(0);
-                        rgc[i] = gc[i] - used;
-                    }
-                    let rem = pung_pair_cost(&rgh, &rgc, 6, num_sets - r);
-                    yk = yk.min(miss + rem);
-                }
+                yk = yk.min(if delta != 0 && is_green(tile) { green_cost(&h) } else { base_green_cost });
             }
 
             // 15.8 Chuuren poutou
@@ -1527,23 +1623,19 @@ pub fn compute_private_distances(
                         kakan_miss += (1 - h[pon_target[m] as usize]).max(0);
                     }
                 }
-                let (mut n4, mut qc1, mut qc2, mut qc3, mut qc4) = (0, 0, 0, 0, 0);
-                for t in 0..34usize {
-                    if capacity[t] == 4 {
-                        n4 += 1;
-                        qc1 += b(h[t] >= 1);
-                        qc2 += b(h[t] >= 2);
-                        qc3 += b(h[t] >= 3);
-                        qc4 += b(h[t] >= 4);
+                let mut qc = base_qc;
+                if capacity[tile] == 4 {
+                    for c in 1..5 {
+                        qc[c] += held(c as i32);
                     }
                 }
                 if n4 >= num_sets {
-                    let quad_sav = qc1.min(num_sets)
-                        + qc2.min(num_sets)
-                        + qc3.min(num_sets)
-                        + qc4.min(num_sets);
+                    let quad_sav = qc[1].min(num_sets)
+                        + qc[2].min(num_sets)
+                        + qc[3].min(num_sets)
+                        + qc[4].min(num_sets);
                     let q_pair_sav = if n4 > num_sets {
-                        b(qc1 > num_sets) + b(qc2 > num_sets)
+                        b(qc[1] > num_sets) + b(qc[2] > num_sets)
                     } else {
                         -1
                     };
