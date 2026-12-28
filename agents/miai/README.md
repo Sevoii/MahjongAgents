@@ -56,6 +56,24 @@ asked / forced rows, `fallback`, `inexact`, `no_window`, `forced_disagree`, `mov
 batched forwards, and the seconds in events / network / decision. One KV-cache slot per (game, seat); a poll's frames run through `MikiriNet.step` in
 batches across streams.
 
+**Values and temperature: `outcome=True`** (off by default). The weights also hold an outcome decoder next to the actor. With this
+option the agent runs its value and temperature heads (not the ending and danger heads):
+
+```python
+agent = load_agent("miai", outcome=True)
+actions = agent.act(env.poll())
+agent.value, agent.temperature        # float32 per decision row
+```
+
+* `value`: the final reward the network expects for the seat.
+* `temperature`: reward per nat, which turns a gap in log-probability into one in reward: by the policy, action `a` is worth
+  `temperature * (log p(a) - log p(b))` more than `b` (for legal actions: `temperature` times their logits' difference).
+
+Both are in the unit of the reward the bot plays for, so numbers of different bots do not compare. They are NaN on rows
+the network was not asked about: seats the agent does not control, and the discard that follows its own riichi.
+`MikiriNet.from_safetensors(outcome=True)` is the same switch on the network: `step` (and `FastMikiri.step`) then return
+`(logits, Outcome)`, which also has `value_probs`, the distribution behind the mean, over `net.outcome.bins`.
+
 `miai_rs.MikiriSeats` turns a poll's arrays into frames and picks the engine moves, with no Python object per event or
 frame: about 8.5 us per frame on one core, against about 25 for the dict path it replaced. `json=True` keeps that path as the
 reference. `threads=4` spreads the encoding over cores (about 4 us). `play_match(lanes=2)` splits the games into pools that
@@ -98,6 +116,7 @@ uv run pytest agents/miai/tests -q      # skipped parts: no weights / fixtures p
 cargo test --release -p miai_rs
 ```
 
+`test_outcome.py` (value and temperature: recorded upstream numbers, fast path and agent against the reference),
 `test_vecenv_agent.py` (conformance with exact moves, replay of the fixture streams picking the oracle's action on every
 decision, the move -> legal entry mapping, no C++ imports), `test_dp.py` (hand DPs vs `dp_cases.npz`: 200k random hands + edge hands), `test_projection.py` (Rust encoder vs
 fixtures on all streams), `test_oracle_fixtures.py`, `test_model_parity.py` (CPU subset by default,

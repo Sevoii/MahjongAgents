@@ -115,7 +115,7 @@ def find_entry(mv: dict, lo: int, hi: int, lt, ltile, lcons, lts) -> Optional[in
 
 class _Stream:
     __slots__ = ("seat", "slot", "enc", "tracker", "frames", "logits", "table", "pending", "riichi", "sent", "opening",
-                 "detail", "pid")
+                 "detail", "pid", "outcome")
 
     def __init__(self, seat, slot, enc):
         self.seat, self.slot, self.enc = seat, slot, enc
@@ -129,6 +129,7 @@ class _Stream:
         self.opening = False       # nothing played yet this round
         self.detail = None         # the move chosen on the stream's last decision row
         self.pid = None            # its policy id (None for a released riichi discard)
+        self.outcome = None        # (value, temperature) of the last decision frame since the poll began
 
 
 class _Net:
@@ -162,13 +163,16 @@ class MiaiVecEnvAgent:
     """Mikiri for the (game, seat) streams it controls. ``controlled``: bool[n_games, 4], a callable of the poll, or
     None for every seat. After ``act`` the attribute ``exact`` (int32[n_decisions]) holds, per answered row, the index
     in the row's legal list of Mikiri's exact move: pass it on as ``env.step(actions, exact=agent.exact)``.
-    ``threads``: encoder threads (default 1). ``json``: the dict path (module docstring)."""
+    ``threads``: encoder threads (default 1). ``json``: the dict path (module docstring).
+    ``outcome``: also run the network's value and temperature heads. ``act`` then sets ``value`` and ``temperature``
+    (float32[n_decisions], NaN on rows the network was not asked about); without it both stay None."""
 
     name = "miai"
 
     def __init__(self, device=None, bot=None, weights=None, controlled=None, strict: bool = False, name: str = "miai",
                  fast: Optional[bool] = None, precision: str = "fp16", cublas: bool = False, threads: int = 1,
-                 json: bool = False, east_only: bool = False, _of: Optional["MiaiVecEnvAgent"] = None):
+                 json: bool = False, east_only: bool = False, outcome: bool = False,
+                 _of: Optional["MiaiVecEnvAgent"] = None):
         if _of is None:
             self.weights_path, default_bot = resolve_weights(weights)
         else:
@@ -177,7 +181,9 @@ class MiaiVecEnvAgent:
         self.bot = bot or default_bot
         self.device = torch.device(device) if device is not None else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu")
-        self.net = MikiriNet.from_safetensors(self.weights_path, self.device) if _of is None else _of.net
+        self.outcome = bool(outcome)
+        self.net = (MikiriNet.from_safetensors(self.weights_path, self.device, outcome=self.outcome) if _of is None
+                    else _of.net)
         # fast: the GPU fast path with CUDA graphs (fast.py), default on CUDA; the fp32 reference step otherwise
         self.fast = (self.device.type == "cuda") if fast is None else bool(fast)
         self.precision = precision
@@ -195,6 +201,7 @@ class MiaiVecEnvAgent:
         self.controlled = controlled
         self.strict = strict
         self.exact = np.zeros(0, np.int32)
+        self.value = self.temperature = None
         self._streams: Dict[tuple, _Stream] = {}
         self._cache = None
         self.stats = {"decisions": 0, "asked": 0, "forced": 0, "fallback": 0, "fallback_examples": [], "inexact": 0,
@@ -213,7 +220,7 @@ class MiaiVecEnvAgent:
             self._lanes.append(MiaiVecEnvAgent(self.device, self.bot, controlled=None, strict=self.strict, name=self.name,
                                                fast=self.fast, precision=self.precision, cublas=self.cublas,
                                                threads=self.threads, json=self.json, east_only=self.east_only,
-                                               _of=self))
+                                               outcome=self.outcome, _of=self))
         return self._lanes[k - 1] if k else self
 
     # -- streams --------------------------------------------------------------------------------------------------
@@ -295,6 +302,13 @@ class MiaiVecEnvAgent:
         st.detail = mv
         return mv
 
+    def _joined(self, out):
+        """A network step's result as one tensor: the logits, with ``outcome`` followed by value and temperature."""
+        if not self.outcome:
+            return out
+        logits, o = out
+        return torch.cat((logits, o.value[:, None], o.temperature[:, None]), 1)
+
     # -- protocol -------------------------------------------------------------------------------------------------
     def submit(self, poll):
         """Start on a poll without waiting for the network; ``act`` with the same poll then finishes it."""
@@ -319,13 +333,15 @@ class MiaiVecEnvAgent:
         the legal-list index of the exact move on every answered row (-1 elsewhere)."""
         if self._submitted is None:
             self.submit(poll)
-        (submitted, ctrl, logits), self._submitted = self._submitted, None
+        (submitted, ctrl, result), self._submitted = self._submitted, None
         if submitted is not poll:
             raise RuntimeError("act() got another poll than submit()")
         if not self.json:
-            return self._act_seats(poll, logits)
+            return self._act_seats(poll, result)
         n = int(poll["n_decisions"])
         out = np.full(n, -1, np.int16)
+        if self.outcome:
+            self.value, self.temperature = np.full((2, n), np.nan, np.float32)
         self.exact = np.full(n, -1, np.int32)
         if n:
             t0 = time.perf_counter()
@@ -337,7 +353,8 @@ class MiaiVecEnvAgent:
 
     # -- the direct path ------------------------------------------------------------------------------------------
     def _submit_seats(self, poll, ctrl):
-        """Events -> frames -> network steps; returns the decision frames' logits (host tensor, event or None)."""
+        """Events -> frames -> network steps; returns the decision frames' logits (host tensor, event or None) and, with
+        ``outcome``, the row among them of every stream's last one (-1: none)."""
         n_games, stats = len(poll["new_game"]), self.stats
         t0 = time.perf_counter()
         if self._seats is None:
@@ -366,9 +383,14 @@ class MiaiVecEnvAgent:
         stats["t_events"] += t1 - t0
         stats["frames"] += rows
         stats["forwards"] += len(steps)
-        out = self._run_steps(host, columns, steps) if rows else (torch.empty(0, A), None)
+        out = self._run_steps(host, columns, steps) if rows else (torch.empty(0, A + 2 * self.outcome), None)
         stats["t_net"] += time.perf_counter() - t1
-        return out
+        if not self.outcome:
+            return (*out, None)
+        last = np.full(4 * n_games, -1)
+        streams = np.concatenate([idx[at:at + acted].numpy() for at, _, acted in steps] or [idx.numpy()])
+        last[streams] = np.arange(len(streams))    # (a stream's later frame wins)
+        return (*out, last)
 
     def _run_steps(self, host, columns, steps):
         keep = []
@@ -378,18 +400,19 @@ class MiaiVecEnvAgent:
                 idx = idx + self._base
             for at, n, acted in steps:
                 e = at + n
-                lg = self._fast.step(cells[at:e], idx[at:e], reset[at:e], mask[at:e], n_out=acted)
+                lg = self._joined(self._fast.step(cells[at:e], idx[at:e], reset[at:e], mask[at:e], n_out=acted))
                 if acted:
                     keep.append(lg.clone())
         else:
             idx, cells, mask, reset = columns(host)
             for at, n, acted in steps:
                 e = at + n
-                lg = self.net.step(cells[at:e].long(), self._cache, idx[at:e].long(), reset[at:e].bool(), mask[at:e])
+                lg = self._joined(self.net.step(cells[at:e].long(), self._cache, idx[at:e].long(), reset[at:e].bool(),
+                                                mask[at:e]))
                 if acted:
                     keep.append(lg[:acted])
         if not keep:
-            return torch.empty(0, self.net.spec["actions"]), None
+            return torch.empty(0, self.net.spec["actions"] + 2 * self.outcome), None
         lg = torch.cat(keep).float()
         if lg.device.type != "cuda":
             return lg.cpu(), None
@@ -400,13 +423,19 @@ class MiaiVecEnvAgent:
         return out, done
 
     def _act_seats(self, poll, submitted):
-        logits, done = submitted
+        logits, done, last = submitted
         stats = self.stats
         t0 = time.perf_counter()
         if done is not None:
             done.synchronize()
         t1 = time.perf_counter()
         stats["t_net"] += t1 - t0
+        if self.outcome:
+            rows = last[4 * np.asarray(poll["game_idx"], np.int64) + np.asarray(poll["seat"], np.int64)]
+            o = np.full((2, len(rows)), np.nan, np.float32)
+            o[:, rows >= 0] = logits[rows[rows >= 0], -2:].numpy().T
+            self.value, self.temperature = o
+            logits = logits[:, :-2].contiguous()
         out, self.exact, problems, counts = self._seats.decide(poll, logits.numpy())
         for k, v in counts.items():
             stats[k] += v
@@ -439,7 +468,7 @@ class MiaiVecEnvAgent:
         import miai_rs
         stats = self.stats
         for st in self._streams.values():    # a decision never carries over from an earlier poll
-            st.logits = st.table = None
+            st.logits = st.table = st.outcome = None
         fresh = poll["new_game"].tolist()
         t0 = time.perf_counter()
         lists = poll_lists(poll)
@@ -464,7 +493,7 @@ class MiaiVecEnvAgent:
     def _forward(self, touched: List[_Stream]):
         """Run every pending frame of ``touched`` through the network in order. The logits and move table of a stream's
         last decision frame are kept."""
-        depth = max((len(st.frames) for st in touched), default=0)
+        depth, A = max((len(st.frames) for st in touched), default=0), self.net.spec["actions"]
         if self.fast:
             return self._forward_fast(touched, depth)
         for t in range(depth):
@@ -473,20 +502,20 @@ class MiaiVecEnvAgent:
             cells = torch.from_numpy(np.stack([f[0] for f in frames]).astype(np.int64))
             mask = torch.from_numpy(np.stack([f[1] for f in frames]))
             reset = torch.tensor([f[2] for f in frames])
-            lg = self.net.step(cells, self._cache, torch.tensor([st.slot for st in grp]), reset, mask)
+            lg = self._joined(self.net.step(cells, self._cache, torch.tensor([st.slot for st in grp]), reset, mask))
             self.stats["forwards"] += 1
             self.stats["frames"] += len(grp)
             acted = [j for j, f in enumerate(frames) if f[3]]
             if acted:
                 rows = lg[acted].cpu().numpy()
                 for j, row in zip(acted, rows):
-                    grp[j].logits, grp[j].table = row, frames[j][4]
+                    grp[j].logits, grp[j].outcome, grp[j].table = row[:A], row[A:], frames[j][4]
         for st in touched:
             st.frames = []
 
     def _forward_fast(self, touched: List[_Stream], depth: int):
         """``_forward`` on ``FastMikiri``: the steps queue on the GPU and the decision logits come back in one copy."""
-        fm = self._fast
+        fm, A = self._fast, self.net.spec["actions"]
         keep = []    # (streams, frames, logits rows on the device)
         for t in range(depth):
             grp = [st for st in touched if len(st.frames) > t]
@@ -498,7 +527,7 @@ class MiaiVecEnvAgent:
             reset = torch.tensor([f[2] for f in frames])
             idx = torch.tensor([st.slot for st in grp], dtype=torch.int32)
             cells, idx, reset, mask = to_device_packed([cells, idx, reset, mask], fm.dev)   # one copy
-            lg = fm.step(cells, idx, reset, mask, n_out=n_acted)
+            lg = self._joined(fm.step(cells, idx, reset, mask, n_out=n_acted))
             self.stats["forwards"] += 1
             self.stats["frames"] += len(grp)
             if n_acted:
@@ -508,7 +537,7 @@ class MiaiVecEnvAgent:
             r = 0
             for sts, frs, _ in keep:    # in step order, so a stream keeps its last decision frame
                 for st, fr in zip(sts, frs):
-                    st.logits, st.table = rows[r], fr[4]
+                    st.logits, st.outcome, st.table = rows[r, :A], rows[r, A:], fr[4]
                     r += 1
         for st in touched:
             st.frames = []
@@ -534,6 +563,8 @@ class MiaiVecEnvAgent:
                 continue
             st = self._streams[(g, s)]
             lo, hi = bounds[i], bounds[i + 1]
+            if self.outcome and st.outcome is not None:
+                self.value[i], self.temperature[i] = st.outcome
             mv = self._pick(st)
             e = None if mv is None else find_entry(mv, lo, hi, lt, ltile, lcons, lts)
             if hi - lo == 1:    # a single legal action: nothing to choose, but the pick keeps the stream in step

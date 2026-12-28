@@ -38,7 +38,7 @@ import torch.nn.functional as F
 
 from mjagents.cuda import without_kernels
 
-from .model import MASKED_LOGIT, MikiriNet, _rotate
+from .model import MASKED_LOGIT, MikiriNet, Outcome, _rotate
 
 
 def _rms(x, eps, w=None):
@@ -65,7 +65,8 @@ OUT_BUCKETS = (0, 1, 2, 4, 8, 16, 32, 64, 128, 256)   # rows that need logits, c
 
 class FastMikiri:
     """``step(cells, stream_idx, reset, mask)`` over ``n_streams`` streams (call ``ensure(n)`` to grow; the ring is
-    kept). ``graphs=False`` runs eagerly (on CPU use the reference instead)."""
+    kept). ``graphs=False`` runs eagerly (on CPU use the reference instead). With the value and temperature heads (a net
+    loaded with ``outcome=True``) ``step`` returns ``(logits, Outcome)``; they run in fp32 here too."""
 
     def __init__(self, net: MikiriNet, n_streams: int = 0, graphs: Optional[bool] = None,
                  buckets=BUCKETS, precision: str = "tf32", kernels: bool = True, cublas: bool = False):
@@ -114,6 +115,7 @@ class FastMikiri:
         if cublas:
             from mjagents.cublas import HalfGemm
             self.gemm = HalfGemm()
+        self.columns = a["actions"] + (0 if net.outcome is None else 2 + len(net.outcome.bins))    # of ``_forward``
         self.n_streams = 0
         self.kv = None
         self.pos = None
@@ -169,7 +171,7 @@ class FastMikiri:
         x2.addmm_(h.reshape(-1, h.shape[-1]), self.wb[name].t())
         return x
 
-    def _spatial(self, x, p):
+    def _spatial(self, x, p, tap=None):
         a, w = self.a, self.w
         B, K, D = x.shape
         H, d = a["spatial_heads"], a["spatial_head_dim"]
@@ -180,8 +182,10 @@ class FastMikiri:
             self.spatial_heads.spatial(qkv, w[p + ".q_norm"], w[p + ".k_norm"])
         else:
             q, k = _rms(q, a["rms_eps"], g[p + ".q_norm"]), _rms(k, a["rms_eps"], g[p + ".k_norm"])
-        q, k = q.transpose(1, 2), k.transpose(1, 2)                       # [B, H, K, d]
-        o = F.scaled_dot_product_attention(q, k, v.transpose(1, 2))
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))                  # [B, H, K, d]
+        if tap is not None:
+            tap.append((k, v))
+        o = F.scaled_dot_product_attention(q, k, v)
         return self._res(x, o.transpose(1, 2).reshape(B, K, H * d), p + ".output.weight")
 
     def _ffn(self, x, p):
@@ -260,7 +264,8 @@ class FastMikiri:
 
     def _forward(self, cells, idx, reset, mask, n_out=None):
         """Graph-safe step: cells [B, K, S] long, idx [B] long, reset [B] bool, mask [B, A] bool -> logits [n_out, A]
-        of the first ``n_out`` rows (default all); every row's k / v is committed either way."""
+        of the first ``n_out`` rows (default all); every row's k / v is committed either way. With the outcome heads their
+        numbers follow in the same rows: value, temperature, value_probs."""
         a, w = self.a, self.w
         B, K, S = cells.shape
         V = a["cell_vocab"]
@@ -276,6 +281,8 @@ class FastMikiri:
         count = torch.clamp(pos + 1, max=self.cap)                         # slots of the ring in use, this frame's included
         L = a["layers"]
         n = B if n_out is None else n_out
+        dec = self.net.outcome if n else None
+        spatial = None if dec is None else []                              # the post-spatial k / v it attends to
         for i in range(L):
             p = f"actor.blocks.{i}"
             x = self._spatial(x, p + ".pre_spatial")
@@ -284,17 +291,24 @@ class FastMikiri:
             if n == 0 and i == L - 1:      # not before: every layer has to write its k / v
                 break
             x = self._ffn(x, p + ".mid_ffn")
-            x = self._spatial(x, p + ".post_spatial")
+            x = self._spatial(x, p + ".post_spatial", spatial)
             x = self._ffn(x, p + ".post_ffn")
         self.pos[idx] = pos + 1
         if n == 0:
-            return torch.empty(0, a["actions"], device=self.dev)
+            return torch.empty(0, self.columns, device=self.dev)
         y = _rms(x.float(), a["rms_eps"], w["actor.output_norm"])
         tk, tf = a["tile_keys"], a["tile_families"]
         tile = (self._lin(y[:, :tk], "actor.readout.tile.weight") + w["actor.readout.tile.bias"]).reshape(n, tk * tf)
         glob = self._lin(y[:, K - 1], "actor.readout.global.weight") + w["actor.readout.global.bias"]
         raw = torch.cat((tile, glob), dim=1)
-        return torch.where(mask[:n], raw, torch.full_like(raw, MASKED_LOGIT))
+        out = torch.where(mask[:n], raw, torch.full_like(raw, MASKED_LOGIT))
+        if dec is None:
+            return out
+        valid = torch.arange(self.cap, device=self.dev)[None] < count[:n, None]
+        first = (K - 1) * a["temporal_kv_heads"]                           # the register's heads in the ring, k and v
+        o = dec(cells[:n], pos[:n], valid, (kv[:, idx[:n], first:].float() for kv in self.kv),
+                [(k[:n], v[:n]) for k, v in spatial])
+        return torch.cat((out, o.value[:, None], o.temperature[:, None], o.value_probs), dim=1)
 
     # -- graphs ---------------------------------------------------------------------------------------------------
     def _bucket(self, B: int) -> int:
@@ -337,11 +351,19 @@ class FastMikiri:
         g = self._graphs[(Bb, Nb)] = (graph, cells, idx, reset, mask, out)
         return g
 
-    @torch.no_grad()
-    def step(self, cells, stream_idx, reset=None, mask=None, n_out: Optional[int] = None) -> torch.Tensor:
+    def step(self, cells, stream_idx, reset=None, mask=None, n_out: Optional[int] = None):
         """Advance ``B`` distinct streams one frame each; returns masked logits ``[n_out, actions]`` of the first
         ``n_out`` rows (default all ``B``) on the device (only valid until the next ``step`` when graphs are used: copy
-        or consume it first). Put the rows whose logits you need first."""
+        or consume it first). Put the rows whose logits you need first. With the outcome heads: ``(logits, Outcome)``, both
+        of those rows and just as short-lived."""
+        out = self._step(cells, stream_idx, reset, mask, n_out)
+        if self.net.outcome is None:
+            return out
+        A = self.a["actions"]
+        return out[:, :A], Outcome(out[:, A], out[:, A + 1], out[:, A + 2:])
+
+    @torch.no_grad()
+    def _step(self, cells, stream_idx, reset, mask, n_out) -> torch.Tensor:
         dev = self.dev
         cells = torch.as_tensor(cells).to(dev, non_blocking=True)
         idx = torch.as_tensor(stream_idx).to(dev, non_blocking=True)
@@ -356,8 +378,8 @@ class FastMikiri:
                 return self._forward(cells, idx, reset, mask, n_out)
         top = self.buckets[-1]
         if B > top:   # larger than the biggest graph: consecutive chunks (distinct streams, so the order is free)
-            return torch.cat([self.step(cells[i:i + top], idx[i:i + top], reset[i:i + top], mask[i:i + top],
-                                        max(0, min(n_out - i, top))).clone() for i in range(0, B, top)])
+            return torch.cat([self._step(cells[i:i + top], idx[i:i + top], reset[i:i + top], mask[i:i + top],
+                                         max(0, min(n_out - i, top))).clone() for i in range(0, B, top)])
         Bb = self._bucket(B)
         graph, g_cells, g_idx, g_reset, g_mask, out = self._graph(Bb, self._out_bucket(n_out, Bb))
         g_cells[:B].copy_(cells)
