@@ -21,7 +21,8 @@ Facts resolved from the C++ (the spec leaves them open):
 * Readout: rows ``[0, tile_keys)`` -> tile weight ``[20, D]`` gives 34*20 tile-major logits; row ``keys-1`` -> global
   weight gives the last 4 actions (PASS, KYUUSHU, DUMMY, NOOP).
 
-The outcome decoder (value / ending / danger heads) is not implemented: it is not needed to play.
+The outcome decoder is not needed to play and off by default. ``outcome=True`` loads its value and temperature heads
+(:class:`OutcomeDecoder`); the ending and danger heads are not implemented.
 
 API for batched streaming: :class:`MikiriCache` holds the per-stream ring; ``MikiriNet.step`` advances a batch of
 *different* streams by one frame each.
@@ -34,7 +35,7 @@ import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
@@ -101,8 +102,70 @@ class MikiriCache:
         self.pos[torch.as_tensor(stream_idx, device=self.pos.device)] = 0
 
 
+class Outcome(NamedTuple):
+    """What the decoder says about each frame, fp32, in units of the reward the bot plays for."""
+    value: torch.Tensor          # [B] the viewer's expected final reward: the mean of ``value_probs``
+    temperature: torch.Tensor    # [B] reward per nat, for gaps between log-probabilities
+    value_probs: torch.Tensor    # [B, value_bins] over ``OutcomeDecoder.bins``
+
+
+class OutcomeDecoder:
+    """Value and temperature of the outcome decoder (spec sections 2-4, ``MikiriRunner::run_outcome_decoder``).
+
+    A narrow transformer over the same cells whose block ``i`` has no k / v of its own: it attends to the actor's temporal
+    history (this frame's bf16-rounded k / v included) and then to its post-spatial k / v, both of layer ``i``. Its keys
+    never see each other and both heads read the last one, the register, so only that key is computed. fp32 throughout.
+    """
+
+    def __init__(self, actor: dict, spec: dict, tensors: dict, device):
+        if spec["ffn_kind"] != "relu2" or not spec["qk_norm"]:
+            raise ValueError(f"unsupported outcome decoder: ffn_kind={spec['ffn_kind']!r}, qk_norm={spec['qk_norm']}")
+        self.a, self.unit = actor, spec["temperature_unit"]
+        self.w = {k: v.to(device=device, dtype=torch.float32) for k, v in tensors.items()
+                  if k.startswith(("outcome.embed.", "outcome.blocks.", "outcome.output_norm", "outcome.value.",
+                                   "outcome.temperature."))}
+        self.bins = torch.linspace(*spec["value_support"], spec["value_bins"], device=device)
+        ang = torch.tensor(ALPHA, dtype=torch.float32).log() * _inv_freq(spec["width"], actor["rope_base"])
+        self.entry_cos, self.entry_sin = torch.cos(ang).to(device), torch.sin(ang).to(device)
+        self.t_inv = _inv_freq(actor["temporal_head_dim"], actor["rope_base"]).to(device)
+
+    def _lin(self, x, name):
+        return x @ self.w[name].t()
+
+    def _query(self, x, p, d):
+        eps = self.a["rms_eps"]
+        q = self._lin(_rms(x, eps), p + ".query.weight").view(len(x), -1, d)
+        return _rms(q, eps) * self.w[p + ".q_norm"]
+
+    def __call__(self, cells, pos, valid, temporal, spatial) -> Outcome:
+        """``cells`` [B, keys, slots] at frame positions ``pos`` [B]. Per layer: ``temporal``, the register's (k, v)
+        [B, kv_heads, steps, d], of which ``valid`` [B, steps] count, and ``spatial``, all keys' (k, v) [B, heads, keys, d]."""
+        a, w, eps = self.a, self.w, self.a["rms_eps"]
+        ids, B = cells[:, -1], len(cells)
+        x = (w["outcome.embed.cell"][ids.clamp(min=0)] * (ids >= 0).unsqueeze(-1)).sum(1) + w["outcome.embed.key"][-1]
+        x = _rotate(x, self.entry_cos, self.entry_sin)
+        ang = pos.float()[:, None, None] * self.t_inv
+        cos, sin, valid = torch.cos(ang), torch.sin(ang), valid[:, None, None, :]
+        for i, ((tk, tv), (sk, sv)) in enumerate(zip(temporal, spatial)):
+            p = f"outcome.blocks.{i}"
+            q = _rotate(self._query(x, p + ".temporal", a["temporal_head_dim"]), cos, sin)
+            q = q.view(B, a["temporal_kv_heads"], -1, q.shape[-1])         # q head h uses kv head h // (H_q/H_kv)
+            o = F.scaled_dot_product_attention(q, tk.float(), tv.float(), attn_mask=valid)
+            x = x + self._lin(o.reshape(B, -1), p + ".temporal.output.weight")
+            q = self._query(x, p + ".spatial", a["spatial_head_dim"]).unsqueeze(2)
+            o = F.scaled_dot_product_attention(q, sk.float(), sv.float())
+            x = x + self._lin(o.reshape(B, -1), p + ".spatial.output.weight")
+            h = torch.relu(self._lin(_rms(x, eps), p + ".ffn.up.weight"))
+            x = x + self._lin(h * h, p + ".ffn.down.weight")
+        y = _rms(x, eps) * w["outcome.output_norm"]
+        probs = torch.softmax(self._lin(y, "outcome.value.weight") + w["outcome.value.bias"], dim=-1)
+        raw = self._lin(y, "outcome.temperature.weight") + w["outcome.temperature.bias"]
+        return Outcome(probs @ self.bins, self.unit * torch.exp(raw[:, 0]), probs)
+
+
 class MikiriNet(torch.nn.Module):
-    def __init__(self, spec: dict, tensors: dict, device="cpu", dtype=torch.float32, matrix_dtype="bf16"):
+    def __init__(self, spec: dict, tensors: dict, device="cpu", dtype=torch.float32, matrix_dtype="bf16",
+                 outcome: Optional[dict] = None):
         super().__init__()
         self.spec = spec
         self.device_ = torch.device(device)
@@ -119,17 +182,22 @@ class MikiriNet(torch.nn.Module):
         ang = la * self.entry_inv.cpu()
         self.entry_cos = torch.cos(ang).to(self.device_)
         self.entry_sin = torch.sin(ang).to(self.device_)
+        self.outcome = None if outcome is None else OutcomeDecoder(spec, outcome, tensors, self.device_)
 
     @property
     def device(self):
         return self.device_
 
     @classmethod
-    def from_safetensors(cls, path=None, device="cpu", dtype=torch.float32) -> "MikiriNet":
-        meta, tensors = _read_safetensors(DEFAULT_WEIGHTS if path is None else path)
+    def from_safetensors(cls, path=None, device="cpu", dtype=torch.float32, outcome: bool = False) -> "MikiriNet":
+        """``outcome=True`` also loads the value and temperature heads; ``step`` then returns their :class:`Outcome` too."""
+        path = DEFAULT_WEIGHTS if path is None else path
+        meta, tensors = _read_safetensors(path)
         if meta["game"] != "riichi_4p":
             raise ValueError("only riichi_4p is supported")
-        return cls(meta["actor"], tensors, device, dtype, meta["matrix_dtype"])
+        if outcome and not meta.get("outcome"):
+            raise ValueError(f"outcome=True: {path} has no outcome decoder (values and temperature)")
+        return cls(meta["actor"], tensors, device, dtype, meta["matrix_dtype"], meta["outcome"] if outcome else None)
 
     def new_cache(self, n_streams: int) -> MikiriCache:
         return MikiriCache(self, n_streams)
@@ -138,7 +206,7 @@ class MikiriNet(torch.nn.Module):
     def _lin(self, x, name):
         return x @ self.w[name].t()
 
-    def _spatial(self, x, p):
+    def _spatial(self, x, p, tap=None):
         a = self.spec
         B, K, D = x.shape
         H, d = a["spatial_heads"], a["spatial_head_dim"]
@@ -147,6 +215,8 @@ class MikiriNet(torch.nn.Module):
         q = (_rms(q.reshape(B, K, H, d), a["rms_eps"]) * self.w[p + ".q_norm"]).transpose(1, 2)
         k = (_rms(k.reshape(B, K, H, d), a["rms_eps"]) * self.w[p + ".k_norm"]).transpose(1, 2)
         v = v.reshape(B, K, H, d).transpose(1, 2)
+        if tap is not None:
+            tap.append((k, v))
         o = F.scaled_dot_product_attention(q, k, v)  # scale 1/sqrt(d)
         return x + self._lin(o.transpose(1, 2).reshape(B, K, H * d), p + ".output.weight")
 
@@ -154,7 +224,7 @@ class MikiriNet(torch.nn.Module):
         h = torch.relu(self._lin(_rms(x, self.spec["rms_eps"]), p + ".up.weight"))
         return x + self._lin(h * h, p + ".down.weight")
 
-    def _temporal(self, x, p, kv_layer, idx, pos, cap, cos, sin, valid):
+    def _temporal(self, x, p, kv_layer, idx, pos, cap, cos, sin, valid, tap=None):
         a = self.spec
         B, K, D = x.shape
         Hq, Hk, d = a["temporal_heads"], a["temporal_kv_heads"], a["temporal_head_dim"]
@@ -173,6 +243,8 @@ class MikiriNet(torch.nn.Module):
         hv = kv_layer[1][idx].reshape(B, K, Hk, cap, d).to(q.dtype)
         kk = torch.cat((hk, k.unsqueeze(3)), dim=3)
         vv = torch.cat((hv, v.unsqueeze(3)), dim=3)
+        if tap is not None:
+            tap.append((kk[:, -1].clone(), vv[:, -1].clone()))      # (a view would keep all keys' history)
         G = Hq // Hk
         qg = q.reshape(B, K, Hk, G, d)
         sc = torch.einsum("bkmgd,bkmcd->bkmgc", qg, kk) * (1.0 / math.sqrt(d))
@@ -191,7 +263,8 @@ class MikiriNet(torch.nn.Module):
 
         cells ``[B, keys, slots]`` int (``-1`` = absent), stream_idx ``[B]`` distinct rows of ``cache``,
         reset ``[B]`` bool: reset that stream's ring *before* this frame, mask ``[B, actions]`` bool/uint8 legal mask.
-        Returns masked logits ``[B, actions]`` (illegal = -1e30), or ``(masked, raw)`` with ``return_raw``.
+        Returns masked logits ``[B, actions]`` (illegal = -1e30), or ``(masked, raw)`` with ``return_raw``; a net loaded
+        with ``outcome=True`` appends the frames' :class:`Outcome`.
         """
         a = self.spec
         dev = self.device_
@@ -216,13 +289,15 @@ class MikiriNet(torch.nn.Module):
         cos, sin = torch.cos(ang), torch.sin(ang)
         valid = torch.cat((torch.arange(cap, device=dev)[None] < torch.clamp(pos, max=cap)[:, None],
                            torch.ones(B, 1, dtype=torch.bool, device=dev)), dim=1)
+        # what the outcome decoder attends to: every layer's temporal and post-spatial k / v
+        temporal, spatial = (None, None) if self.outcome is None else ([], [])
         for i in range(a["layers"]):
             p = f"actor.blocks.{i}"
             x = self._spatial(x, p + ".pre_spatial")
             x = self._ffn(x, p + ".pre_ffn")
-            x = self._temporal(x, p + ".temporal", [cache.kv[i][0], cache.kv[i][1]], idx, pos, cap, cos, sin, valid)
+            x = self._temporal(x, p + ".temporal", [cache.kv[i][0], cache.kv[i][1]], idx, pos, cap, cos, sin, valid, temporal)
             x = self._ffn(x, p + ".mid_ffn")
-            x = self._spatial(x, p + ".post_spatial")
+            x = self._spatial(x, p + ".post_spatial", spatial)
             x = self._ffn(x, p + ".post_ffn")
         cache.pos[idx] = pos + 1
         y = _rms(x, a["rms_eps"]) * self.w["actor.output_norm"]
@@ -230,8 +305,10 @@ class MikiriNet(torch.nn.Module):
         tile = (y[:, :tk] @ self.w["actor.readout.tile.weight"].t() + self.w["actor.readout.tile.bias"]).reshape(B, tk * tf)
         glob = y[:, K - 1] @ self.w["actor.readout.global.weight"].t() + self.w["actor.readout.global.bias"]
         raw = torch.cat((tile, glob), dim=1)
+        extra = () if self.outcome is None else (self.outcome(cells, pos, valid, temporal, spatial),)
         if mask is None:
-            return raw
+            return (raw, *extra) if extra else raw
         m = torch.as_tensor(mask, device=dev).bool()
         out = torch.where(m, raw, torch.full_like(raw, MASKED_LOGIT))
-        return (out, raw) if return_raw else out
+        res = (out, raw, *extra) if return_raw else (out, *extra)
+        return res if len(res) > 1 else out

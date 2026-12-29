@@ -6,6 +6,7 @@
 * ``test_fixture_replay_picks_oracle_actions``: the agent's stream machinery replays recorded streams and picks the
   recorded move on every decision (``MIAI_REPLAY_FULL=1`` for all 94 streams, default: one game + the hand-made ones).
 * ``test_direct_path_matches_dict_path``: the default path (``miai_rs.MikiriSeats``) gives the dict path's answers.
+* ``test_outcome_rows``: ``value`` / ``temperature`` stand on the rows they belong to, on both paths.
 * ``test_lanes``: two pools of games taking turns play the games one pool plays.
 * ``test_find_entry``: the MJAI move -> engine legal entry mapping (red fives, tsumogiri, kans).
 """
@@ -21,7 +22,7 @@ pytest.importorskip("miai_rs")
 pytest.importorskip("riichienv_ext")
 
 from mjagents_miai import oracle  # noqa: E402
-from mjagents_miai.model import DEFAULT_WEIGHTS, PACKAGE_DIR  # noqa: E402
+from mjagents_miai.model import DEFAULT_WEIGHTS, PACKAGE_DIR, Outcome  # noqa: E402
 from mjagents_miai.vecenv import MiaiVecEnvAgent, find_entry, resolve_weights  # noqa: E402
 
 ORACLE_WEIGHTS = PACKAGE_DIR / "weights" / "riichi-4p-2612.safetensors"   # the release the fixtures were recorded with
@@ -120,16 +121,20 @@ class HashNet:
         from types import SimpleNamespace
         return SimpleNamespace(n_streams=n, kv=[], pos=torch.zeros(n, dtype=torch.long))
 
+    outcome = False      # True: ``value`` is that history's hash, ``temperature`` its negative
+
     def step(self, cells, cache, idx, reset, mask):
         assert cells.dtype == torch.long and reset.dtype == torch.bool and len(set(idx.tolist())) == len(idx)
         h = torch.where(reset, 0, cache.pos[idx]) * 31 + (cells.reshape(len(idx), -1) * self.a).sum(1)
         cache.pos[idx] = h = h % 1_000_003
-        return torch.where(mask.bool(), (h[:, None] * self.b % 1009 + self.bias).float(), -1e9)
+        logits = torch.where(mask.bool(), (h[:, None] * self.b % 1009 + self.bias).float(), -1e9)
+        return (logits, Outcome(h.float(), -h.float(), None)) if self.outcome else logits
 
 
 def _hash_agent(**kw):
     a = MiaiVecEnvAgent(device="cpu", strict=True, **kw)
     a.net = a._shared.net = HashNet()
+    a.net.outcome = a.outcome
     return a
 
 
@@ -159,6 +164,35 @@ def test_direct_path_matches_dict_path(threads):
     play_match(default_env_factory(), {"both": Both()}, [["both"] * 4], 40, seed=50, slots=20)
     assert {k: ref.stats[k] for k in COUNTS} == {k: new.stats[k] for k in COUNTS}
     assert new.stats["moves_checked"] > 1000 and new.stats["fallback"] == 0
+
+
+def test_outcome_rows():
+    from mjagents import default_env_factory, play_match
+
+    plain, ref, new = _hash_agent(), _hash_agent(json=True, outcome=True), _hash_agent(outcome=True)
+    n = {"value": 0, "none": 0, "other": 0}
+
+    class All:
+        def act(self, poll):
+            for a in (plain, ref, new):
+                a.controlled = self.controlled
+            out = [a.act(poll) for a in (plain, ref, new)]
+            assert np.array_equal(out[0], out[1]) and np.array_equal(out[0], out[2])
+            assert np.array_equal(plain.exact, new.exact) and plain.value is None and plain.temperature is None
+            assert new.value.dtype == np.float32 and new.value.shape == out[0].shape
+            assert np.array_equal(ref.value, new.value, equal_nan=True) and np.array_equal(-new.value, new.temperature, equal_nan=True)
+            mine, known = out[0] >= 0, ~np.isnan(new.value)
+            assert not known[~mine].any()
+            n["value"] += int(known.sum())
+            n["none"] += int((mine & ~known).sum())      # the discards of our riichis
+            n["other"] += int((~mine).sum())
+            self.exact = new.exact
+            return out[0]
+
+    from mjagents.baseline import RandomAgent
+    play_match(default_env_factory(), {"all": All(), "random": RandomAgent(seed=3)}, "1v3", 8, seed=5, slots=16)
+    assert n["value"] > 1000 and n["other"] > 1000 and 0 < n["none"] < 0.1 * n["value"]
+    assert n["none"] == new.stats["asked"] + new.stats["forced"] - n["value"]
 
 
 @pytest.mark.parametrize("json", [False, True])

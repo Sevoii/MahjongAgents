@@ -133,6 +133,10 @@ measured on CPU and GPU.
   - **Speed (unoptimized):** about 56 frames/s on CPU (4 threads), about 900 frames/s on CUDA at batch 64-256. Bound by
     the KV gather, the cat and the einsums; P4 should try SDPA, no cat, compile or CUDA graphs.
   - The 4p-H weights load but are not parity-tested.
+  - **Outcome decoder** (value and temperature heads only, `outcome=True`): against the v2613 engine on 66
+    hands of real games (6,387 frames, hands of up to 151), largest difference in the mean value (range -3.4 to 3.6) / relative
+    difference in the temperature: reference on CUDA 0.0005 / 0.05%, `tf32` 0.0021 / 0.24%, `fp16` 0.0033 / 0.24%, with
+    `cublas` 0.0066 / 0.64%. `tests/test_outcome.py` keeps seven recorded frames of a made-up hand.
 - **Oracle facts for P4:**
   - The session is **greedy** over softmax probabilities: of 11,690 decision frames `chosen_action` equals the argmax
     every time, no ties.
