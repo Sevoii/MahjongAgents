@@ -3,9 +3,10 @@
 
 Per seat, the mjai events of ``obs.new_events()`` go into a ``riichienv_ext.Tokenizer(seat, format="round")``. The
 decision is read at the last token of the stream (the same position ``LiveTokenizer`` uses in VecEnv play), the round
-slice goes through ``ModelAgent._decide`` (greedy factored heads), and the chosen Mortal-46 action is pushed back into
-the stream once the next events show that it was played: a call can lose to another seat's call or ron (VecEnv drops
-preempted calls the same way), and a server that did not get our answer in time plays a move of its own.
+slice goes through ``ModelAgent._decide`` (the top move, or sampled with ``temperature=``), and the chosen Mortal-46
+action is pushed back into the stream once the next events show that it was played: a call can lose to another seat's
+call or ron (VecEnv drops preempted calls the same way), and a server that did not get our answer in time plays a move
+of its own.
 """
 import json
 
@@ -121,13 +122,20 @@ class _Seat:
 
 
 class ModelSSeatBot:
-    """Model S for one-seat-at-a-time servers (RiichiLab, mjai): ``act(seat, obs) -> riichienv.Action``."""
+    """Model S for one-seat-at-a-time servers (RiichiLab, mjai): ``act(seat, obs) -> riichienv.Action``.
+
+    temperature  None: the top move. A number > 0: sample from softmax(logits / temperature); 1 plays the policy as
+                 trained, which is how a model that imitates human players has to play (round-m1-jade).
+    seed         of the sampling; None: different in every run."""
 
     name = "model_s"
 
-    def __init__(self, checkpoint=None, device=None):
+    def __init__(self, checkpoint=None, device=None, temperature=None, seed=None):
         checkpoint = default_checkpoint() if checkpoint is None else checkpoint
         self.checkpoint = str(checkpoint)
+        self.temperature = None if temperature is None else float(temperature)
+        self.gen = torch.Generator()  # the bot's, not the agent's: the draws go on after a switch to the CPU
+        self.gen.seed() if seed is None else self.gen.manual_seed(int(seed))
         device = str(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         try:
             self.agent = self._load(device)
@@ -139,7 +147,8 @@ class ModelSSeatBot:
 
     # -- model ---------------------------------------------------------------------------------------------------
     def _load(self, device):
-        return ModelAgent(self.checkpoint, device=device, greedy=True, kv_cache=False,
+        return ModelAgent(self.checkpoint, device=device, greedy=self.temperature is None,
+                          temperature=self.temperature, kv_cache=False,
                           amp="fp16" if device.startswith("cuda") else None)
 
     def _to_cpu(self, error, agent):
@@ -164,6 +173,8 @@ class ModelSSeatBot:
         s["dec_turn_m"] = leg["turn"].astype(np.int8)
         s["dec_disc_m"] = leg["disc"].astype(np.int64)
         s["dec_resp_m"] = leg["resp"].astype(np.int8)
+        if self.temperature is not None:
+            s["dec_u"] = torch.rand(1, 5, generator=self.gen).numpy()
         try:
             return int(self.agent._decide([s])[0])
         except Exception as e:

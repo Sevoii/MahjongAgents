@@ -47,6 +47,7 @@ One seat at a time (RiichiLab, mjai servers):
 ```python
 from mjagents_model_s import make_seat_bot
 bot = make_seat_bot()                   # bot.act(seat, riichienv.Observation) -> riichienv.Action
+bot = make_seat_bot(temperature=1.0)    # samples its moves instead of playing the top one (seed=... to repeat a game)
 ```
 
 On RiichiLab: `python -m riichilab model_s --mode validate` (see [`riichilab/`](../../riichilab)).

@@ -24,10 +24,11 @@ def make_agent(checkpoint=None, device=None, **kw):
     return ModelAgent(str(checkpoint or default_checkpoint()), device=device, **kw)
 
 
-def make_seat_bot(checkpoint=None, device=None):
+def make_seat_bot(checkpoint=None, device=None, temperature=None, seed=None):
+    """``ModelSSeatBot``: plays the top move, or samples its moves at ``temperature`` if one is given."""
     from .seat_bot import ModelSSeatBot
 
-    return ModelSSeatBot(checkpoint=checkpoint, device=device)
+    return ModelSSeatBot(checkpoint=checkpoint, device=device, temperature=temperature, seed=seed)
 
 
 __all__ = ["default_checkpoint", "make_agent", "make_seat_bot"]

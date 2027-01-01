@@ -22,10 +22,15 @@ weights/round-m1-jade/
 Source: step 58,000 of the `round-m1-jade` training run: the human Tenhou Houou base model, then one pass over the
 Master 1 players' decisions in 1,000,000 Jade room South games (1 June to 12 July 2026), without an anchor.
 
-Sample its moves: `make_agent(checkpoint="agents/model_s/weights/round-m1-jade", greedy=False, temperature=1.0)`. In
-self-play, rated by our dan prediction model, it scores 1899 +- 3 that way; real Master 1 players in the Jade
-room average 1905. With the top move (`greedy=True`, the default, and what `make_seat_bot` always does) it plays at
-about Saint 2 level.
+Sample its moves. In self-play, rated by our dan prediction model, it scores 1899 +- 3 that way; real Master 1 players in
+the Jade room average 1905. With the top move, the default, it plays at about Saint 2 level.
+
+```python
+make_agent(checkpoint="agents/model_s/weights/round-m1-jade", greedy=False, temperature=1.0)
+make_seat_bot(checkpoint="agents/model_s/weights/round-m1-jade", temperature=1.0)
+```
+
+On RiichiLab: `python -m riichilab model_s --bot-arg checkpoint=agents/model_s/weights/round-m1-jade --bot-arg temperature=1`
 
 ## Check the files
 
