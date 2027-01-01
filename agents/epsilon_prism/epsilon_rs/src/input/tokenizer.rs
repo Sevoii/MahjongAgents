@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Port of `prism/input/Tokenizer.java`: turns one observation record O into the round, seat, tile, event, relation
-//! and transition tokens, the action columns, the exact values and the priors of one row.
+//! and transition tokens, the action columns, the exact values and the priors of one row. Written for both inputs
+//! ([`Format`]): v760's, and v4.0's, which gives a tedashi and a tsumogiri of the same tile a transition each and writes
+//! what every discard leaves on the tile's own token.
+use super::agari;
 use super::facts::{
     open_suit, seat_wind_tile, yakuhai, EventTable, RoundFacts, ScoreLadder, SeatFacts, SuitCanonicalizer, TileCounts, PASS_COUNT,
 };
@@ -8,14 +11,15 @@ use super::hands::{terminal, ShapeAnalysis, TransitionHands, CURRENT};
 use super::schema::{
     discard_exact as de, furiten as fk, key_block, prior_shanten, prior_ukeire, relation as rf,
     riichi_exact, role, round as rdf, saturated, scalar, seat as sf, tile as tf, transition as xf, wait_class, win_exact, Axis,
-    HAN_SATURATION, MAX_LEGAL_ACTIONS, SAFETIES, SEATS, STICK_SATURATION, TILES,
+    segment, tile4 as t4, Format, HAN_SATURATION, PROBABILITY_LEVELS, TRANSITION4_ABORTS, MAX_LEGAL_ACTIONS, SAFETIES, SEATS, STICK_SATURATION, TILES,
 };
 use super::waits::{Stance, WaitProjection, WaitScoring, WinFacts, WinningTile};
 use super::writer::InputWriter;
 use crate::action::{Action, ActionType};
 use crate::engine::DecisionKind;
 use crate::hand::HandView;
-use crate::observe::Observation;
+use crate::meld::MeldKind;
+use crate::observe::{EventRecord, Observation};
 use crate::scoring::{RiichiState, WinMethod};
 use crate::shape::HandShapeView;
 use crate::tile::TON;
@@ -27,6 +31,15 @@ const THIRTEEN: i32 = 13;
 const SOUTH_END_KYOKU: i32 = 7;
 const WEST_END_KYOKU: i32 = 11;
 const TOP_THRESHOLD: i32 = 30000;
+const NUMBERS: i32 = crate::tile::TILE_TYPES_PER_SUIT;
+/// `Tiles.GREEN`: 2s 3s 4s 6s 8s and hatsu.
+const GREEN_TILES: u64 = (1 << 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 7) << (2 * NUMBERS) | 1 << (TON + 5);
+/// `Variant.MAX_KANS`.
+const MAX_KANS: i32 = 4;
+/// `PassedAbort`.
+const FOUR_WINDS: i32 = 0;
+const FOUR_RIICHI: i32 = 1;
+const FOUR_KANS: i32 = 2;
 /// `ScoreLadder.Pass` fields, in pass order.
 const PASS_FIELDS: [usize; PASS_COUNT] =
     [sf::PASS_BY_DIRECT_RON, sf::PASS_BY_OTHER_RON, sf::PASS_BY_TSUMO, sf::PASSED_BY_RON, sf::PASSED_BY_TSUMO];
@@ -55,6 +68,63 @@ pub struct Tokenizer {
     own_river: u64,
     /// the observer has not discarded and nobody called: a riichi now is a double riichi
     untouched: bool,
+    /// v4: a response to a tile the hand waits for (not taking it makes the hand furiten)
+    wait_offered: bool,
+    /// v4: tiles whose discard is already on their token
+    discard_written: u64,
+    aborts: PassedAborts,
+    /// v4: what the board says about each tile in each segment of the codes
+    public_codes: [[u8; TILES]; segment::COUNT],
+}
+
+/// What `RowFacts.abortIfPassed` needs of the board (v4).
+#[derive(Default)]
+struct PassedAborts {
+    call_made: bool,
+    /// the first discards of the other three seats, when they are all there is and one wind: that wind
+    wind: Option<i32>,
+    others_in_riichi: i32,
+    kans: i32,
+    /// one seat made all four kans
+    one_seat: bool,
+}
+
+impl PassedAborts {
+    fn load(&mut self, o: &Observation, ev: &EventTable, seats: &SeatFacts) -> Res<()> {
+        self.call_made = ev.call_made();
+        self.wind = None;
+        if !self.call_made && ev.events() == SEATS as i32 - 1 {
+            let tile = |e| match o.read_event(e)? {
+                EventRecord::Discard { tile, .. } => Ok::<_, String>(tile),
+                _ => Ok(NONE),
+            };
+            let first = tile(0)?;
+            if (TON..TON + SEATS as i32).contains(&first) && first == tile(1)? && first == tile(2)? {
+                self.wind = Some(first);
+            }
+        }
+        self.others_in_riichi = 0;
+        for seat in 1..SEATS as i32 {
+            self.others_in_riichi += (o.riichi(seat)? != RiichiState::None) as i32;
+        }
+        self.kans = ev.kans();
+        self.one_seat = (0..SEATS).any(|seat| seats.kans(seat) == self.kans);
+        Ok(())
+    }
+
+    /// The abortive draw `discard` causes if nobody wins on it.
+    fn after(&self, chosen: &Action, discard: Option<Action>) -> i32 {
+        let Some(discard) = discard else { return NONE };
+        if discard == *chosen && self.wind == Some(discard.tile_type()) {
+            FOUR_WINDS
+        } else if chosen.action_type() == ActionType::RiichiDahai && self.others_in_riichi == SEATS as i32 - 1 {
+            FOUR_RIICHI
+        } else if self.kans == MAX_KANS && !self.one_seat {
+            FOUR_KANS
+        } else {
+            NONE
+        }
+    }
 }
 
 impl Default for Tokenizer {
@@ -81,6 +151,10 @@ impl Default for Tokenizer {
             furiten_temporary: false,
             own_river: 0,
             untouched: false,
+            wait_offered: false,
+            discard_written: 0,
+            aborts: PassedAborts::default(),
+            public_codes: [[0; TILES]; segment::COUNT],
         }
     }
 }
@@ -93,8 +167,14 @@ fn type_ordinal(t: ActionType) -> i32 {
 impl Tokenizer {
     /// `BatchPlan.add` + `InputWriter.bind` + `write`: tokenizes `o`, an observation in round `round` of the
     /// stream `facts` belong to, into `out`'s one row.
-    pub fn write(&mut self, o: &Observation, round: u64, facts: &mut RoundFacts, out: &mut InputWriter) -> Res<()> {
-        out.bind(o.public_events()? as usize, o.transitions()? as usize, o.legal_actions() as usize)?;
+    pub fn write<F: Format>(&mut self, o: &Observation, round: u64, facts: &mut RoundFacts, out: &mut InputWriter<F>) -> Res<()> {
+        let mut transitions = o.transitions()? as usize;
+        if F::V4 {
+            for action in 0..o.legal_actions() {
+                transitions += (o.representative(action)? != action) as usize;
+            }
+        }
+        out.bind(o.public_events()? as usize, transitions, o.legal_actions() as usize)?;
         facts.events.load(o, round)?;
         facts.ladder.load(o)?;
         let ev = &facts.events;
@@ -119,7 +199,11 @@ impl Tokenizer {
         self.write_round(o, ev, out)?;
         self.write_seats(o, ev, &facts.ladder, out)?;
         self.write_tiles(o, ev, out)?;
-        ev.write(o, &self.suits, out.event_rows())?;
+        ev.write::<F>(o, &self.suits, out.event_rows())?;
+        if F::V4 {
+            self.load_public_codes(o, ev)?;
+            self.aborts.load(o, ev, &self.seats)?;
+        }
         self.write_actions(o, out)?;
         out.commit(o.decision_kind()?)
     }
@@ -133,7 +217,7 @@ impl Tokenizer {
         self.suits.physical_tie()
     }
 
-    fn write_round(&mut self, o: &Observation, ev: &EventTable, out: &mut InputWriter) -> Res<()> {
+    fn write_round<F: Format>(&mut self, o: &Observation, ev: &EventTable, out: &mut InputWriter<F>) -> Res<()> {
         let riichi = self.self_riichi != RiichiState::None;
         let mut round = out.round()?;
         round.value(rdf::DECISION_KIND, o.decision_kind()?.ordinal())?;
@@ -162,7 +246,7 @@ impl Tokenizer {
         Ok(())
     }
 
-    fn write_seats(&mut self, o: &Observation, ev: &EventTable, ladder: &ScoreLadder, out: &mut InputWriter) -> Res<()> {
+    fn write_seats<F: Format>(&mut self, o: &Observation, ev: &EventTable, ladder: &ScoreLadder, out: &mut InputWriter<F>) -> Res<()> {
         let own = o.score(0)?;
         for seat in 0..SEATS {
             let s = seat as i32;
@@ -177,15 +261,17 @@ impl Tokenizer {
             token.count(sf::MELDS, ev.meld_count(seat) as i32)?;
             token.count(sf::KANS, self.seats.kans(seat))?;
             token.count(sf::DISCARDS, ev.discards(seat))?;
-            token.count(sf::OPEN_YAKUHAI_HAN, self.seats.yakuhai_han(seat))?;
-            token.value(sf::OPEN_SUIT, open_suit(self.seats.open_suit(seat), &self.suits))?;
-            token.flag(sf::OPEN_TANYAO, self.seats.tanyao(seat))?;
-            token.flag(sf::OPEN_TRIPLETS, self.seats.triplets(seat))?;
-            token.count(sf::OPEN_DORA, self.seats.open_dora(seat))?;
-            token.flag(sf::NAGASHI, self.seats.nagashi(seat))?;
+            if !F::V4 {
+                token.count(sf::OPEN_YAKUHAI_HAN, self.seats.yakuhai_han(seat))?;
+                token.value(sf::OPEN_SUIT, open_suit(self.seats.open_suit(seat), &self.suits))?;
+                token.flag(sf::OPEN_TANYAO, self.seats.tanyao(seat))?;
+                token.flag(sf::OPEN_TRIPLETS, self.seats.triplets(seat))?;
+                token.count(sf::OPEN_DORA, self.seats.open_dora(seat))?;
+            }
+            token.flag(sf::NAGASHI - F::SEAT_SKIPPED, self.seats.nagashi(seat))?;
             if seat != 0 {
                 for (pass, &field) in PASS_FIELDS.iter().enumerate() {
-                    token.value(field, ladder.grade(seat, pass))?;
+                    token.value(field - F::SEAT_SKIPPED, ladder.grade(seat, pass))?;
                 }
             }
             let score = o.score(s)?;
@@ -199,30 +285,42 @@ impl Tokenizer {
         Ok(())
     }
 
-    fn write_tiles(&mut self, o: &Observation, ev: &EventTable, out: &mut InputWriter) -> Res<()> {
+    fn write_tiles<F: Format>(&mut self, o: &Observation, ev: &EventTable, out: &mut InputWriter<F>) -> Res<()> {
         for canonical in 0..TILES {
             let t = self.suits.physical(canonical);
             let mut token = out.tile(canonical)?;
-            token.id(tf::TILE, canonical as i32)?;
-            token.count(tf::HAND, self.tiles.hand(t))?;
-            token.count(tf::VISIBLE, self.tiles.visible(t))?;
-            token.count(tf::UNSEEN, self.tiles.unseen(t))?;
-            token.count(tf::DORA, self.tiles.dora(t))?;
-            out.relation(Axis::Tile, canonical)?.id(rf::TILE, canonical as i32)?;
+            if F::V4 {
+                // (an honor is its own canonical tile)
+                let (group, number) = (t / NUMBERS, canonical as i32 % NUMBERS);
+                if t < TON {
+                    token.id(t4::RANK, number)?;
+                    token.id(t4::SUIT, canonical as i32 / NUMBERS)?;
+                } else {
+                    token.id(t4::SUIT, group + (crate::tile::is_dragon(t)) as i32)?;
+                    token.id(t4::HONOR, t - TON)?;
+                }
+            } else {
+                token.id(tf::TILE, canonical as i32)?;
+            }
+            token.count(tf::HAND - F::TILE_SKIPPED, self.tiles.hand(t))?;
+            token.count(tf::VISIBLE - F::TILE_SKIPPED, self.tiles.visible(t))?;
+            token.count(tf::UNSEEN - F::TILE_SKIPPED, self.tiles.unseen(t))?;
+            token.count(tf::DORA - F::TILE_SKIPPED, self.tiles.dora(t))?;
+            out.relation(Axis::Tile, canonical)?.id(rf::TILE, if F::V4 { t } else { canonical as i32 })?;
         }
         let drawn = o.drawn_tile()?;
-        self.flags(out, tf::HAND_AKA, super::facts::aka_tiles(o.hand_aka_mask()?))?;
-        self.flags(out, tf::DRAWN, if drawn < 0 { 0 } else { 1 << drawn })?;
-        self.flags(out, tf::UNSEEN_AKA, self.tiles.unseen_aka())?;
-        self.flags(out, tf::OWN_RIVER, self.own_river)?;
-        self.flags(out, tf::CURRENT_WAIT, self.current_waits)?;
-        self.flags(out, tf::CURRENT_UKEIRE, self.current_ukeire)?;
+        self.flags(out, tf::HAND_AKA - F::TILE_SKIPPED, super::facts::aka_tiles(o.hand_aka_mask()?))?;
+        self.flags(out, tf::DRAWN - F::TILE_SKIPPED, if drawn < 0 { 0 } else { 1 << drawn })?;
+        self.flags(out, tf::UNSEEN_AKA - F::TILE_SKIPPED, self.tiles.unseen_aka())?;
+        self.flags(out, tf::OWN_RIVER - F::TILE_SKIPPED, self.own_river)?;
+        self.flags(out, tf::CURRENT_WAIT - F::TILE_SKIPPED, self.current_waits)?;
+        self.flags(out, tf::CURRENT_UKEIRE - F::TILE_SKIPPED, self.current_ukeire)?;
         for seat in 1..SEATS {
             for safe in 0..SAFETIES {
                 let mut rest = self.suits.mask(ev.safety().mask(seat, safe));
                 while rest != 0 {
                     let canonical = rest.trailing_zeros() as usize;
-                    out.tile(canonical)?.value_at(tf::SAFETY, seat - 1, safe as i32)?;
+                    out.tile(canonical)?.value_at(tf::SAFETY - F::TILE_SKIPPED, seat - 1, safe as i32)?;
                     out.relation(Axis::Tile, canonical)?.value_at(rf::SAFETY, seat - 1, safe as i32)?;
                     rest &= rest - 1;
                 }
@@ -234,14 +332,69 @@ impl Tokenizer {
             for honor in TON..TILES as i32 {
                 let han = yakuhai(honor, seat_wind, round_wind);
                 if han != 0 {
-                    out.tile(self.suits.tile(honor) as usize)?.count_at(tf::YAKUHAI, seat, han)?;
+                    out.tile(self.suits.tile(honor) as usize)?.count_at(tf::YAKUHAI - F::TILE_SKIPPED, seat, han)?;
+                }
+            }
+        }
+        if F::V4 {
+            self.flags(out, t4::GREEN, GREEN_TILES)?;
+            for seat in 1..SEATS {
+                let mut rest = self.suits.mask(ev.safety().passed_since_change(seat));
+                while rest != 0 {
+                    out.tile(rest.trailing_zeros() as usize)?.flag_at(t4::PASSED_SINCE_CHANGE, seat - 1, true)?;
+                    rest &= rest - 1;
+                }
+            }
+            for seat in 0..SEATS {
+                let (mut chi, mut pon, mut kan) = (0u64, 0u64, 0u64);
+                for index in 0..ev.meld_count(seat) {
+                    let meld = ev.seat_meld(seat, index);
+                    *match meld.kind() {
+                        MeldKind::Chi => &mut chi,
+                        MeldKind::Pon => &mut pon,
+                        _ => &mut kan,
+                    } |= meld.tile_type_mask();
+                }
+                let mut rest = chi | pon | kan;
+                while rest != 0 {
+                    let t = rest.trailing_zeros() as i32;
+                    let value = chi >> t & 1 | (pon >> t & 1) << 1 | (kan >> t & 1) << 2;
+                    out.tile(self.suits.tile(t) as usize)?.count_at(t4::MELDS, seat, value as i32)?;
+                    rest &= rest - 1;
                 }
             }
         }
         Ok(())
     }
 
-    fn flags(&self, out: &mut InputWriter, field: usize, physical_tiles: u64) -> Res<()> {
+    /// `CandidateWriter.publicCodes` (v4).
+    fn load_public_codes(&mut self, o: &Observation, ev: &EventTable) -> Res<()> {
+        let safety = ev.safety();
+        for canonical in 0..TILES {
+            let t = self.suits.physical(canonical);
+            self.public_codes[segment::RIVER][canonical] = (self.own_river >> t & 1) as u8;
+            self.public_codes[segment::DORA][canonical] = self.tiles.dora(t) as u8;
+        }
+        for seat in 0..SEATS {
+            let codes = &mut self.public_codes[segment::SEAT + seat];
+            codes.fill((o.riichi(seat as i32)? != RiichiState::None) as u8);
+            // (the observer's own tokens carry no safety: its strongest grade is taken, an opponent's last one written)
+            let mut taken = 0u64;
+            for step in 0..SAFETIES {
+                let grade = if seat == 0 { step } else { SAFETIES - 1 - step };
+                let tiles = safety.mask(seat, grade) & !taken;
+                taken |= tiles;
+                let mut rest = self.suits.mask(tiles);
+                while rest != 0 {
+                    codes[rest.trailing_zeros() as usize] += (grade as u8 + 1) * segment::SEAT_SAFETY;
+                    rest &= rest - 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flags<F: Format>(&self, out: &mut InputWriter<F>, field: usize, physical_tiles: u64) -> Res<()> {
         let mut rest = self.suits.mask(physical_tiles);
         while rest != 0 {
             out.tile(rest.trailing_zeros() as usize)?.flag(field, true)?;
@@ -250,7 +403,7 @@ impl Tokenizer {
         Ok(())
     }
 
-    fn write_actions(&mut self, o: &Observation, out: &mut InputWriter) -> Res<()> {
+    fn write_actions<F: Format>(&mut self, o: &Observation, out: &mut InputWriter<F>) -> Res<()> {
         let actions = o.legal_actions();
         self.ron_legal = false;
         self.pass_action = NONE;
@@ -263,11 +416,18 @@ impl Tokenizer {
         }
         let kind = o.decision_kind()?;
         let response = kind == DecisionKind::Response || kind == DecisionKind::Chankan;
+        self.wait_offered = F::V4 && response && self.current_waits >> o.last_event_tile()? & 1 != 0;
+        self.discard_written = 0;
         let mut transition = 0usize;
         for action in 0..actions {
             let chosen = o.action(action)?;
-            let representative = o.representative(action)?;
-            let count = if representative == action { o.transitions_of(action)? } else { 0 };
+            let twin_of = o.representative(action)?;
+            let representative = if F::V4 { action } else { twin_of };
+            let count = match (representative == action, twin_of == action) {
+                (true, true) => o.transitions_of(action)?,
+                (true, false) => 1,
+                _ => 0,
+            };
             if representative == action {
                 self.first_transition[action as usize] = transition;
                 for index in 0..count {
@@ -278,22 +438,27 @@ impl Tokenizer {
             let r = role::of(chosen.action_type());
             let mut base = if response && action != self.pass_action { self.pass_action } else { NONE };
             if chosen.action_type() == ActionType::RiichiDahai {
-                base = dama_of(o, &chosen)?;
+                base = dama_of::<F>(o, &chosen)?;
             }
             out.action(action as usize, r, self.first_transition[representative as usize], count as usize, base, representative as usize)?;
             self.write_action_exact(o, out, action, &chosen, representative)?;
-            if r == role::DISCARD || r == role::RIICHI {
+            if !F::V4 && (r == role::DISCARD || r == role::RIICHI) {
                 let rep = representative as usize;
                 out.prior(action as usize, prior_shanten(self.prior_shanten[rep]), prior_ukeire(self.prior_ukeire[rep]))?;
+            }
+        }
+        if F::V4 {
+            if let Some((action, verdict)) = agari::verdict(o, &self.tiles, &mut self.wins)? {
+                out.verdict(action, verdict)?;
             }
         }
         Ok(())
     }
 
-    fn write_action_exact(&mut self, o: &Observation, out: &mut InputWriter, action: i32, chosen: &Action, representative: i32) -> Res<()> {
+    fn write_action_exact<F: Format>(&mut self, o: &Observation, out: &mut InputWriter<F>, action: i32, chosen: &Action, representative: i32) -> Res<()> {
         match chosen.action_type() {
             ActionType::RonAgari | ActionType::TsumoAgari => {
-                self.wins.load(o, o.win_of(action)?)?;
+                self.wins.load::<F>(o, o.win_of(action)?)?;
                 for field in 0..win_exact::COUNT {
                     out.action_exact(action as usize, field, self.wins.value(field), win_exact::SCALES[field])?;
                 }
@@ -310,7 +475,7 @@ impl Tokenizer {
         Ok(())
     }
 
-    fn write_transition(&mut self, o: &Observation, out: &mut InputWriter, action: i32, chosen: &Action, index: i32, transition: usize) -> Res<()> {
+    fn write_transition<F: Format>(&mut self, o: &Observation, out: &mut InputWriter<F>, action: i32, chosen: &Action, index: i32, transition: usize) -> Res<()> {
         let t = chosen.action_type();
         self.hands.advance(o, &self.tiles, action, index)?;
         let after = self.hands.after();
@@ -331,6 +496,9 @@ impl Tokenizer {
         }
         token.flag(xf::MENZEN, menzen)?;
         token.count(xf::DORA, dora)?;
+        if F::V4 {
+            token.value(TRANSITION4_ABORTS, self.aborts.after(chosen, discard))?;
+        }
         let mut ukeire = 0u64;
         let mut wait_mask = 0u64;
         let mut stance = Stance::Dama;
@@ -341,7 +509,7 @@ impl Tokenizer {
             let shapes = &self.shapes;
             ukeire = shapes.ukeire();
             wait_mask = shapes.waits();
-            let furiten = self.furiten(t, discard, wait_mask);
+            let furiten = self.furiten::<F>(t, discard, wait_mask);
             let mut token = out.transition(transition)?;
             token.id(xf::SHANTEN, shapes.minimum())?;
             token.id(xf::STANDARD_SHANTEN, shapes.standard())?;
@@ -357,6 +525,31 @@ impl Tokenizer {
             for draws in 1..=3 {
                 out.transition_scalar(transition, scalar::HIT_WITHIN_1 + draws - 1, shapes.hit_within(draws))?;
             }
+            // v4: what a discard leaves, on the tile's token (a red five's only if it is the only five to discard)
+            let mut tile = None;
+            let bit = 1u64 << chosen.tile_type().max(0);
+            if F::V4 && t == ActionType::Dahai && o.representative(action)? == action {
+                if !chosen.uses_aka_tile_from_hand() || self.discard_written & bit == 0 {
+                    self.discard_written |= bit;
+                    tile = Some(self.suits.tile(chosen.tile_type()) as usize);
+                }
+            } else if F::V4 && t == ActionType::RiichiDahai {
+                out.tile(self.suits.tile(chosen.tile_type()) as usize)?.flag(t4::DISCARD_RIICHI, true)?;
+            }
+            if let Some(tile) = tile {
+                let mut token = out.tile(tile)?;
+                token.id(t4::DISCARD_SHANTEN, shapes.minimum())?;
+                token.count(t4::DISCARD_UKEIRE_KINDS, ukeire.count_ones() as i32)?;
+                token.count(t4::DISCARD_WAIT_KINDS, wait_mask.count_ones() as i32)?;
+                token.value(t4::DISCARD_FURITEN, furiten)?;
+                token.count(t4::DISCARD_DORA, dora)?;
+                token.flag(t4::DISCARD_TENPAI, wait_mask != 0)?;
+                for draws in 1..=3 {
+                    let level = (shapes.hit_within(draws) * PROBABILITY_LEVELS as f32 + 0.5).floor() as i32;
+                    token.level_at(t4::DISCARD_HIT_WITHIN, draws - 1, level)?;
+                }
+                token.level(t4::DISCARD_LIVE_WAITS, self.tiles.live_copies(wait_mask))?;
+            }
             if index == 0 {
                 self.prior_shanten[action as usize] = shapes.minimum();
                 self.prior_ukeire[action as usize] = live;
@@ -365,18 +558,24 @@ impl Tokenizer {
                 let riichi = self.transition_riichi(t);
                 stance = if riichi == RiichiState::None { Stance::Dama } else { Stance::Riichi };
                 self.waits.score(self.hands.after(), wait_mask, &self.tiles, seat_wind_tile(o, 0)?, o.round_wind_tile()?, riichi)?;
-                out.transition_scalar(transition, scalar::LIVE_RON_YAKU_WAITS, self.live_yaku_waits(WinMethod::Ron)? as f32)?;
-                out.transition_scalar(transition, scalar::LIVE_TSUMO_YAKU_WAITS, self.live_yaku_waits(WinMethod::Tsumo)? as f32)?;
+                let (ron, tsumo) = (self.live_yaku_waits(WinMethod::Ron)?, self.live_yaku_waits(WinMethod::Tsumo)?);
+                out.transition_scalar(transition, scalar::LIVE_RON_YAKU_WAITS, ron as f32)?;
+                out.transition_scalar(transition, scalar::LIVE_TSUMO_YAKU_WAITS, tsumo as f32)?;
+                if let Some(tile) = tile {
+                    let mut token = out.tile(tile)?;
+                    token.level(t4::DISCARD_LIVE_RON_YAKU_WAITS, ron)?;
+                    token.level(t4::DISCARD_LIVE_TSUMO_YAKU_WAITS, tsumo)?;
+                }
                 let ron_blocked = furiten == fk::DISCARD || furiten == fk::RIICHI_PERSISTENT;
                 let declares = t == ActionType::RiichiDahai;
-                self.projection.project(&self.waits, stance, declares, ron_blocked, &self.tiles, wait_mask)?;
+                self.projection.project::<F>(&self.waits, stance, declares, ron_blocked, &self.tiles, wait_mask)?;
                 for field in 0..de::COUNT {
                     let value = self.projection.value(field);
                     out.discard_exact(transition, field, value)?;
                     self.declared[field] = value;
                 }
                 if declares {
-                    self.projection.project(&self.waits, Stance::Dama, false, ron_blocked, &self.tiles, wait_mask)?;
+                    self.projection.project::<F>(&self.waits, Stance::Dama, false, ron_blocked, &self.tiles, wait_mask)?;
                     let at = action as usize * riichi_exact::COUNT;
                     for field in 0..riichi_exact::COUNT {
                         let source = riichi_exact::SOURCE[field];
@@ -391,7 +590,7 @@ impl Tokenizer {
         self.write_codes(o, out, transition, t, discarded, ukeire, wait_mask, stance)
     }
 
-    fn furiten(&self, t: ActionType, discard: Option<Action>, wait_mask: u64) -> i32 {
+    fn furiten<F: Format>(&self, t: ActionType, discard: Option<Action>, wait_mask: u64) -> i32 {
         let mut river = self.own_river;
         if let Some(d) = discard {
             river |= 1 << d.tile_type();
@@ -403,7 +602,7 @@ impl Tokenizer {
         if discard.is_some() {
             return if riichi && self.furiten_temporary { fk::RIICHI_PERSISTENT } else { NONE };
         }
-        if self.furiten_temporary || self.ron_legal && t != ActionType::RonAgari {
+        if self.furiten_temporary || if F::V4 { self.wait_offered } else { self.ron_legal && t != ActionType::RonAgari } {
             return if riichi { fk::RIICHI_PERSISTENT } else { fk::TEMPORARY };
         }
         NONE
@@ -428,10 +627,10 @@ impl Tokenizer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_codes(
+    fn write_codes<F: Format>(
         &self,
         o: &Observation,
-        out: &mut InputWriter,
+        out: &mut InputWriter<F>,
         transition: usize,
         t: ActionType,
         discarded: i32,
@@ -452,12 +651,19 @@ impl Tokenizer {
         if discarded >= 0 {
             with_code |= 1 << discarded;
         }
+        // v4: bit 0 ukeire, 1 wait, 2 discarded
+        let mut digits = [0u8; TILES];
         while with_code != 0 {
             let tile = with_code.trailing_zeros() as i32;
             with_code &= with_code - 1;
             let bit = 1u64 << tile;
             let wait = if wait_mask & bit != 0 { self.wait_class(tile, stance)? } else { NONE };
+            digits[self.suits.tile(tile) as usize] =
+                (ukeire & bit != 0) as u8 | ((wait != NONE) as u8) << 1 | ((tile == discarded) as u8) << 2;
             tile_codes[self.suits.tile(tile) as usize] = key_block::tile_code(after.count(tile), ukeire & bit != 0, wait, tile == discarded)?;
+        }
+        if F::V4 {
+            out.segment_codes(transition, &self.public_codes, &digits)?;
         }
         out.codes(transition, key_block::TILE_FIRST_KEY, &tile_codes)
     }
@@ -509,18 +715,21 @@ fn west_possible(o: &Observation) -> Res<bool> {
     Ok(top < TOP_THRESHOLD)
 }
 
-fn dama_of(o: &Observation, riichi: &Action) -> Res<i32> {
+/// The plain discard of a riichi's tile (v4: the same copy of it, drawn or from the hand).
+fn dama_of<F: Format>(o: &Observation, riichi: &Action) -> Res<i32> {
     let identity = riichi.discard_identity_index();
     for action in 0..o.legal_actions() {
         let candidate = o.action(action)?;
-        if candidate.action_type() == ActionType::Dahai && candidate.discard_identity_index() == identity {
+        if candidate.action_type() == ActionType::Dahai && candidate.discard_identity_index() == identity
+            && (!F::V4 || candidate.tile_selection() == riichi.tile_selection())
+        {
             return Ok(action);
         }
     }
     Err(format!("riichi discard has no dama discard: {riichi:?}"))
 }
 
-fn write_win(o: &Observation, out: &mut InputWriter, transition: usize, action: i32, t: ActionType) -> Res<()> {
+fn write_win<F: Format>(o: &Observation, out: &mut InputWriter<F>, transition: usize, action: i32, t: ActionType) -> Res<()> {
     if t == ActionType::KyushuKyuhai {
         return Ok(());
     }

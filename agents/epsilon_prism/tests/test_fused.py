@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The fused network (fused.py, graphs.py, epsilon_rs GraphInputs) against the reference (EpsilonPrism, batch.py)."""
+"""v760: the fused network (fused.py, graphs.py, epsilon_rs GraphInputs) against the reference (EpsilonPrism, batch.py)."""
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
 
 from mjagents_epsilon_prism import fused as F
 from mjagents_epsilon_prism import tables as T
-from mjagents_epsilon_prism.model import DEFAULT_WEIGHTS
+from mjagents_epsilon_prism.model import VERSIONS
 
-pytestmark = pytest.mark.skipif(not DEFAULT_WEIGHTS.with_suffix(".safetensors").is_file(),
+pytestmark = pytest.mark.skipif(not Path(f"{VERSIONS['v760']}.safetensors").is_file(),
                                 reason="Epsilon weights not converted yet (see weights/README.md)")
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -45,7 +47,7 @@ def blocks():
 def _view(block):
     from mjagents_epsilon_prism.encoded import View
     from mjagents_epsilon_prism.service import EpsilonService
-    s = EpsilonService()
+    s = EpsilonService(version="v760")
     try:
         return View(s._shard, None, block, raw=True)
     finally:
@@ -147,9 +149,9 @@ def test_mjai_streams_graphs_match_eager(device):
     import riichienv_ext as X
     from mjagents_epsilon_prism.agent import BatchedAgent
     from mjagents_epsilon_prism.vecenv import EpsilonVecEnvAgent
-    agents = [BatchedAgent(device=device, amp="fp32"),
-              BatchedAgent(device=device, amp="fp32", return_scores=True, return_embeddings=True),
-              BatchedAgent(device=device, amp="fp32", graphs=False)]
+    agents = [BatchedAgent(version="v760", device=device, amp="fp32"),
+              BatchedAgent(version="v760", device=device, amp="fp32", return_scores=True, return_embeddings=True),
+              BatchedAgent(version="v760", device=device, amp="fp32", graphs=False)]
     runs = []
     for a in agents:
         env, out = X.VecEnv(6, np.arange(6, dtype=np.uint64)), []
@@ -188,7 +190,7 @@ def test_overlapping_steps_and_growing_buffers(blocks, overlap):
             expected.append(want[k % len(blocks)])
             k += 1
         jobs.append((net.submit(), expected))
-        grown.add(len(net._states))
+        grown.add(len(net._outputs[0]))
         if len(jobs) > overlap:
             check(*jobs.pop(0))
     for j in jobs:
@@ -253,7 +255,7 @@ def test_dropping_head_graphs_keeps_the_backbones_memory(blocks):
     stream = net._streams["backbone"].cuda_stream
     before = held()
     assert before > 0 and net._heads
-    net._reserve(len(net._states) + 1)
+    net._reserve(len(net._outputs[0]) + 1)
     assert not net._heads and held() == before
 
 

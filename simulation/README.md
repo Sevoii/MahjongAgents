@@ -72,7 +72,7 @@ the forced discard are kept, not replaced.
 works on the other's (every network bot has them). The results do not depend on it, apart
 from rare near-ties between two moves that rounding decides (any change of `--slots` does that too).
 
-`--slots` is how many rounds run at once. The default 256 fits every bot on a 12 GB GPU; `epsilon_prism` is much faster with
+`--slots` is how many rounds run at once. The default 256 fits every bot on a 12 GB GPU; Epsilon Prism v760 is much faster with
 1024 (20,000 rounds in about 36 s on an RTX 3060), while `miai` runs out of memory there. `pxr` plays 20,000 rounds in
 39 s on an RTX 4090 with `--slots 2048` (62 s with `--lanes 1`).
 
@@ -80,7 +80,8 @@ from rare near-ties between two moves that rounding decides (any change of `--sl
 
 `python -m mjsim.wwyd path/to/wwyd.json --bot pxr` simulates the proposed discards (`wwyd/problems.json`) of every problem
 that has no result from that bot yet and writes a copy of the file with the results added. It can be stopped and resumed;
-see the module docstring.
+see the module docstring. Epsilon Prism's results go to the block `epsilon_prism_v4.0`, or with `--bot-arg version=v760` to
+`epsilon_prism`, which has always been v760's (`--key` names another).
 
 ## Tests
 

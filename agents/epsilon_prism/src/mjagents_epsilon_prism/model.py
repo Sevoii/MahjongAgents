@@ -20,9 +20,37 @@ from .batch import Batch, Aggregation
 
 HEAD = 16                      # PrismShape.HEAD_WIDTH
 SCALE = 1.0 / 4.0              # EncoderLayer.SCALE = 1/sqrt(16)
-DEFAULT_WEIGHTS = Path(os.environ.get("EPSILON_WEIGHTS",
-                                      Path(__file__).resolve().parents[2] / "weights" / "epsilon-prism-v760"))
+WEIGHTS = Path(__file__).resolve().parents[2] / "weights"
+VERSIONS = {"v4.0": WEIGHTS / "epsilon-prism-v4.0-balance", "v760": WEIGHTS / "epsilon-prism-v760"}
+DEFAULT_VERSION = "v4.0"
 
+
+def weights_prefix(version=None) -> Path:
+    """Path without extension of the weights of a version; None: $EPSILON_WEIGHTS (of either version) if set, else v4.0's."""
+    if version is None:
+        path = Path(os.environ.get("EPSILON_WEIGHTS") or VERSIONS[DEFAULT_VERSION])
+        return path.with_suffix("") if path.suffix in (".safetensors", ".json") else path
+    if version not in VERSIONS:
+        raise ValueError(f"unknown Epsilon-Prism version {version!r}: one of {', '.join(VERSIONS)}")
+    return VERSIONS[version]
+
+
+def check_version(asked, loaded: str):
+    """Refuse a ``version`` that is not the one of the model or agent passed along with it."""
+    if asked is not None and asked != loaded:
+        raise ValueError(f"version={asked!r} was asked for, but the model passed is {loaded}")
+
+
+def load_model(version=None, device="cpu", prefix=None):
+    """``EpsilonPrismV4`` or (v760) ``EpsilonPrism``, by what the weights file says it is. ``prefix``: that file."""
+    prefix = Path(prefix) if prefix is not None else weights_prefix(version)
+    side = Path(f"{prefix}.json")
+    if not side.is_file():
+        raise FileNotFoundError(f"{side}: convert the weights first (agents/epsilon_prism/README.md, Build)")
+    if json.loads(side.read_text(encoding="utf-8"))["architecture"] == "epsilon-prism-v4":
+        from .v4 import EpsilonPrismV4
+        return EpsilonPrismV4.load(prefix, device=device)
+    return EpsilonPrism.load(prefix, device=device)
 
 
 class Precision:
@@ -75,6 +103,12 @@ def _rms_norm(x, gain, eps):
 
 class EpsilonPrism(torch.nn.Module):
     """The v760 network (inference parameters only; reading/outcome heads are auxiliary and not loaded)."""
+
+    version, prefix = "v760", None
+
+    def net(self, dtype=torch.float32):
+        from .fused import NetV2
+        return NetV2(self, dtype)
 
     def __init__(self, params, shape):
         super().__init__()
@@ -134,10 +168,10 @@ class EpsilonPrism(torch.nn.Module):
 
     # ------------------------------------------------------------------ loading
     @classmethod
-    def load(cls, prefix=DEFAULT_WEIGHTS, device="cpu", verify_sha=True):
+    def load(cls, prefix=VERSIONS["v760"], device="cpu", verify_sha=True):
         """Load `<prefix>.safetensors` + `<prefix>.json` (sidecar). Only safetensors/JSON are read, never pickle."""
         prefix = Path(prefix)
-        st, js = prefix.with_suffix(".safetensors"), prefix.with_suffix(".json")
+        st, js = Path(f"{prefix}.safetensors"), Path(f"{prefix}.json")
         with open(js, encoding="utf-8") as f:
             side = json.load(f)
         if side["inputSchema"] != T.INPUT_SCHEMA:
@@ -158,6 +192,7 @@ class EpsilonPrism(torch.nn.Module):
         net = cls(params, side["shape"])
         if sum(p.numel() for p in params.values()) != side["inferenceParameterCount"]:
             raise ValueError("inference parameter element count != sidecar inferenceParameterCount")
+        net.prefix = prefix
         return net.to(device).eval()
 
     # ------------------------------------------------------------------ pieces

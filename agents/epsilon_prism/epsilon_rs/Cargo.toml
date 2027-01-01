@@ -4,7 +4,7 @@ name = "epsilon_rs"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Rust port of the Epsilon-Prism v760 input encoder (state, legal moves, encoder), built on riichienv-core"
+description = "Rust port of the Epsilon-Prism v4.0 and v760 input encoders (state, legal moves, encoder), built on riichienv-core"
 
 [lib]
 name = "epsilon_rs"

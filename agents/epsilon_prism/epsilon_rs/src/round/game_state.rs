@@ -97,6 +97,10 @@ pub struct GameState {
     double_riichi: [bool; 4],
     ippatsu: [bool; 4],
     temporary_furiten: [bool; 4],
+    /// `Hand.missedRon` of Epsilon v4.0: another seat's tile completed the observer's hand, whether or not it could win on it,
+    /// and the observer has not discarded since. `wait_open`: the same of the tile still to be answered.
+    missed_ron: bool,
+    wait_open: bool,
     public_state_index: RoundPublicStateIndex,
     dora_state: DoraState,
     wall: Wall,
@@ -126,6 +130,8 @@ impl GameState {
             double_riichi: [false; 4],
             ippatsu: [false; 4],
             temporary_furiten: [false; 4],
+            missed_ron: false,
+            wait_open: false,
             public_state_index: RoundPublicStateIndex::default(),
             dora_state: DoraState::new(),
             wall: Wall::default(),
@@ -149,6 +155,7 @@ impl GameState {
             self.ippatsu[p] = false;
             self.temporary_furiten[p] = false;
         }
+        (self.missed_ron, self.wait_open) = (false, false);
         self.current_player = oya;
         self.dahai_count = 0;
         self.turn_event = TurnEvent::None;
@@ -245,6 +252,32 @@ impl GameState {
     }
     pub fn is_temporary_furiten(&self, player: i32) -> bool {
         self.temporary_furiten[player as usize]
+    }
+    /// The observer's seat is asked about another seat's tile, which completes its hand or not.
+    pub fn open_window(&mut self, completes: bool) {
+        self.missed_ron |= self.wait_open;
+        self.wait_open = completes;
+    }
+    /// The observer's own discard. In riichi a missed win counts until the round ends.
+    pub fn close_turn(&mut self, riichi: bool) {
+        (self.missed_ron, self.wait_open) = (riichi && (self.missed_ron || self.wait_open), false);
+    }
+    /// A win was missed before the tile that is being answered, if one is.
+    pub fn missed_ron(&self) -> bool {
+        self.missed_ron || self.wait_open && self.turn_event.as_response_source().is_none()
+    }
+    /// The state while the riichi discard of `player` can still be won on, as Epsilon v4.0 plays it: the riichi stands, and is
+    /// paid (`accepted`: this state has it paid), once nobody has.
+    pub fn before_riichi(&self, player: i32, accepted: bool) -> GameState {
+        let mut state = self.clone();
+        state.set_double_riichi(player, false);
+        state.set_riichi(player, false);
+        state.set_ippatsu(player, false);
+        if accepted {
+            state.add_score(player, super::observed::RIICHI_COST);
+            state.kyotaku_count -= 1;
+        }
+        state
     }
     pub fn enter_temporary_furiten(&mut self, player: i32) {
         self.temporary_furiten[player as usize] = true;

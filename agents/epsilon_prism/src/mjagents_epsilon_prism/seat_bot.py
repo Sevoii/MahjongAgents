@@ -16,6 +16,7 @@ from mjagents.seat import default_action, play_local
 from riichienv import Action, ActionType, Observation
 
 from .agent import BatchedAgent
+from .model import check_version
 
 
 def _norm(pai, red: bool = True):
@@ -58,8 +59,8 @@ def match_action(move: dict, legal: list, drawn_tile=None):
 class _CpuFallback:
     """``GraphNet`` of a GPU agent that answers from a CPU one once the GPU fails, starting with the step that failed."""
 
-    def __init__(self, net):
-        self.net, self.blocks, self.error = net, [], None
+    def __init__(self, net, prefix):
+        self.net, self.prefix, self.blocks, self.error = net, prefix, [], None
 
     def __getattr__(self, name):
         return getattr(self.net, name)
@@ -76,21 +77,21 @@ class _CpuFallback:
             except Exception as e:
                 self._failed(e)
 
-    def finish(self) -> np.ndarray:
+    def finish(self, scores: bool = False):
         if self.error is None:
             try:
-                return self.net.finish()
+                return self.net.finish(scores)
             except Exception as e:
                 self._failed(e)
         from .graphs import GraphNet
-        from .model import EpsilonPrism
+        from .model import load_model
 
         abandon(EpsilonSeatBot.name, self.error, self.net)
-        self.net = GraphNet(EpsilonPrism.load(device="cpu"))
+        self.net = GraphNet(load_model(device="cpu", prefix=self.prefix))
         for block, max_rows in self.blocks:
             self.net.add(block, max_rows)
         self.error = None
-        return self.net.finish()
+        return self.net.finish(scores)
 
     def _failed(self, error):
         if not self.net.cuda or not is_cuda_error(error):
@@ -101,17 +102,20 @@ class _CpuFallback:
 class EpsilonSeatBot:
     name = "epsilon_prism"
 
-    def __init__(self, device: str = "cpu", agent: BatchedAgent | None = None):
+    def __init__(self, device: str = "cpu", agent: BatchedAgent | None = None, version: str | None = None):
         self._own_agent = agent is None
+        if agent is not None:
+            check_version(version, agent.version)
         try:
-            self.agent = agent or BatchedAgent(device=device)
+            self.agent = agent or BatchedAgent(device=device, version=version)
         except Exception as e:
             if not is_cuda_error(e):
                 raise
             abandon(self.name, e)
-            self.agent = BatchedAgent(device="cpu")
-        if self.agent.graphs is not None and self.agent.graphs.cuda:
-            self.agent.graphs = _CpuFallback(self.agent.graphs)
+            self.agent = BatchedAgent(device="cpu", version=version)
+        # (a model that came from no file cannot be loaded again: its GPU errors are raised)
+        if self.agent.graphs is not None and self.agent.graphs.cuda and self.agent.model.prefix is not None:
+            self.agent.graphs = _CpuFallback(self.agent.graphs, self.agent.model.prefix)
         self.streams: dict[int, str] = {}
         self._gen = 0
         self.stats = {"decisions": 0, "inexact": 0, "unmatched": 0, "unmatched_examples": [], "no_move": 0}

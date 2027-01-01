@@ -2,8 +2,9 @@
 """Client of the encoding service (protocol: docs/agent-service.md).
 
     svc = EpsilonService()                       # the Rust port in-process (epsilon_rs, `bash epsilon_rs/build_python.sh`)
-    svc = EpsilonService(backend="java")         # the Java original (java/oracle/EpsilonService.java on the slim jar,
-                                                 # `bash java/build_slim.sh`), for parity checks against the port
+    svc = EpsilonService(version="v760")         # ... encoding for the older network
+    svc = EpsilonService(version="v760", backend="java")    # v760's Java original (java/oracle/EpsilonService.java on the slim
+                                                 # jar, `bash java/build_slim.sh`), for parity checks against the port
     svc.open("g1-s0", seat=0)
     (r,) = svc.step([StepItem("g1-s0", events)])
     r.kind                                       # "none" | "forced" | "decision" | "error"
@@ -89,16 +90,22 @@ class _HeaderShard:
         self.fixed = header["fixed_tokens"]
 
 
-def check_header(h):
-    """Same schema checks as mjagents_epsilon_prism.batch.load_decisions, on the service's hello header."""
+def check_header(h, version="v760"):
+    """The service's hello header against what the network of ``version`` reads (v760: as batch.load_decisions)."""
     if h.get("service") != PROTOCOL:
         raise ServiceError(f"service protocol {h.get('service')} != {PROTOCOL}")
     if h["format"] != "epsilon-encoded-v1":
         raise ServiceError(f"block format {h['format']}")
-    if h["input_schema"] != T.INPUT_SCHEMA:
-        raise ServiceError(f"service input schema {h['input_schema']} != network input schema {T.INPUT_SCHEMA}")
+    if version != "v760":
+        from .v4 import INPUT_SCHEMA as schema
+    else:
+        schema = T.INPUT_SCHEMA
+    if h["input_schema"] != schema:
+        raise ServiceError(f"service input schema {h['input_schema']} != network input schema {schema}")
     if h["fixed_tokens"] != T.FIXED_TOKENS:
         raise ServiceError("fixed_tokens differ")
+    if version != "v760":
+        return          # (the widths are the encoder's own, v4.py reads them from there)
     got = [(t["name"], t["axis"], t["dtype"], t["width"]) for t in h["tensors"]]
     want = [(n, t["axis"], t["element"], t["width"]) for n, t in T.TENSORS.items()]
     if got != want:
@@ -139,10 +146,16 @@ class EpsilonService:
     error reply raises ServiceError and leaves the service usable; `restart()` drops all streams)."""
 
     def __init__(self, java=None, jar=None, classes=None, jvm_args=("-XX:+UseSerialGC",), timeout=120.0, stderr_lines=400,
-                 backend=None):
+                 backend=None, version=None):
+        from .model import DEFAULT_VERSION, VERSIONS
+        self.version = version or DEFAULT_VERSION
+        if self.version not in VERSIONS:
+            raise ServiceError(f"unknown Epsilon-Prism version {version!r}: one of {', '.join(VERSIONS)}")
         self.backend = backend or os.environ.get("EPSILON_BACKEND") or "rust"
         if self.backend not in BACKENDS:
             raise ServiceError(f"backend {self.backend!r} is not one of {BACKENDS}")
+        if self.backend == "java" and self.version != "v760":
+            raise ServiceError('the Java backend encodes for v760 only: pass version="v760"')
         self.timeout = timeout
         self.service_seconds = 0.0    # time the service reports spent inside step (state, legal moves, encoding, blocks)
         self.roundtrip_seconds = 0.0  # wall time of step() calls (service + JSON + pipe)
@@ -166,7 +179,7 @@ class EpsilonService:
 
     def _start(self):
         if self.backend == "rust":
-            self._svc = self._rs.Service()
+            self._svc = self._rs.Service(v4=self.version == "v4.0")
             self._hello()
             return
         self.proc = subprocess.Popen([self._java, *self._jvm_args, "-cp", f"{self._jar}{os.pathsep}{self._classes}", "EpsilonService"],
@@ -179,7 +192,7 @@ class EpsilonService:
 
     def _hello(self):
         self.header = self._call({"op": "hello"})[0]["header"]
-        check_header(self.header)
+        check_header(self.header, self.version)
         self._shard = _HeaderShard(self.header)
 
     def restart(self):

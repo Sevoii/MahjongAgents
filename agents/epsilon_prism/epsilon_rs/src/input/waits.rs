@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ports of `prism/input/WaitScoring.java`, `WaitProjection.java` and `WinFacts.java`: the score of each wait of a
 //! tenpai after-hand, what winning on it would do to the game, and the same facts for a legal win.
-use super::facts::{settle_into, should_finish_after_single_win, TileCounts};
+use super::facts::{finishes, settle_into, should_finish_after_single_win, TileCounts};
 use super::hands::AfterHand;
-use super::schema::{discard_exact as de, win_exact as we, MAX_WAIT_KINDS, UTILITY};
+use super::schema::{discard_exact as de, win_exact as we, Format, MAX_WAIT_KINDS};
 use crate::aka_tile_mask;
 use crate::engine::projection::rank_by_score_then_seat;
 use crate::engine::SettlementAssumption;
@@ -183,7 +183,7 @@ impl WaitProjection {
         Ok(())
     }
 
-    pub fn project(
+    pub fn project<F: Format>(
         &mut self,
         waits: &WaitScoring,
         stance: Stance,
@@ -196,11 +196,11 @@ impl WaitProjection {
         self.values[de::TENPAI] = 1f32;
         self.values[de::LIVE_WAITS] = tiles.live_copies(wait_mask) as f32;
         if !ron_blocked {
-            self.accumulate(waits, stance, WinMethod::Ron, declares_riichi, tiles)?;
-            self.store(de::RON_ENDS, de::RON_UTILITY, de::RON_POINTS);
+            self.accumulate::<F>(waits, stance, WinMethod::Ron, declares_riichi, tiles)?;
+            self.store::<F>(de::RON_ENDS, de::RON_UTILITY, de::RON_POINTS);
         }
-        self.accumulate(waits, stance, WinMethod::Tsumo, declares_riichi, tiles)?;
-        self.store(de::TSUMO_ENDS, de::TSUMO_UTILITY, de::TSUMO_POINTS);
+        self.accumulate::<F>(waits, stance, WinMethod::Tsumo, declares_riichi, tiles)?;
+        self.store::<F>(de::TSUMO_ENDS, de::TSUMO_UTILITY, de::TSUMO_POINTS);
         Ok(())
     }
 
@@ -208,7 +208,7 @@ impl WaitProjection {
         self.values[field]
     }
 
-    fn accumulate(&mut self, waits: &WaitScoring, stance: Stance, method: WinMethod, declares: bool, tiles: &TileCounts) -> Res<()> {
+    fn accumulate<F: Format>(&mut self, waits: &WaitScoring, stance: Stance, method: WinMethod, declares: bool, tiles: &TileCounts) -> Res<()> {
         self.weight = 0;
         self.points = 0;
         self.ends_by_rank = [0; SEATS];
@@ -222,10 +222,10 @@ impl WaitProjection {
                     continue;
                 }
                 if method == WinMethod::Tsumo {
-                    self.outcome(base, 0, copies, declares)?;
+                    self.outcome::<F>(base, 0, copies, declares)?;
                 } else {
                     for from in 1..SEATS {
-                        self.outcome(base, from, copies, declares)?;
+                        self.outcome::<F>(base, from, copies, declares)?;
                     }
                 }
             }
@@ -233,16 +233,18 @@ impl WaitProjection {
         Ok(())
     }
 
-    fn outcome(&mut self, base: i32, from: usize, copies: i32, declares: bool) -> Res<()> {
+    fn outcome<F: Format>(&mut self, base: i32, from: usize, copies: i32, declares: bool) -> Res<()> {
         let deltas = settle_into(base, 0, from, self.dealer, self.honba, 0)?;
         let stick = if declares { RIICHI_COST } else { 0 };
         let mut absolute = [0; SEATS];
         for seat in 0..SEATS {
             absolute[(self.observer + seat) % SEATS] = self.scores[seat] + deltas[seat] - if seat == 0 { stick } else { 0 };
         }
-        let finished = should_finish_after_single_win(self.kyoku, self.dealer_absolute, self.observer, &absolute);
+        // v760 judges the end of the game before the winner takes the sticks, v4 after
+        let before = !F::V4 && should_finish_after_single_win(self.kyoku, self.dealer_absolute, self.observer, &absolute);
         let sticks = self.kyotaku + declares as i32;
         absolute[self.observer] += sticks * RIICHI_COST;
+        let finished = before || F::V4 && finishes(self.kyoku, self.dealer_absolute, self.observer, &absolute);
         self.weight += copies as i64;
         self.points += copies as i64 * (absolute[self.observer] - self.scores[0]) as i64;
         if finished {
@@ -252,13 +254,13 @@ impl WaitProjection {
         Ok(())
     }
 
-    fn store(&mut self, ends_field: usize, utility_field: usize, points_field: usize) {
+    fn store<F: Format>(&mut self, ends_field: usize, utility_field: usize, points_field: usize) {
         if self.weight == 0 {
             return;
         }
         let mut ends: i64 = 0;
         let mut utility = 0f64;
-        for (&count, &rank_utility) in self.ends_by_rank.iter().zip(UTILITY.iter()) {
+        for (&count, &rank_utility) in self.ends_by_rank.iter().zip(F::UTILITY.iter()) {
             ends += count;
             utility += count as f64 * rank_utility;
         }
@@ -273,10 +275,15 @@ impl WaitProjection {
 pub struct WinFacts {
     values: [f32; we::COUNT],
     after: [i32; SEATS],
+    /// points by absolute seat after the win (v4: with the sticks)
+    absolute: [i32; SEATS],
 }
 
 impl WinFacts {
-    pub fn load(&mut self, o: &Observation, win: i32) -> Res<()> {
+    pub fn absolute(&self) -> &[i32; SEATS] {
+        &self.absolute
+    }
+    pub fn load<F: Format>(&mut self, o: &Observation, win: i32) -> Res<()> {
         self.values = [0f32; we::COUNT];
         for seat in 0..SEATS {
             self.after[seat] = o.score(seat as i32)? + o.win_payment(win, seat as i32)?;
@@ -289,11 +296,18 @@ impl WinFacts {
         for seat in 0..SEATS {
             absolute[(observer + seat) % SEATS] = self.after[seat];
         }
-        let ends = should_finish_after_single_win(o.kyoku()?, o.absolute_seat(o.dealer()?)? as usize, observer, &absolute);
+        let (kyoku, dealer) = (o.kyoku()?, o.absolute_seat(o.dealer()?)? as usize);
+        let ends = if F::V4 {
+            absolute[observer] += o.kyotaku()? * RIICHI_COST;
+            finishes(kyoku, dealer, observer, &absolute)
+        } else {
+            should_finish_after_single_win(kyoku, dealer, observer, &absolute)
+        };
+        self.absolute = absolute;
         let rank = o.win_rank(win, 0)? as usize;
         let gain = self.after[0] + o.kyotaku()? * RIICHI_COST - o.score(0)?;
         self.set(we::ENDS, ends);
-        self.values[we::UTILITY] = if ends { UTILITY[rank] as f32 } else { 0f32 };
+        self.values[we::UTILITY] = if ends { F::UTILITY[rank] as f32 } else { 0f32 };
         self.set(we::RANK_1 + rank, true);
         self.values[we::POINTS] = gain as f32;
         self.set(we::RENCHAN, o.dealer()? == 0 && !ends);

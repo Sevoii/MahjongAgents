@@ -6,9 +6,8 @@
 //! and `block` copies each tensor's region out unpadded, so this writer keeps each tensor in its own buffer and
 //! concatenates them in `Tensor` order.
 use super::schema::{
-    bf16, discard_exact, key_block, layouts, scalar, tensor_width, Axis, Coding, EventToken, RelationToken, RoundToken, SeatToken,
-    TileToken, Token, TransitionToken, ACTION_COLUMNS, ACTION_EXACTS,
-    FIXED_TOKENS, MAX_EVENT_TOKENS, MAX_LEGAL_ACTIONS, MAX_TRANSITIONS, ROW_COLUMNS, SEATS, TENSORS, TILES,
+    bf16, discard_exact, key_block, layouts, scalar, segment, tensor_widths, Axis, Coding, EventToken, Format, Generation, RelationToken,
+    RoundToken, Token, ACTION_COLUMNS, ACTION_EXACTS, FIXED_TOKENS, MAX_EVENT_TOKENS, MAX_LEGAL_ACTIONS, MAX_TRANSITIONS, ROW_COLUMNS, SEATS, TENSORS, TILES,
 };
 use crate::engine::DecisionKind;
 
@@ -38,7 +37,7 @@ fn category<T: Token>(field: usize, value: i32) -> Res<u8> {
     // (WIN_FU / WIN_YAKUMAN have theirs computed at run time)
     let vocabulary = if spec.vocabulary == 0 { layouts().transition.fields[field].vocabulary } else { spec.vocabulary };
     let coded = match spec.coding {
-        Coding::Flag | Coding::Count => value,
+        Coding::Flag | Coding::Count | Coding::Level => value,
         Coding::Id | Coding::Enum => value.max(NONE) + 1,
     };
     if coded < 0 || coded >= vocabulary {
@@ -90,6 +89,18 @@ impl<'a, T: Token> TokenRow<'a, T> {
     pub fn count_at(&mut self, field: usize, index: usize, value: i32) -> Res<()> {
         self.put(field, Some(index), Coding::Count, value)
     }
+    #[inline(always)]
+    pub fn flag_at(&mut self, field: usize, index: usize, value: bool) -> Res<()> {
+        self.put(field, Some(index), Coding::Flag, value as i32)
+    }
+    #[inline(always)]
+    pub fn level(&mut self, field: usize, value: i32) -> Res<()> {
+        self.put(field, None, Coding::Level, value)
+    }
+    #[inline(always)]
+    pub fn level_at(&mut self, field: usize, index: usize, value: i32) -> Res<()> {
+        self.put(field, Some(index), Coding::Level, value)
+    }
     /// `id`: `Ids.index(value, kinds)`, 0 for a negative value.
     #[inline(always)]
     pub fn id(&mut self, field: usize, value: i32) -> Res<()> {
@@ -138,17 +149,17 @@ impl<T: Token> TokenWriter<T> {
 }
 
 /// `InputWriter` bound to the only row of a one-row batch.
-pub struct InputWriter {
+pub struct InputWriter<F: Format> {
     round: TokenWriter<RoundToken>,
-    seat: TokenWriter<SeatToken>,
-    tile: TokenWriter<TileToken>,
+    seat: TokenWriter<F::Seat>,
+    tile: TokenWriter<F::Tile>,
     event: TokenWriter<EventToken>,
-    transition: TokenWriter<TransitionToken>,
+    transition: TokenWriter<F::Transition>,
     relation: TokenWriter<RelationToken>,
     round_scalars: [u16; 1],
     seat_scalars: [u16; SEATS * 2],
     event_scalars: Vec<u16>,
-    /// the age scalars of a full row of events: a shorter row's are its tail
+    /// the age scalars of a full row of events: a shorter row's are its tail (v4: its head)
     ages: Vec<u16>,
     transition_scalars: Vec<u16>,
     codes: Vec<u8>,
@@ -157,6 +168,8 @@ pub struct InputWriter {
     action_exact: Vec<f32>,
     action_columns: Vec<i32>,
     row_columns: [i32; ROW_COLUMNS],
+    /// two numbers per action outside the tensors: v760 the prior's shanten and ukeire; v4 the certified verdict on the
+    /// action (`agari.rs`: 1 best, -1 worst, 0 open) and nothing
     prior_shanten: Vec<f32>,
     prior_ukeire: Vec<f32>,
     events: usize,
@@ -169,9 +182,13 @@ pub struct InputWriter {
 const TRANSITION_SCALARS: usize = scalar::TRANSITION_SCALES.len();
 const ALL_KEYS: u64 = (1 << key_block::KEYS) - 1;
 
-impl Default for InputWriter {
+impl<F: Format> Default for InputWriter<F> {
     fn default() -> Self {
-        let age = |back: usize| bf16((MAX_EVENT_TOKENS - 1 - back) as f32 / scalar::EVENT_AGE).expect("finite");
+        // v760 counts back from the newest event, v4 forward from the round's first
+        let age = |at: usize| {
+            let age = if F::V4 { at } else { MAX_EVENT_TOKENS - 1 - at };
+            bf16(age as f32 / scalar::EVENT_AGE).expect("finite")
+        };
         InputWriter {
             round: TokenWriter::new(1),
             seat: TokenWriter::new(SEATS),
@@ -184,7 +201,7 @@ impl Default for InputWriter {
             event_scalars: vec![0; MAX_EVENT_TOKENS],
             ages: (0..MAX_EVENT_TOKENS).map(age).collect(),
             transition_scalars: vec![0; MAX_TRANSITIONS * TRANSITION_SCALARS],
-            codes: vec![0; MAX_TRANSITIONS * key_block::KEYS],
+            codes: vec![0; MAX_TRANSITIONS * F::CODES],
             keys_written: vec![0; MAX_TRANSITIONS],
             discard_exact: vec![0.0; MAX_TRANSITIONS * discard_exact::COUNT],
             action_exact: vec![0.0; MAX_LEGAL_ACTIONS * ACTION_EXACTS],
@@ -215,7 +232,7 @@ fn finite(value: f32) -> Res<f32> {
     Ok(value)
 }
 
-impl InputWriter {
+impl<F: Format> InputWriter<F> {
     /// `bind`: opens the row (`BatchPlan.add` of the observation: its public events, transitions and actions).
     pub fn bind(&mut self, events: usize, transitions: usize, actions: usize) -> Res<()> {
         if actions > MAX_LEGAL_ACTIONS {
@@ -246,16 +263,16 @@ impl InputWriter {
     pub fn round(&mut self) -> Res<TokenRow<'_, RoundToken>> {
         self.round.at(0)
     }
-    pub fn seat(&mut self, relative_seat: usize) -> Res<TokenRow<'_, SeatToken>> {
+    pub fn seat(&mut self, relative_seat: usize) -> Res<TokenRow<'_, F::Seat>> {
         self.seat.at(relative_seat)
     }
-    pub fn tile(&mut self, canonical_tile: usize) -> Res<TokenRow<'_, TileToken>> {
+    pub fn tile(&mut self, canonical_tile: usize) -> Res<TokenRow<'_, F::Tile>> {
         self.tile.at(canonical_tile)
     }
     pub fn event(&mut self, position: usize) -> Res<TokenRow<'_, EventToken>> {
         self.event.at(position)
     }
-    pub fn transition(&mut self, transition: usize) -> Res<TokenRow<'_, TransitionToken>> {
+    pub fn transition(&mut self, transition: usize) -> Res<TokenRow<'_, F::Transition>> {
         self.transition.at(transition)
     }
     /// The relation token of a round, seat, tile or event token.
@@ -278,10 +295,10 @@ impl InputWriter {
         self.seat_scalars[check(relative_seat, SEATS)? * 2 + field] = bf16(value / scalar::SEAT_SCALES[field])?;
         Ok(())
     }
-    /// Every event token, its relation token and its age (the last event's is 0), ready to be filled.
+    /// Every event token, its relation token and its age, ready to be filled.
     pub fn event_rows(&mut self) -> impl Iterator<Item = (&mut [u8; EventToken::WIDTH], &mut [u8; RelationToken::WIDTH])> {
         let n = self.events;
-        self.event_scalars[..n].copy_from_slice(&self.ages[MAX_EVENT_TOKENS - n..]);
+        self.event_scalars[..n].copy_from_slice(if F::V4 { &self.ages[..n] } else { &self.ages[MAX_EVENT_TOKENS - n..] });
         let events = self.event.draft[..n * EventToken::WIDTH].chunks_exact_mut(EventToken::WIDTH);
         let relations = self.relation.draft[FIXED_TOKENS * RelationToken::WIDTH..].chunks_exact_mut(RelationToken::WIDTH);
         events.zip(relations).map(|(e, r)| (e.try_into().expect("width"), r.try_into().expect("width")))
@@ -304,9 +321,30 @@ impl InputWriter {
 
     /// `codes`: one key block of a transition's key codes.
     pub fn codes(&mut self, transition: usize, first_key: usize, block_codes: &[u8]) -> Res<()> {
-        let at = check(transition, self.transitions)? * key_block::KEYS + first_key;
+        let at = check(transition, self.transitions)? * F::CODES + first_key;
         self.codes[at..at + block_codes.len()].copy_from_slice(block_codes);
         self.keys_written[transition] |= ((1u64 << block_codes.len()) - 1) << first_key;
+        Ok(())
+    }
+
+    fn segments(&mut self, transition: usize) -> Res<&mut [u8]> {
+        let at = check(transition, self.transitions)? * F::CODES;
+        Ok(&mut self.codes[at + key_block::KEYS..at + F::CODES])
+    }
+
+    /// v4: every segment of a transition in one code per tile. `public`: the digits every transition shares.
+    pub fn segment_codes(&mut self, transition: usize, public: &[[u8; TILES]; segment::COUNT], tiles: &[u8; TILES]) -> Res<()> {
+        let segments = self.segments(transition)?;
+        for (s, (codes, public)) in segments.chunks_exact_mut(TILES).zip(public).enumerate() {
+            let digits = match s {
+                segment::RIVER => [segment::RIVER_UKEIRE, 0, 0],
+                segment::DORA => [segment::DORA_UKEIRE, 0, 0],
+                _ => [0, segment::SEAT_WAIT, segment::SEAT_DISCARDED],
+            };
+            for ((code, &public), &tile) in codes.iter_mut().zip(public).zip(tiles) {
+                *code = public + digits[0] * (tile & 1) + digits[1] * (tile >> 1 & 1) + digits[2] * (tile >> 2);
+            }
+        }
         Ok(())
     }
 
@@ -330,6 +368,11 @@ impl InputWriter {
     pub fn prior(&mut self, action: usize, shanten: f32, ukeire: f32) -> Res<()> {
         self.prior_shanten[check(action, self.actions)?] = shanten;
         self.prior_ukeire[action] = ukeire;
+        Ok(())
+    }
+    /// v4: the certified verdict on an action.
+    pub fn verdict(&mut self, action: usize, verdict: f32) -> Res<()> {
+        self.prior_shanten[check(action, self.actions)?] = verdict;
         Ok(())
     }
     /// `commit`: checks the row is complete and fills its row columns.
@@ -374,7 +417,7 @@ impl InputWriter {
         out.extend_from_slice(self.relation.bytes(FIXED_TOKENS + e));
         out.extend_from_slice(self.transition.bytes(t));
         put_u16(out, &self.transition_scalars[..t * TRANSITION_SCALARS]);
-        out.extend_from_slice(&self.codes[..t * key_block::KEYS]);
+        out.extend_from_slice(&self.codes[..t * F::CODES]);
         put_f32(out, &self.discard_exact[..t * discard_exact::COUNT]);
         put_i32(out, &self.action_columns[..a * ACTION_COLUMNS]);
         put_f32(out, &self.action_exact[..a * ACTION_EXACTS]);
@@ -383,6 +426,7 @@ impl InputWriter {
     }
 
     fn region_bytes(&self) -> usize {
+        let widths = tensor_widths(if F::V4 { Generation::V4 } else { Generation::V2 });
         TENSORS
             .iter()
             .enumerate()
@@ -396,7 +440,7 @@ impl InputWriter {
                     Axis::Transition => self.transitions,
                     Axis::Action => self.actions,
                 };
-                count * tensor_width(i) * bytes
+                count * widths[i] * bytes
             })
             .sum()
     }
@@ -454,8 +498,8 @@ const CHOICE_UNOBSERVED: i32 = 2;
 /// `Encoder.block`: the committed row as a raw one-decision view block. `codes` are the legal actions' `toIndex`;
 /// the replay-only meta columns are UNOBSERVED / -1 and crc32 covers the regions, the meta columns except event_start
 /// and crc32, then the codes and priors.
-pub fn view_block(
-    writer: &InputWriter,
+pub fn view_block<F: Format>(
+    writer: &InputWriter<F>,
     seat: i32,
     kind: DecisionKind,
     cause_event: i32,
@@ -499,8 +543,8 @@ pub fn view_block(
 /// first event, every tensor region concatenated over the decisions (RELATION: all fixed tokens, then all event
 /// tokens), then all codes, all prior_shanten, all prior_ukeire. The per-decision crc32 is unchanged (it does not
 /// cover event_start).
-pub fn merge_blocks(blocks: &[Vec<u8>]) -> Res<Vec<u8>> {
-    use super::schema::{tensor_width, Axis, FIXED_TOKENS, SEATS, TENSORS, TILES};
+pub fn merge_blocks(blocks: &[Vec<u8>], generation: Generation) -> Res<Vec<u8>> {
+    let widths = tensor_widths(generation);
     struct Parts<'a> {
         meta: &'a [u8],
         regions: Vec<(&'a [u8], &'a [u8])>, // (main part, RELATION event part)
@@ -526,7 +570,7 @@ pub fn merge_blocks(blocks: &[Vec<u8>]) -> Res<Vec<u8>> {
         let meta = take(4 * META_COLUMNS)?;
         let mut regions = Vec::with_capacity(TENSORS.len());
         for (i, &(_, axis, bytes)) in TENSORS.iter().enumerate() {
-            let row = tensor_width(i) * bytes;
+            let row = widths[i] * bytes;
             let count = match axis {
                 Axis::Row => 1,
                 Axis::Seat => SEATS,

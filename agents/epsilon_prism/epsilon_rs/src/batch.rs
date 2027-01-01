@@ -4,7 +4,8 @@
 //! network's two value vectors back into picks. Replaces collate + index building in numpy for that path; the eager path
 //! (`batch.py`) stays the reference and `tests/test_fused.py` compares the two.
 use crate::input::schema::{
-    relation as rf, role, tensor_width, Axis, ACTION_COLUMNS, FIXED_TOKENS, MAX_VOCABULARY, ROW_COLUMNS, SEATS, TENSORS, TILES,
+    key_block, relation as rf, role, segment, tensor_widths, Axis, Coding, EventToken, FieldSpec, Format, Generation, RoundToken, Token,
+    TokenLayout, ACTION_COLUMNS, ACTION_EXACTS, FIXED_TOKENS, MAX_VOCABULARY, ROW_COLUMNS, SEATS, TENSORS, TILES, V4,
 };
 
 type Res<T> = Result<T, String>;
@@ -40,6 +41,8 @@ pub struct Config {
     pub code_count: u8,
     pub call_discard: usize,
     pub main_tile: usize,
+    /// width of every tensor
+    pub widths: [usize; TENSORS.len()],
 }
 
 /// A merged view block, by region.
@@ -48,6 +51,8 @@ struct Block<'a> {
     meta: &'a [u8],
     regions: [&'a [u8]; 15],
     event_relation: &'a [u8],
+    /// per action (v4): 1 a win that ends the game in the best way there is, -1 in the worst, 0 otherwise
+    verdicts: &'a [u8],
     // first event / transition / action of every row, and the totals
     ev: Vec<usize>,
     tr: Vec<usize>,
@@ -62,7 +67,7 @@ fn f32_at(b: &[u8], i: usize) -> f32 {
 }
 
 impl<'a> Block<'a> {
-    fn parse(b: &'a [u8]) -> Res<Self> {
+    fn parse(b: &'a [u8], widths: &[usize; TENSORS.len()]) -> Res<Self> {
         if b.len() < 16 {
             return Err("short block".into());
         }
@@ -84,7 +89,7 @@ impl<'a> Block<'a> {
             if name != NAMES[i] {
                 return Err(format!("tensor {i} is {name}, expected {}", NAMES[i]));
             }
-            let row = tensor_width(i) * bytes;
+            let row = widths[i] * bytes;
             let count = match axis {
                 Axis::Row => rows,
                 Axis::Seat => SEATS * rows,
@@ -99,6 +104,8 @@ impl<'a> Block<'a> {
                 event_relation = take(e * row)?;
             }
         }
+        take(4 * a)?;
+        let verdicts = take(4 * a)?;
         let sums = |col: usize, total: usize, least: usize| -> Res<Vec<usize>> {
             let mut out = vec![0usize; rows + 1];
             for r in 0..rows {
@@ -121,7 +128,26 @@ impl<'a> Block<'a> {
                 return Err("ROW_COLUMN disagrees with the block (not merged one-row decisions?)".into());
             }
         }
-        Ok(Block { rows, meta, regions, event_relation, ev, tr, ac })
+        Ok(Block { rows, meta, regions, event_relation, verdicts, ev, tr, ac })
+    }
+
+    fn action(&self, a: usize, column: usize) -> i32 {
+        i32_at(self.regions[12], a * ACTION_COLUMNS + column)
+    }
+
+    /// Role, first transition (within the row) and number of transitions of action `a` of row `r`, through its representative.
+    fn transitions(&self, r: usize, a: usize) -> Res<(i32, usize, usize)> {
+        let (a0, n, nt) = (self.ac[r], self.ac[r + 1] - self.ac[r], self.tr[r + 1] - self.tr[r]);
+        let col = |a: usize, c: usize| self.action(a0 + a, c);
+        let rep = usize::try_from(col(a, 5)).ok().filter(|&x| x < n).ok_or("representative outside its row")?;
+        let (first, count) = (col(rep, 1), col(rep, 2));
+        if col(a, 0) != 0 || col(rep, 5) != rep as i32 || col(rep, 3) != col(a, 3) || !(0..8).contains(&col(a, 3)) {
+            return Err("invalid representative or role".into());
+        }
+        if first < 0 || count < 1 || first as usize + count as usize > nt || (a != rep && col(a, 2) != 0) {
+            return Err("transition counts invalid".into());
+        }
+        Ok((col(a, 3), first as usize, count as usize))
     }
 }
 
@@ -167,6 +193,26 @@ impl<'a> Arrays<'a> {
     }
 }
 
+/// `src`, then zeros.
+fn put<X: Copy + Default>(dst: &mut [X], src: &[X]) {
+    dst[..src.len()].copy_from_slice(src);
+    dst[src.len()..].fill(X::default());
+}
+
+/// The attention groups (row, first transition, number of them): the row and the members of each, and every transition's slot.
+fn write_groups(groups: &[(i32, i32, usize)], group_row: &mut [i32], members: &mut [i32], slot: &mut [i32]) {
+    for a in [&mut *group_row, &mut *members, &mut *slot] {
+        a.fill(0);
+    }
+    for (i, &(row, first, n)) in groups.iter().enumerate() {
+        group_row[i] = row;
+        for j in 0..n {
+            members[i * GROUP + j] = first + j as i32;
+            slot[first as usize + j] = (i * GROUP + j) as i32;
+        }
+    }
+}
+
 impl Pack {
     /// Category rows into `dst`, every id checked against its column's vocabulary (the GPU does not check).
     fn copy(&self, cat: &[u8], dst: &mut [u8]) -> Res<()> {
@@ -186,8 +232,55 @@ fn phase(number: i32, riichi: i32) -> u8 {
 }
 
 impl Config {
+    /// Epsilon v4.0's, from the encoder's own tables, and the steps of its dense columns (a row per pack).
+    pub fn v4() -> (Config, Vec<Vec<i32>>) {
+        fn fields<T: Token>() -> TokenLayout {
+            TokenLayout::of(T::NAME, T::FIELDS)
+        }
+        let mut units = Vec::new();
+        let mut pack = |fields: &[FieldSpec]| {
+            let mut p = Pack { embedded: vec![], offsets: vec![], flags: vec![], vocabulary: vec![] };
+            let (mut offset, mut steps) = (0, Vec::new());
+            for f in fields {
+                for _ in 0..f.repeats {
+                    let column = p.vocabulary.len();
+                    if matches!(f.coding, Coding::Flag | Coding::Level) {
+                        p.flags.push(column);
+                        steps.push(f.unit);
+                    } else {
+                        p.embedded.push(column);
+                        p.offsets.push(offset);
+                    }
+                    p.vocabulary.push(f.vocabulary);
+                    offset += f.vocabulary;
+                }
+            }
+            units.push(steps);
+            p
+        };
+        let transition = fields::<<V4 as Format>::Transition>();
+        let column = |name: &str| {
+            let i = transition.fields.iter().position(|f| f.name == name).expect("a transition field");
+            transition.first_column[i]
+        };
+        let config = Config {
+            packs: vec![
+                pack(&fields::<RoundToken>().fields),
+                pack(&fields::<<V4 as Format>::Seat>().fields),
+                pack(&fields::<<V4 as Format>::Tile>().fields),
+                pack(&fields::<EventToken>().fields),
+                pack(&transition.fields),
+            ],
+            code_count: key_block::CODES as u8,
+            call_discard: column("CALL_DISCARD"),
+            main_tile: column("MAIN_TILE"),
+            widths: tensor_widths(Generation::V4),
+        };
+        (config, units)
+    }
+
     pub fn check(&self) -> Res<()> {
-        let widths = [0, 2, 4, 5, 8].map(tensor_width);
+        let widths = [0, 2, 4, 5, 8].map(|i| self.widths[i]);
         if self.packs.len() != 5 {
             return Err("expected 5 packs".into());
         }
@@ -206,7 +299,8 @@ impl Config {
 
     /// Rows `r0 .. r1` of a merged block as the backbone graph's inputs for `rb` rows of `eb` events.
     pub fn backbone(&self, block: &[u8], r0: usize, r1: usize, rb: usize, eb: usize, dst: &mut [u8]) -> Res<()> {
-        let b = Block::parse(block)?;
+        let tensor_width = |i: usize| self.widths[i];
+        let b = Block::parse(block, &self.widths)?;
         if r0 >= r1 || r1 > b.rows || r1 - r0 > rb {
             return Err(format!("rows {r0}..{r1} of {} do not fit {rb}", b.rows));
         }
@@ -243,11 +337,24 @@ impl Config {
                 return Err(format!("{n} events in a bucket of {eb}"));
             }
             let fixed = |t: usize| &b.regions[RELATION][((r0 + r) * FIXED_TOKENS + t) * rw..][..rw];
+            // The token of every tile id. v4 keeps the ids of tiles in their own suits while its tokens are in canonical order, so the
+            // suits may be swapped as a whole; the relations between tiles are the same either way.
+            let mut token = [0u8; TILES + 1];
+            for t in 0..TILES {
+                let id = fixed(TILE0 + t)[rf::TILE] as usize;
+                let suit = |t: usize| fixed(TILE0 + t / 9 * 9)[rf::TILE] as usize;
+                let expected = if t < 27 { suit(t) + t % 9 } else { t + 1 };
+                let whole_suit = t >= 27 || matches!(suit(t), 1 | 10 | 19);
+                if id != expected || !whole_suit || token[id] != 0 {
+                    return Err(structure());
+                }
+                token[id] = t as u8 + 1;
+            }
             for t in 0..FIXED_TOKENS {
                 let x = fixed(t);
-                let (tile, owner) = if t < TILE0 { (0, t) } else { (t - TILE0 + 1, 0) };
+                let owner = if t < TILE0 { t } else { 0 };
                 let seat = (1..TILE0).contains(&t);
-                if x[rf::TILE] as usize != tile || x[rf::OWNER] as usize != owner
+                if (t < TILE0 && x[rf::TILE] != 0) || x[rf::OWNER] as usize != owner
                     || (!seat && (x[rf::OWNER_RIICHI_EVENT] != 0 || x[rf::OWNER_LAST_DISCARD_EVENT] != 0))
                     || (t == 0 && x[rf::EVENT] as usize != n + 1)
                 {
@@ -277,7 +384,7 @@ impl Config {
                 }
                 let ph = phase(number, x[rf::OWNER_RIICHI_EVENT] as i32);
                 let age = n - j;
-                tile_owner[at] = x[rf::TILE] * 5 + x[rf::OWNER]; // (<= 34 * 5 + 4)
+                tile_owner[at] = token[x[rf::TILE] as usize] * 5 + x[rf::OWNER]; // (<= 34 * 5 + 4)
                 key[at] = ph * 4 + (age >= 5) as u8 + (age >= 9) as u8 + (age >= 17) as u8;
                 if x[rf::OWNER_LAST_DISCARD_EVENT] > 0 {
                     discard[at] = x[rf::OWNER_LAST_DISCARD_EVENT] as i16;
@@ -341,10 +448,10 @@ impl Head {
         [row, tile, gate_kind, gate_row, lists].into_iter().for_each(|x| x.clear());
         [chosen, base].into_iter().for_each(|x| x.clear());
         (groups.clear(), gate_exact.clear(), scores.clear(), row_actions.clear());
-        let (w, nx) = (tensor_width(8), tensor_width(13));
+        let (w, nx) = (cfg.widths[8], cfg.widths[13]);
         let mut row0 = 0;
         for block in blocks {
-            let b = Block::parse(block)?;
+            let b = Block::parse(block, &cfg.widths)?;
             let (t, t0) = (b.tr[b.rows], self.row.len());
             self.category.resize((t0 + t) * w, 0);
             cfg.packs[4].copy(b.regions[8], &mut self.category[t0 * w..])?;
@@ -375,21 +482,10 @@ impl Head {
     }
 
     fn actions(&mut self, b: &Block, r: usize, row: usize, t0: usize, nx: usize) -> Res<()> {
-        let (a0, n, nt) = (b.ac[r], b.ac[r + 1] - b.ac[r], b.tr[r + 1] - b.tr[r]);
-        let col = |a: usize, c: usize| i32_at(b.regions[12], (a0 + a) * ACTION_COLUMNS + c);
+        let (a0, n) = (b.ac[r], b.ac[r + 1] - b.ac[r]);
+        let col = |a: usize, c: usize| b.action(a0 + a, c);
+        let of = |a: usize| b.transitions(r, a).map(|(role, first, count)| (role, t0 + first, count));
         let inside = |x: i32| usize::try_from(x).ok().filter(|&x| x < n);
-        // (role, first transition, transitions) of an action, through its representative
-        let of = |a: usize| -> Res<(i32, usize, usize)> {
-            let rep = inside(col(a, 5)).ok_or("representative outside its row")?;
-            let (first, count) = (col(rep, 1), col(rep, 2));
-            if col(a, 0) != 0 || col(rep, 5) != rep as i32 || col(rep, 3) != col(a, 3) || !(0..8).contains(&col(a, 3)) {
-                return Err("invalid representative or role".into());
-            }
-            if first < 0 || count < 1 || first as usize + count as usize > nt || (a != rep && col(a, 2) != 0) {
-                return Err("transition counts invalid".into());
-            }
-            Ok((col(a, 3), t0 + first as usize, count as usize))
-        };
         let mut discards: Option<(usize, usize)> = None;
         for a in 0..n {
             let (ro, first, count) = of(a)?;
@@ -462,10 +558,6 @@ impl Head {
         if t == 0 || t > tb || g > gb || k > kb {
             return Err(format!("{t} transitions, {k} groups and {g} gates do not fit {tb}, {kb} and {gb}"));
         }
-        fn put<X: Copy + Default>(dst: &mut [X], src: &[X]) {
-            dst[..src.len()].copy_from_slice(src);
-            dst[src.len()..].fill(X::default());
-        }
         let mut arr = Arrays::new(dst)?;
         for x in [&self.category, &self.scalar, &self.exact] {
             put(arr.bytes(tb * (x.len() / t))?, x);
@@ -473,20 +565,10 @@ impl Head {
         put(arr.i32(tb)?, &self.row);
         put(arr.i32(tb)?, &self.tile);
         put(arr.bytes(tb * FIXED_TOKENS)?, &self.code);
-        let (group_row, members, slot) = (arr.i32(kb)?, arr.i32(kb * GROUP)?, arr.i32(tb)?);
-        for a in [&mut *group_row, &mut *members, &mut *slot] {
-            a.fill(0);
-        }
-        for (i, &(row, first, n)) in self.groups.iter().enumerate() {
-            group_row[i] = row;
-            for j in 0..n {
-                members[i * GROUP + j] = first + j as i32;
-                slot[first as usize + j] = (i * GROUP + j) as i32;
-            }
-        }
+        write_groups(&self.groups, arr.i32(kb)?, arr.i32(kb * GROUP)?, arr.i32(tb)?);
         put(arr.i32(gb)?, &self.gate_kind);
         put(arr.i32(gb)?, &self.gate_row);
-        put(arr.f32(gb * tensor_width(13))?, &self.gate_exact);
+        put(arr.f32(gb * ACTION_EXACTS)?, &self.gate_exact);
         for spans in [&self.chosen, &self.base] {
             let a = arr.i32(gb * width)?;
             a.fill(-1);
@@ -543,6 +625,161 @@ impl Head {
     }
 }
 
+/// Temperature at which an action's transitions are averaged (`TransitionNetwork.TEMPERATURE`).
+const TEMPERATURE: f64 = 0.002f32 as f64;
+
+/// The head pass of v4.0 over every row of a step: its network gives each transition a value and has no gates.
+#[derive(Default)]
+pub struct Head4 {
+    category: Vec<u8>,
+    scalar: Vec<u8>, // bfloat16
+    exact: Vec<u8>,  // float32
+    row: Vec<i32>,
+    tile: Vec<i32>,
+    code: Vec<u8>,
+    groups: Vec<(i32, i32, usize)>,
+    /// first transition and number of them, and the verdict, of every action
+    actions: Vec<(usize, usize, f32)>,
+    row_actions: Vec<usize>,
+}
+
+/// The value tables' rows are consecutive: a transition's codes of its 39 states, then of the 34 tiles in each segment.
+fn segment_start(code_count: u8, s: usize) -> usize {
+    code_count as usize + segment::ROWS[..s].iter().sum::<usize>()
+}
+
+impl Head4 {
+    /// Collect the blocks' rows; returns (transitions, attention groups).
+    pub fn prepare(&mut self, cfg: &Config, blocks: &[&[u8]]) -> Res<(usize, usize)> {
+        let Head4 { category, scalar, exact, row, tile, code, groups, actions, row_actions } = self;
+        [category, scalar, exact, code].into_iter().for_each(|x| x.clear());
+        [row, tile].into_iter().for_each(|x| x.clear());
+        (groups.clear(), actions.clear(), row_actions.clear());
+        let (w, cw) = (cfg.widths[8], cfg.widths[10]);
+        if cw != V4::CODES {
+            return Err("not the v4 input".into());
+        }
+        let mut row0 = 0;
+        for block in blocks {
+            let b = Block::parse(block, &cfg.widths)?;
+            let t0 = self.row.len();
+            self.category.resize((t0 + b.tr[b.rows]) * w, 0);
+            cfg.packs[4].copy(b.regions[8], &mut self.category[t0 * w..])?;
+            self.scalar.extend_from_slice(b.regions[9]);
+            self.exact.extend_from_slice(b.regions[11]);
+            for cat in b.regions[8].chunks_exact(w) {
+                let tile = if cat[cfg.call_discard] > 0 { cat[cfg.call_discard] } else { cat[cfg.main_tile] };
+                if tile as usize > TILES {
+                    return Err("transition tile out of range".into());
+                }
+                self.tile.push(tile as i32);
+            }
+            // codes become rows of one table: the fixed tokens' codes, then the segments'
+            for codes in b.regions[10].chunks_exact(cw) {
+                let (fixed, tiles) = codes.split_at(FIXED_TOKENS);
+                if fixed.iter().any(|&c| c >= cfg.code_count) {
+                    return Err(format!("TRANSITION_CODE has a code >= {}", cfg.code_count));
+                }
+                self.code.extend_from_slice(fixed);
+                for (s, part) in tiles.chunks_exact(TILES).enumerate() {
+                    if part.iter().any(|&c| c as usize >= segment::ROWS[s]) {
+                        return Err(format!("a code of segment {s} is out of range"));
+                    }
+                    let start = segment_start(cfg.code_count, s) as u8;
+                    self.code.extend(part.iter().map(|&c| start + c));
+                }
+            }
+            for r in 0..b.rows {
+                let (first, n) = (t0 + b.tr[r], b.tr[r + 1] - b.tr[r]);
+                self.row.extend(std::iter::repeat_n((row0 + r) as i32, n));
+                self.groups.extend((0..n).step_by(GROUP).map(|i| ((row0 + r) as i32, (first + i) as i32, GROUP.min(n - i))));
+                let count = b.ac[r + 1] - b.ac[r];
+                for a in 0..count {
+                    let (_, start, n) = b.transitions(r, a)?;
+                    self.actions.push((first + start, n, f32_at(b.verdicts, b.ac[r] + a)));
+                }
+                self.row_actions.push(count);
+            }
+            row0 += b.rows;
+        }
+        Ok((self.row.len(), self.groups.len()))
+    }
+
+    /// The prepared rows as the head graph's inputs for `tb` transitions in `kb` groups (`v4.head_layout`).
+    pub fn write(&self, tb: usize, kb: usize, dst: &mut [u8]) -> Res<()> {
+        let t = self.row.len();
+        if t == 0 || t > tb || self.groups.len() > kb {
+            return Err(format!("{t} transitions in {} groups do not fit {tb} in {kb}", self.groups.len()));
+        }
+        let mut arr = Arrays::new(dst)?;
+        for x in [&self.category, &self.scalar, &self.exact] {
+            put(arr.bytes(tb * (x.len() / t))?, x);
+        }
+        put(arr.i32(tb)?, &self.row);
+        put(arr.i32(tb)?, &self.tile);
+        put(arr.bytes(tb * V4::CODES)?, &self.code);
+        write_groups(&self.groups, arr.i32(kb)?, arr.i32(kb * GROUP)?, arr.i32(tb)?);
+        arr.end()
+    }
+
+    /// The value of every action, row after row (`Encoding.answer`, `AgariOrder.clamp`). `values`: every network's transition
+    /// values one after the other, `tb` each.
+    pub fn scores(&self, values: &[f32], tb: usize) -> Res<Vec<f32>> {
+        let t = self.row.len();
+        if tb < t || values.is_empty() || values.len() % tb != 0 {
+            return Err("fewer network values than transitions".into());
+        }
+        let networks = values.len() / tb;
+        if values.chunks_exact(tb).any(|v| v[..t].iter().any(|x| !x.is_finite())) {
+            return Err("epsilon: the network returned non-finite values".into());
+        }
+        let mix = |v: &[f32]| -> f32 {
+            if let [one] = v {
+                return *one;
+            }
+            let top = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let weight = |x: f32| ((x as f64 - top) / TEMPERATURE).exp();
+            (v.iter().map(|&x| weight(x) * x as f64).sum::<f64>() / v.iter().map(|&x| weight(x)).sum::<f64>()) as f32
+        };
+        let mut out: Vec<f32> = self
+            .actions
+            .iter()
+            .map(|&(first, n, _)| {
+                let sum: f64 = values.chunks_exact(tb).map(|v| mix(&v[first..first + n]) as f64).sum();
+                (sum / networks as f64) as f32
+            })
+            .collect();
+        let mut first = 0;
+        for &n in &self.row_actions {
+            let (row, verdicts) = (&mut out[first..first + n], &self.actions[first..first + n]);
+            first += n;
+            let Some(win) = verdicts.iter().position(|v| v.2 != 0.0) else { continue };
+            let others = row.iter().enumerate().filter(|&(a, _)| a != win).map(|(_, &x)| x);
+            row[win] = if verdicts[win].2 > 0.0 {
+                row[win].max(others.fold(f32::NEG_INFINITY, f32::max).next_up().min(f32::MAX))
+            } else {
+                row[win].min(others.fold(f32::INFINITY, f32::min).next_down().max(-f32::MAX))
+            };
+        }
+        Ok(out)
+    }
+
+    /// The best action of every row, the lowest index on ties.
+    pub fn picks(&self, scores: &[f32]) -> Vec<i64> {
+        let mut rest = scores;
+        let pick = |&n: &usize| {
+            let (row, tail) = rest.split_at(n);
+            rest = tail;
+            (1..n).fold(0, |best, a| if row[a] > row[best] { a } else { best }) as i64
+        };
+        self.row_actions.iter().map(pick).collect()
+    }
+
+    pub fn row_actions(&self) -> &[usize] {
+        &self.row_actions
+    }
+}
+
 /// How to cut rows sorted by event count into replays: [(r0, r1)] covering all of them, the cheapest by `cost(rows, r1)`
 /// seconds. `sizes`: the row buckets, ascending multiples of the first. Every replay but the first fills a bucket exactly.
 pub fn split(rows: usize, sizes: &[usize], cost: impl Fn(usize, usize) -> f64) -> Vec<(usize, usize)> {
@@ -573,8 +810,8 @@ pub fn split(rows: usize, sizes: &[usize], cost: impl Fn(usize, usize) -> f64) -
 }
 
 /// Events of every row of a merged block.
-pub fn row_events(block: &[u8]) -> Res<Vec<i64>> {
-    let b = Block::parse(block)?;
+pub fn row_events(block: &[u8], widths: &[usize; TENSORS.len()]) -> Res<Vec<i64>> {
+    let b = Block::parse(block, widths)?;
     debug_assert_eq!(b.meta.len(), 4 * META * b.rows);
     Ok(b.ev.windows(2).map(|x| (x[1] - x[0]) as i64).collect())
 }

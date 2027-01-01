@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Epsilon-Prism v760 as a player in a batched riichienv ``VecEnv`` (``riichienv_ext``, raw ``poll()`` protocol).
+"""Epsilon-Prism (v4.0 or v760) as a player in a batched riichienv ``VecEnv`` (``riichienv_ext``, raw ``poll()`` protocol).
 
     from mjagents_epsilon_prism.vecenv import EpsilonVecEnvAgent, play
     agent = EpsilonVecEnvAgent(device="cpu")             # Rust service in-process + PyTorch network
@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -243,28 +244,33 @@ class EpsilonVecEnvAgent:
     ``act(poll)`` returns Mortal-46 ids (for the runner's checks and other consumers) and sets ``self.exact``
     (int32[n_decisions]): for each of its rows the index of Epsilon's exact move in the row's legal list, which must be
     passed on: ``env.step(actions, exact=agent.exact)``. ``encode_threads``: CPU threads encoding a poll's decisions (one is
-    the default; more is faster with many games at once)."""
+    the default; more is faster with many games at once). ``version``: "v4.0" (the default) or "v760"."""
 
     name = "epsilon"
 
     def __init__(self, device="cpu", batch_size: int = 256, controlled=None, strict: bool = False, backend=None,
-                 agent=None, graphs: bool = True, native: Optional[bool] = None, amp="fp16", encode_threads: int = 1):
+                 agent=None, graphs: bool = True, native: Optional[bool] = None, amp="fp16", encode_threads: int = 1,
+                 version=None):
         from .agent import BatchedAgent
+        from .model import check_version, load_model
         from .service import EpsilonService
         self.controlled = controlled
         self.strict = strict
         if agent is None:
-            agent = BatchedAgent(device=str(device or "cpu"), max_batch=batch_size, service=EpsilonService(backend=backend),
+            device = str(device or "cpu")
+            model = load_model(version, device=device)
+            agent = BatchedAgent(model, EpsilonService(backend=backend, version=model.version), device=device, max_batch=batch_size,
                                  graphs=graphs, amp=amp)
             agent.encode_threads = int(encode_threads)
             self._own_agent = True
         else:
+            check_version(version, agent.version)
             self._own_agent = False
         self.agent = agent
         self.native = None
         if (native is None or native) and agent.service.backend == "rust":
             import epsilon_rs
-            self.native = epsilon_rs.NativeAgent(strict)
+            self.native = epsilon_rs.NativeAgent(strict, v4=agent.version == "v4.0")
             self._fields = epsilon_rs.NativeAgent.poll_fields()
         elif native:
             raise ValueError("native=True needs the rust backend")
@@ -282,8 +288,8 @@ class EpsilonVecEnvAgent:
     # -- streams
     @property
     def weights_path(self):
-        from .model import DEFAULT_WEIGHTS
-        return DEFAULT_WEIGHTS.with_suffix(".safetensors")
+        prefix = self.agent.model.prefix
+        return None if prefix is None else Path(f"{prefix}.safetensors")
 
     def _new_stream(self, key, seat):
         old = self._streams.get(key)

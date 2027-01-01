@@ -43,11 +43,13 @@ pub enum Coding {
     Count,
     Id,
     Enum,
+    /// v4: a number in steps of 1 / `unit`
+    Level,
 }
 
 impl Coding {
     pub fn name(self) -> &'static str {
-        ["FLAG", "COUNT", "ID", "ENUM"][self as usize]
+        ["FLAG", "COUNT", "ID", "ENUM", "LEVEL"][self as usize]
     }
 }
 
@@ -58,20 +60,25 @@ pub struct FieldSpec {
     pub coding: Coding,
     pub vocabulary: i32,
     pub repeats: i32,
+    /// what the network divides a LEVEL by (1 for the others)
+    pub unit: i32,
 }
 
 const fn flag(name: &'static str) -> FieldSpec {
-    FieldSpec { name, coding: Coding::Flag, vocabulary: 2, repeats: 1 }
+    FieldSpec { name, coding: Coding::Flag, vocabulary: 2, repeats: 1, unit: 1 }
 }
 const fn count(name: &'static str, max: i32) -> FieldSpec {
-    FieldSpec { name, coding: Coding::Count, vocabulary: max + 1, repeats: 1 }
+    FieldSpec { name, coding: Coding::Count, vocabulary: max + 1, repeats: 1, unit: 1 }
 }
 const fn ids(name: &'static str, kinds: i32) -> FieldSpec {
-    FieldSpec { name, coding: Coding::Id, vocabulary: kinds + 1, repeats: 1 }
+    FieldSpec { name, coding: Coding::Id, vocabulary: kinds + 1, repeats: 1, unit: 1 }
 }
 /// `FieldSpec.of(enum)`: one more than the enum's constants (0 is `null`).
 const fn of(name: &'static str, constants: i32) -> FieldSpec {
-    FieldSpec { name, coding: Coding::Enum, vocabulary: constants + 1, repeats: 1 }
+    FieldSpec { name, coding: Coding::Enum, vocabulary: constants + 1, repeats: 1, unit: 1 }
+}
+const fn level(name: &'static str, max: i32, unit: i32) -> FieldSpec {
+    FieldSpec { name, coding: Coding::Level, vocabulary: max + 1, repeats: 1, unit }
 }
 const fn times(spec: FieldSpec, repeats: i32) -> FieldSpec {
     FieldSpec { repeats, ..spec }
@@ -256,10 +263,82 @@ fields!(transition, TRANSITION_FIELDS, [
     12 FURITEN = of("FURITEN", FURITENS),
     13 DORA = count("DORA", LIMIT_DORA),
     14 WIN_HAN = count("WIN_HAN", HAN_SATURATION),
-    15 WIN_FU = FieldSpec { name: "WIN_FU", coding: Coding::Count, vocabulary: 0, repeats: 1 },
-    16 WIN_YAKUMAN = FieldSpec { name: "WIN_YAKUMAN", coding: Coding::Count, vocabulary: 0, repeats: 1 },
+    15 WIN_FU = FieldSpec { name: "WIN_FU", coding: Coding::Count, vocabulary: 0, repeats: 1, unit: 1 },
+    16 WIN_YAKUMAN = FieldSpec { name: "WIN_YAKUMAN", coding: Coding::Count, vocabulary: 0, repeats: 1, unit: 1 },
     17 URA_INDICATORS = count("URA_INDICATORS", MAX_INDICATORS as i32),
 ]);
+
+// The tile tokens of the v4 input: no tile id but its rank, suit and honor, every seat's melds, and what discarding the
+// tile would leave (`DISCARD_*`, zero for a tile that cannot be discarded).
+pub const PROBABILITY_LEVELS: i32 = 128;
+const MAX_LIVE_WAITS: i32 = MAX_WAIT_KINDS as i32 * TILES_PER_TYPE as i32;
+const LIVE_TILE_UNIT: i32 = LIVE_TILE_SCALE as i32;
+pub const PASSED_ABORTS: i32 = 3;
+const TILE_GROUPS: i32 = 5;
+
+fields!(tile4, TILE4_FIELDS, [
+    0 HAND = count("HAND", TILES_PER_TYPE as i32),
+    1 HAND_AKA = flag("HAND_AKA"),
+    2 DRAWN = flag("DRAWN"),
+    3 VISIBLE = count("VISIBLE", TILES_PER_TYPE as i32),
+    4 UNSEEN = count("UNSEEN", TILES_PER_TYPE as i32),
+    5 DORA = count("DORA", TILES_PER_TYPE as i32),
+    6 UNSEEN_AKA = flag("UNSEEN_AKA"),
+    7 OWN_RIVER = flag("OWN_RIVER"),
+    8 SAFETY = times(of("SAFETY", SAFETIES as i32), SEATS as i32 - 1),
+    9 YAKUHAI = times(count("YAKUHAI", 2), SEATS as i32),
+    10 CURRENT_WAIT = flag("CURRENT_WAIT"),
+    11 CURRENT_UKEIRE = flag("CURRENT_UKEIRE"),
+    12 RANK = ids("RANK", crate::tile::TILE_TYPES_PER_SUIT),
+    13 SUIT = ids("SUIT", TILE_GROUPS),
+    14 HONOR = ids("HONOR", TILES as i32 - crate::tile::TON),
+    15 MELDS = times(count("MELDS", 7), SEATS as i32),
+    16 GREEN = flag("GREEN"),
+    17 PASSED_SINCE_CHANGE = times(flag("PASSED_SINCE_CHANGE"), SEATS as i32 - 1),
+    18 DISCARD_SHANTEN = ids("DISCARD_SHANTEN", MAX_SHANTEN + 1),
+    19 DISCARD_UKEIRE_KINDS = count("DISCARD_UKEIRE_KINDS", TILES as i32),
+    20 DISCARD_WAIT_KINDS = count("DISCARD_WAIT_KINDS", MAX_WAIT_KINDS as i32),
+    21 DISCARD_FURITEN = of("DISCARD_FURITEN", FURITENS),
+    22 DISCARD_DORA = count("DISCARD_DORA", LIMIT_DORA),
+    23 DISCARD_TENPAI = flag("DISCARD_TENPAI"),
+    24 DISCARD_RIICHI = flag("DISCARD_RIICHI"),
+    25 DISCARD_HIT_WITHIN = times(level("DISCARD_HIT_WITHIN", PROBABILITY_LEVELS, PROBABILITY_LEVELS), 3),
+    26 DISCARD_LIVE_WAITS = level("DISCARD_LIVE_WAITS", MAX_LIVE_WAITS, LIVE_TILE_UNIT),
+    27 DISCARD_LIVE_RON_YAKU_WAITS = level("DISCARD_LIVE_RON_YAKU_WAITS", MAX_LIVE_WAITS, LIVE_TILE_UNIT),
+    28 DISCARD_LIVE_TSUMO_YAKU_WAITS = level("DISCARD_LIVE_TSUMO_YAKU_WAITS", MAX_LIVE_WAITS, LIVE_TILE_UNIT),
+]);
+
+// `SEAT_FIELDS` without the facts read from the seat's melds (the same indices up to DISCARDS).
+fields!(seat4, SEAT4_FIELDS, [
+    0 RELATIVE_SEAT = SEAT_FIELDS[0],
+    1 WIND = SEAT_FIELDS[1],
+    2 RANK = SEAT_FIELDS[2],
+    3 RIICHI = SEAT_FIELDS[3],
+    4 IPPATSU = SEAT_FIELDS[4],
+    5 MENZEN = SEAT_FIELDS[5],
+    6 BEFORE_FIRST_DISCARD = SEAT_FIELDS[6],
+    7 MELDS = SEAT_FIELDS[7],
+    8 KANS = SEAT_FIELDS[8],
+    9 DISCARDS = SEAT_FIELDS[9],
+    10 NAGASHI = SEAT_FIELDS[seat::NAGASHI],
+    11 PASS_BY_DIRECT_RON = SEAT_FIELDS[seat::PASS_BY_DIRECT_RON],
+    12 PASS_BY_OTHER_RON = SEAT_FIELDS[seat::PASS_BY_OTHER_RON],
+    13 PASS_BY_TSUMO = SEAT_FIELDS[seat::PASS_BY_TSUMO],
+    14 PASSED_BY_RON = SEAT_FIELDS[seat::PASSED_BY_RON],
+    15 PASSED_BY_TSUMO = SEAT_FIELDS[seat::PASSED_BY_TSUMO],
+]);
+
+/// `TRANSITION_FIELDS` and the abortive draw the discard causes if nobody wins on it.
+pub const TRANSITION4_FIELDS: &[FieldSpec] = &{
+    let mut fields = [of("ABORTS", PASSED_ABORTS); 19];
+    let mut f = 0;
+    while f < TRANSITION_FIELDS.len() {
+        fields[f] = TRANSITION_FIELDS[f];
+        f += 1;
+    }
+    fields
+};
+pub const TRANSITION4_ABORTS: usize = TRANSITION_FIELDS.len();
 
 fields!(relation, RELATION_FIELDS, [
     0 TILE = ids("TILE", TILES as i32),
@@ -278,7 +357,7 @@ pub trait Token {
     const FIRST: [usize; MAX_FIELDS];
     const WIDTH: usize;
 }
-const MAX_FIELDS: usize = 24;
+const MAX_FIELDS: usize = 32;
 
 const fn first_columns(fields: &[FieldSpec]) -> [usize; MAX_FIELDS] {
     let mut first = [0; MAX_FIELDS];
@@ -312,6 +391,75 @@ token!(TileToken, "TileField", TILE_FIELDS);
 token!(EventToken, "EventField", EVENT_FIELDS);
 token!(TransitionToken, "TransitionField", TRANSITION_FIELDS);
 token!(RelationToken, "RelationAttribute", RELATION_FIELDS);
+token!(SeatToken4, "SeatField", SEAT4_FIELDS);
+token!(TileToken4, "TileField", TILE4_FIELDS);
+token!(TransitionToken4, "TransitionField", TRANSITION4_FIELDS);
+
+/// `InputGeneration`, as a type: which input the encoder writes. Round, event and relation tokens have the same columns in
+/// both. Epsilon-Prism v760 reads [`V2`], Epsilon-Prism v4.0 reads [`V4`].
+pub trait Format: 'static {
+    const V4: bool;
+    /// `InputGeneration.utility`: what ending the game in each place is worth in the exact fields.
+    const UTILITY: [f64; SEATS];
+    type Seat: Token;
+    type Tile: Token;
+    type Transition: Token;
+    /// Fields of [`tile`] before HAND and of [`seat`] between DISCARDS and NAGASHI that this input does not have: the
+    /// indices of the shared fields after them are this much lower.
+    const TILE_SKIPPED: usize;
+    const SEAT_SKIPPED: usize;
+    /// Codes per transition: one per fixed token, then (v4) one per tile for each [`segment`].
+    const CODES: usize;
+}
+pub struct V2;
+pub struct V4;
+impl Format for V2 {
+    const V4: bool = false;
+    const UTILITY: [f64; SEATS] = UTILITY;
+    type Seat = SeatToken;
+    type Tile = TileToken;
+    type Transition = TransitionToken;
+    const TILE_SKIPPED: usize = 0;
+    const SEAT_SKIPPED: usize = 0;
+    const CODES: usize = key_block::KEYS;
+}
+impl Format for V4 {
+    const V4: bool = true;
+    const UTILITY: [f64; SEATS] = [1.0, 1.0 / 3.0, -1.0 / 3.0, -1.0];
+    type Seat = SeatToken4;
+    type Tile = TileToken4;
+    type Transition = TransitionToken4;
+    const TILE_SKIPPED: usize = tile::HAND - tile4::HAND;
+    const SEAT_SKIPPED: usize = seat::NAGASHI - seat4::NAGASHI;
+    const CODES: usize = key_block::KEYS + segment::COUNT * TILES;
+}
+
+/// The same choice as a value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Generation {
+    #[default]
+    V2,
+    V4,
+}
+
+/// `CandidateCodes` (v4): what each tile is to the board (the low digits, the same for a whole decision) and to the
+/// transition (the high digits), one code per tile in six segments.
+pub mod segment {
+    use super::SEATS;
+    /// ukeire(2) x own river(2)
+    pub const RIVER: usize = 0;
+    /// ukeire(2) x dora copies(5)
+    pub const DORA: usize = 1;
+    /// per relative seat: wait(2) x discarded(2) x safety(4) x riichi(2)
+    pub const SEAT: usize = 2;
+    pub const COUNT: usize = SEAT + SEATS;
+    pub const ROWS: [usize; COUNT] = [4, 10, 32, 32, 32, 32];
+    pub const RIVER_UKEIRE: u8 = 2;
+    pub const DORA_UKEIRE: u8 = 5;
+    pub const SEAT_WAIT: u8 = 16;
+    pub const SEAT_DISCARDED: u8 = 8;
+    pub const SEAT_SAFETY: u8 = 2;
+}
 
 /// One token type: its fields (with the runtime-sized WIN_FU / WIN_YAKUMAN filled in) and `TokenLayout`'s columns.
 #[derive(Clone, Debug)]
@@ -323,7 +471,8 @@ pub struct TokenLayout {
 }
 
 impl TokenLayout {
-    fn of(name: &'static str, table: &[FieldSpec]) -> TokenLayout {
+    /// A token type's fields, with the vocabularies that are only known at run time.
+    pub fn of(name: &'static str, table: &[FieldSpec]) -> TokenLayout {
         let mut fields = table.to_vec();
         for f in &mut fields {
             if f.vocabulary == 0 {
@@ -440,6 +589,7 @@ pub mod key_block {
     const SEAT_CODES: i32 = SEATS as i32 * 2;
     const WAIT_DIGITS: i32 = super::WAIT_CLASSES + 1;
     pub const TILE_CODES: i32 = (crate::tile::TILES_PER_TYPE as i32 + 1) * 2 * WAIT_DIGITS * 2;
+    pub const CODES: i32 = ROUND_CODES + SEAT_CODES + TILE_CODES;
     pub const ROUND_FIRST_CODE: i32 = 0;
     pub const SEAT_FIRST_CODE: i32 = ROUND_CODES;
     pub const TILE_FIRST_CODE: i32 = ROUND_CODES + SEAT_CODES;
@@ -491,7 +641,20 @@ pub const TENSORS: [(&str, Axis, usize); 15] = [
     ("ROW_COLUMN", Axis::Row, 4),
 ];
 
-/// `Tensor.width()`.
+/// `Tensor.width()` of every tensor.
+pub fn tensor_widths(generation: Generation) -> [usize; TENSORS.len()] {
+    fn change<F: Format>(mut w: [usize; TENSORS.len()]) -> [usize; TENSORS.len()] {
+        (w[2], w[4], w[8], w[10]) = (F::Seat::WIDTH, F::Tile::WIDTH, F::Transition::WIDTH, F::CODES);
+        w
+    }
+    let w = std::array::from_fn(tensor_width);
+    match generation {
+        Generation::V2 => w,
+        Generation::V4 => change::<V4>(w),
+    }
+}
+
+/// `Tensor.width()` of the v760 input.
 pub fn tensor_width(index: usize) -> usize {
     let l = layouts();
     match index {

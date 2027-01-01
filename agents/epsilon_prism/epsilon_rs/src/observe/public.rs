@@ -17,11 +17,19 @@ type Res<T> = Result<T, String>;
 pub struct PublicObservation<'a> {
     state: &'a GameState,
     observer: i32,
+    v4: bool,
 }
 
 impl<'a> PublicObservation<'a> {
     pub fn new(state: &'a GameState, observer: i32) -> Self {
-        PublicObservation { state, observer }
+        PublicObservation { state, observer, v4: false }
+    }
+    /// What Epsilon v4.0 sees: it counts every tile passed that completed the hand as furiten.
+    pub fn v4(state: &'a GameState, observer: i32) -> Self {
+        PublicObservation { state, observer, v4: true }
+    }
+    pub fn is_v4(&self) -> bool {
+        self.v4
     }
     pub fn observer(&self) -> i32 {
         self.observer
@@ -61,7 +69,7 @@ impl<'a> PublicObservation<'a> {
     }
     pub fn is_temporary_furiten(&self, player: i32) -> Res<bool> {
         self.require_observer(player)?;
-        Ok(self.state.is_temporary_furiten(player))
+        Ok(if self.v4 { self.state.missed_ron() } else { self.state.is_temporary_furiten(player) })
     }
     /// The observer's own hand (Java's `hand(observer)`; concealed reads of another seat throw there).
     pub fn own_hand(&self) -> &'a Hand {

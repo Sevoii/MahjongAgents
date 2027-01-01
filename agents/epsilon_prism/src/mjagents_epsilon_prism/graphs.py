@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The fused network (``fused.py``) run on merged view blocks: their greedy picks. On a GPU it is replayed as CUDA graphs.
+"""The network (``fused.py`` for v760, ``v4.py`` for v4.0) run on merged view blocks: their greedy picks. On a GPU it is
+replayed as CUDA graphs.
 
 Even fused, the network is ~150 GPU kernels of a few microseconds each, so launching them from Python would cost more
 than running them. ``GraphNet`` captures the backbone once per shape bucket (rows padded to a row bucket, events to ``E``
-with ``39 + E`` tokens a multiple of ``event_step``) and the head once per (transitions, groups, gates, width) bucket, and
+with ``39 + E`` tokens a multiple of ``event_step``) and the head once per bucket of their sizes, and
 replays them. Rust writes the inputs straight into pinned buffers laid out like the graphs' static inputs, which go to the
 GPU in one copy each.
 
@@ -24,7 +25,6 @@ from typing import Dict, List, Tuple
 import numpy as np
 import torch
 
-from . import fused as F
 from . import tables as T
 
 _ALIGN = 16
@@ -124,15 +124,14 @@ class GraphNet:
     def __init__(self, model, row_buckets=ROW_BUCKETS, event_step: int = 8, amp=None):
         self.model, self.rows, self.step = model, tuple(row_buckets), int(event_step)
         self.amp = amp
-        self.fused = F.Fused(model, {"fp16": torch.float16, "bf16": torch.bfloat16}.get(amp, torch.float32))
-        self.head = F.FusedHead(self.fused)
-        self.cuda = self.fused.device.type == "cuda"
-        self.inputs = F.graph_inputs()
+        self.net = model.net({"fp16": torch.float16, "bf16": torch.bfloat16}.get(amp, torch.float32))
+        self.cuda = self.net.device.type == "cuda"
+        self.inputs = self.net.inputs()
         self._backbones: Dict[Tuple[int, int], _Graph] = {}
-        self._heads: Dict[Tuple[int, int, int, int], _Graph] = {}
+        self._heads: Dict[Tuple[int, ...], _Graph] = {}
         self._pools: Dict[str, tuple] = {}
         self._streams: Dict[str, torch.cuda.Stream] = {}
-        self._states = self._memory = None
+        self._outputs: tuple = ()                   # the backbone's, of every row added: what the head reads
         self._idle: List[_Pending] = []             # collected ones, for reuse
         self._blocks: List[bytes] = []
         self._n = 0                                 # rows added since the last finish
@@ -158,7 +157,7 @@ class GraphNet:
         if (np.diff(n_events) < 0).any():
             raise ValueError("rows are not sorted by event count")
         top = min(max_rows or self.rows[-1], self.rows[-1], *(() if self.cuda else (self.CPU_ROWS,)))
-        fixed, per_token, per_pair = self.COST.get(self.fused.dtype, self.COST_HALF) if self.cuda else self.COST_CPU
+        fixed, per_token, per_pair = self.COST.get(self.net.dtype, self.COST_HALF) if self.cuda else self.COST_CPU
         sizes = [r for r in self.rows if r <= max(top, self.rows[0]) and r % self.rows[0] == 0]
         return self.inputs.split((T.FIXED_TOKENS + self._padded(n_events)).tolist(), sizes, fixed, per_token, per_pair)
 
@@ -177,45 +176,41 @@ class GraphNet:
             # warm-up and capture on streams of this object's own: cuBLAS keeps one workspace per stream, a graph replays with
             # the workspace it was captured with, and torch frees a stream's workspace when a graph captured on it is
             # destroyed. So graphs that go at different times (heads when the buffers grow, other networks') need their own.
-            self._streams[pool] = torch.cuda.Stream(self.fused.device)
-        return _Graph(layout, fn, self.fused.device, self._pools[pool], self._streams[pool], self.amp)
+            self._streams[pool] = torch.cuda.Stream(self.net.device)
+        return _Graph(layout, fn, self.net.device, self._pools[pool], self._streams[pool], self.amp)
 
     def _backbone(self, block, events, r0: int, r1: int):
-        """Queue the backbone of rows ``r0 .. r1-1``: (states, memory), valid until the next replay."""
+        """Queue the backbone of rows ``r0 .. r1-1``: its outputs, valid until the next replay."""
         Rb, most = self._padded_rows(r1 - r0), int(max(events[r0:r1]))
         if most > T.T["eventCapacity"]:
             raise ValueError(f"{most} events > eventCapacity")
         key = Rb, int(self._padded(most))
         write = lambda a: self.inputs.backbone(block, r0, r1, *key, a)      # noqa: E731
         if not self.cuda:
-            return _run(F.layout(*key), lambda d: self.fused(d, *key), write)
+            return _run(self.net.layout(*key), lambda d: self.net.backbone(d, *key), write)
         g = self._backbones.get(key)
         if g is None:
-            g = self._backbones[key] = self._capture("backbone", F.layout(*key), lambda d: self.fused(d, *key))
-        states, memory = g.replay(write)
-        return states[:r1 - r0], memory[:r1 - r0]
+            g = self._backbones[key] = self._capture("backbone", self.net.layout(*key), lambda d: self.net.backbone(d, *key))
+        return tuple(x[:r1 - r0] for x in g.replay(write))
 
     def states(self, block, r0: int, r1: int):
-        """Final backbone states [R, 39, H] of rows ``r0 .. r1-1`` (<= ``max_rows``) of a merged block, as a copy."""
+        """Final backbone states [R, 39, H] of rows ``r0 .. r1-1`` (<= ``max_rows``) of a merged block, as a copy (v760)."""
         with torch.inference_mode():
             block = bytes(block)
             return self._backbone(block, self.inputs.row_events(block), r0, r1)[0].clone()
 
     def _reserve(self, n: int):
         """Room for the backbone outputs of ``n`` rows (kept contents; the head graphs read these buffers)."""
-        have = 0 if self._states is None else len(self._states)
+        have = len(self._outputs[0]) if self._outputs else 0
         if n <= have:
             return
         if self._heads:
             torch.cuda.synchronize()                # a submitted head graph may still be running
             self._heads.clear()
             del self._pools["head"]
-        old, size, m = (self._states, self._memory), _bucket(n, 512), self.model
-        self._states = torch.zeros(size, T.FIXED_TOKENS, m.hidden, device=self.fused.device, dtype=self.fused.dtype)
-        self._memory = torch.zeros(size, T.FIXED_TOKENS, 2 * m.attention, device=self.fused.device, dtype=self.fused.dtype)
-        if self._n:
-            self._states[:self._n].copy_(old[0][:self._n])
-            self._memory[:self._n].copy_(old[1][:self._n])
+        old, self._outputs = self._outputs, self.net.outputs(_bucket(n, 512))
+        for a, b in zip(old, self._outputs):
+            b[:self._n].copy_(a[:self._n])
 
     def add(self, block: bytes, max_rows=None):
         """Queue the backbone of every row of a merged block (cheapest with the rows sorted by event count)."""
@@ -224,9 +219,8 @@ class GraphNet:
         self._reserve(self._n + len(events))
         with torch.inference_mode():
             for r0, r1 in self.split(np.maximum.accumulate(events), max_rows):      # (unsorted: as if padded so)
-                states, memory = self._backbone(block, events, r0, r1)
-                self._states[self._n + r0:self._n + r1].copy_(states)
-                self._memory[self._n + r0:self._n + r1].copy_(memory)
+                for x, out in zip(self._backbone(block, events, r0, r1), self._outputs):
+                    out[self._n + r0:self._n + r1].copy_(x)
         self._blocks.append(block)
         self._n += len(events)
 
@@ -234,9 +228,9 @@ class GraphNet:
         """Forget the rows added since the last ``finish``."""
         self._blocks, self._n = [], 0
 
-    def finish(self) -> np.ndarray:
-        """The greedy pick (legal-list index) of every row added since the last call, in order: int64."""
-        return self.collect(self.submit())
+    def finish(self, scores: bool = False):
+        """The greedy pick (legal-list index) of every row added since the last call, in order: int64. ``scores``: see ``collect``."""
+        return self.collect(self.submit(), scores)
 
     def submit(self):
         """Queue the head pass over every row added since the last call, for ``collect``. Rows of another step may be
@@ -245,22 +239,21 @@ class GraphNet:
         self.reset()
         if not blocks:
             return None
-        job = self._idle.pop() if self._idle else _Pending(F.graph_inputs())
+        job = self._idle.pop() if self._idle else _Pending(self.net.inputs())
         inputs = job.inputs
-        t, k, g, width = inputs.head_prepare(blocks)
+        key = inputs.head_prepare(blocks)           # transitions, groups of them; v760: also gates and their width
         if not self.cuda:
-            key = t, k, g, width
             with torch.inference_mode():
-                out = _run(F.head_layout(*key), lambda d: self.head(d, self._states, self._memory),
+                out = _run(self.net.head_layout(*key), lambda d: self.net.head(d, *self._outputs),
                            lambda a: inputs.head_write(*key, a))
-            job.out, job.size, job.transitions = out, len(out), t
+            job.out, job.size, job.transitions = out, len(out), key[0]
             return job
-        key = _bucket(t, 64, eighths=True), _bucket(k, 32, eighths=True), _bucket(g, 32, eighths=True), _bucket(width, 4)
+        key = tuple(_bucket(x, least, eighths=least > 4) for x, least in zip(key, (64, 32, 32, 4)))
         h = self._heads.get(key)
         with torch.inference_mode():
             if h is None:
-                h = self._heads[key] = self._capture("head", F.head_layout(*key),
-                                                     lambda d: self.head(d, self._states, self._memory))
+                h = self._heads[key] = self._capture("head", self.net.head_layout(*key),
+                                                     lambda d: self.net.head(d, *self._outputs))
             out = h.replay(lambda a: inputs.head_write(*key, a))
             if job.out is None or len(job.out) < len(out):
                 job.out = torch.zeros(2 * len(out), pin_memory=True)
@@ -269,12 +262,16 @@ class GraphNet:
         job.size, job.transitions = len(out), key[0]
         return job
 
-    def collect(self, job) -> np.ndarray:
-        """The picks of a ``submit`` (each is collected once)."""
+    def collect(self, job, scores: bool = False):
+        """The picks of a ``submit`` (each is collected once); with ``scores`` (v4.0) also every row's action values."""
         if job is None:
-            return np.zeros(0, np.int64)
+            return (np.zeros(0, np.int64), []) if scores else np.zeros(0, np.int64)
         if self.cuda:
             job.done.synchronize()                  # the one wait for the GPU
-        picks = np.asarray(job.inputs.picks(job.out[:job.size].numpy(), job.transitions), np.int64)
+        out = job.out[:job.size].numpy()
+        picks = np.asarray(job.inputs.picks(out, job.transitions), np.int64)
+        if scores:
+            values, sizes = job.inputs.scores(out, job.transitions)
+            picks = picks, np.split(np.asarray(values, np.float32), np.cumsum(sizes)[:-1])
         self._idle.append(job)
         return picks

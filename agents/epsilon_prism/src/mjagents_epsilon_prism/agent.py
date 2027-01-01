@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Epsilon-Prism v760 as an mjai agent: the Rust service tracks state and encodes (mjagents_epsilon_prism.service), PyTorch scores.
+"""Epsilon-Prism (v4.0 or v760) as an mjai agent: the Rust service tracks state and encodes (mjagents_epsilon_prism.service), PyTorch scores.
 
     agent = BatchedAgent(device="cpu", max_batch=256)          # starts the Rust service, loads the weights
     agent.open("t1-s0", seat=0); agent.open("t2-s3", seat=3)
@@ -28,7 +28,7 @@ import torch
 
 from . import tables as T
 from .batch import collate, collate_view
-from .model import EpsilonPrism, Precision, greedy_pick
+from .model import Precision, check_version, load_model
 from .service import EpsilonService, StepItem
 
 NONE = {"type": "none"}
@@ -57,26 +57,35 @@ class BatchedAgent:
 
     def __init__(self, model=None, service=None, device="cpu", max_batch=256, return_scores=False,
                  return_embeddings=False, threads=None, followup_timeout=None, ryukyoku_actor=True, ryukyoku_reason=None,
-                 graphs=True, amp="fp16"):
-        """followup_timeout: seconds after which a pending riichi discard is forgotten (None = never).
+                 graphs=True, amp="fp16", version=None):
+        """version: "v4.0" (the default, unless $EPSILON_WEIGHTS names other weights) or "v760"; or pass a loaded ``model``.
+        followup_timeout: seconds after which a pending riichi discard is forgotten (None = never).
         ryukyoku_actor / ryukyoku_reason shape the kyushu kyuhai reply: the service sends {"type":"ryukyoku","actor":seat};
         `ryukyoku_actor=False` drops the actor, `ryukyoku_reason="kyushu_kyuhai"` adds a reason field.
-        graphs: run the fused network (graphs.GraphNet: CUDA graphs on a GPU; max_batch <= 256), not the reference.
+        graphs: run the fused network (graphs.GraphNet: CUDA graphs on a GPU; max_batch <= 256), not the reference (v760 only).
         amp: "fp16" | "bf16" | "tf32" | "fp32" / None (``model.Precision``; CUDA only: the CPU always runs fp32)."""
         if threads:
             torch.set_num_threads(threads)
         self.device = device
-        self.model = model or EpsilonPrism.load(device=device)
+        self.model = model or load_model(version, device=device)
+        self.version = self.model.version
+        if model is not None:
+            check_version(version, self.version)
+        v760 = self.version == "v760"
+        if not v760 and (return_embeddings or not graphs):
+            raise ValueError("Epsilon-Prism v4.0 has one network implementation (no graphs=False) and returns no embeddings")
         self.graphs = None
         self.prec = Precision(amp if str(device).startswith("cuda") else None)
-        if str(device).startswith("cuda"):   # id checks on the host batch: on the device each one is a sync
+        if v760 and str(device).startswith("cuda"):   # id checks on the host batch: on the device each one is a sync
             self.model.check_ids, self.model.check_ids_on_host = False, True
         if graphs:
             from .graphs import GraphNet
             self.graphs = GraphNet(self.model, amp=self.prec.amp)
             max_batch = min(max_batch, self.graphs.max_rows())
-        self.service = service or EpsilonService()
+        self.service = service or EpsilonService(version=self.version)
         self._own_service = service is None
+        if self.service.version != self.version:
+            raise ValueError(f"the service encodes for {self.service.version}, the network is {self.version}")
         self.max_batch = max_batch
         self.return_scores = return_scores
         self.return_embeddings = return_embeddings
@@ -134,8 +143,8 @@ class BatchedAgent:
         # pipelined: the service encodes group g+1 while the GPU runs group g's network; one sync at the end
         k = max(1, min(self.pipeline, len(items) // self.pipeline_min)) if self._gpu_graphs() else 1
         out, launched = {}, []
-        if self.graphs is not None and self.merged and self.service.backend == "rust" and not (
-                self.return_scores or self.return_embeddings):
+        if self.version != "v760" or (self.graphs is not None and self.merged and self.service.backend == "rust" and not (
+                self.return_scores or self.return_embeddings)):
             self._step_graphs(items, sent, out, k)
             self.timing["steps"] += 1
             return out
@@ -182,11 +191,15 @@ class BatchedAgent:
             self.timing["forward"] += time.perf_counter() - t0
             decided += [todo[i] for i in order]
         t0 = time.perf_counter()
-        picks = self.graphs.finish()
+        scores = None
+        if self.return_scores:          # (v4.0: here; v760's come from the reference head)
+            picks, scores = self.graphs.finish(scores=True)
+        else:
+            picks = self.graphs.finish()
         self.timing["forward"] += time.perf_counter() - t0
         self.timing["decisions"] += len(decided)
         for j, (r, common) in enumerate(decided):
-            out[r.stream] = self._reply(r, int(picks[j]), None, None, common)
+            out[r.stream] = self._reply(r, int(picks[j]), scores[j] if scores else None, None, common)
 
     def decide_native(self, native, n_req):
         """The network's pick (Epsilon legal-list index) of every request of an ``epsilon_rs.NativeAgent`` poll that needs

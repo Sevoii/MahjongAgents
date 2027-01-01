@@ -117,3 +117,9 @@ def test_shared_queue_matches_single_runs():
 def test_shipped_problems_are_playable():
     for p in wwyd.load_json(wwyd.PROBLEMS):
         assert len(wwyd.starts(p)) == len(p["discards"]) >= 2
+
+
+def test_epsilon_versions_have_blocks_of_their_own():
+    assert wwyd.default_key("epsilon_prism", {"version": "v760"}) == "epsilon_prism"
+    assert wwyd.default_key("epsilon_prism", {}) == "epsilon_prism_v4.0"
+    assert wwyd.default_key("pxr", {}) == "pxr"

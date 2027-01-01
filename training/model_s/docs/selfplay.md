@@ -19,7 +19,8 @@ python -m mjtrain_model_s.selfplay --learner runs/x/best --opponents agent:epsil
 ```
 
 * `--opponents`: `random`, `ours:<ckpt>` (a sampled round-format `ModelAgent`, `--opponent-temperature`),
-  `agent:<name>` (any agent installed in the `mjagents` registry, e.g. `agent:epsilon_prism`), or `alias=<spec>`; `--mix` gives per-seat weights over `learner` and the
+  `agent:<name>` (any agent installed in the `mjagents` registry, e.g. `agent:epsilon_prism`, which is v4.0; with `$EPSILON_WEIGHTS` set to the path of v760's weights
+  without extension it is v760, about four times as fast), or `alias=<spec>`; `--mix` gives per-seat weights over `learner` and the
   opponent names. All four seats of a table draw from the mix; tables without a learner seat are redrawn. The learner's
   share of the seats is therefore `p / (1 - (1 - p)^4)` for a mix probability `p` (61.6% for `learner=0.6`); the
   realised share is `learner_seat_share` in `summary.json`.

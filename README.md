@@ -11,7 +11,7 @@ agents can live side by side (see [LICENSES.md](LICENSES.md)). The repository it
 | [`riichienv_ext/`](riichienv_ext) | Rust + pyo3: Mortal-46 action codec, event rows, tokenizer, batched `VecEnv` (exact engine actions or Mortal-46 ids). |
 | [`mjagents/`](mjagents) | The agent contract, reference agents (`random`, `first`, `passive`), the mjai bridge (`StreamAgent`), the duplicate match runner and its statistics. |
 | [`agents/model_s/`](agents/model_s) | Model S, our round-format transformer. |
-| [`agents/epsilon_prism/`](agents/epsilon_prism) | Epsilon-Prism v760 port (Rust state/encoder + PyTorch network), playing exact moves. GPL-3.0. |
+| [`agents/epsilon_prism/`](agents/epsilon_prism) | Epsilon-Prism v4.0 and v760 port (Rust state/encoder + PyTorch network), playing exact moves. GPL-3.0. |
 | [`training/model_s/`](training/model_s) | Model S training: shard pipeline, pretraining, self-play collection. |
 | [`agents/miai/`](agents/miai) | Miai / Mikiri (4p-2613, 4p-H-2612): Rust encoder + PyTorch network port. MIT adapter; weights under the Miai Model License. |
 | [`agents/pxr/`](agents/pxr) | pxr (pxr-mahjong 1.0.1, PxR attention policy): upstream's Rust inputs + PyTorch runner on the mjagents contract. MIT code; weights CC BY-NC 4.0. |

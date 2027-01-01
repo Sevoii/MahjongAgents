@@ -13,6 +13,7 @@
 //! * `finish(picks)`: the network's pick (an index into Epsilon's legal list) of every block row, in order, becomes the
 //!   engine's exact legal entry; `out` / `exact` then hold the poll's answers.
 use crate::input::merge_blocks;
+use crate::input::schema::Generation;
 use crate::service::{Legal, StepOptions, StepResult, Stream, Workspace};
 use crate::round::event::{self, Body, CallKind, Consumed, Event, EventKind, Move, MoveKind, StartKyoku, HIDDEN};
 use serde_json::{json, Map, Value};
@@ -188,6 +189,7 @@ pub struct NativeAgent {
     gen: u64,
     /// one per encoding thread
     workspaces: Vec<Workspace>,
+    pub generation: Generation,
     reqs: Vec<Request>,
     net: Vec<usize>, // requests waiting for a network pick, in block-row order
     leg_idx: Vec<u8>,
@@ -502,7 +504,7 @@ impl NativeAgent {
         let mut work: Vec<(usize, Box<Seat>, Option<Stepped>)> =
             (i0..i1).map(|r| (r, self.seats[self.reqs[r].key].take().expect("requested stream"), None)).collect();
         let threads = threads.min(work.len() / MIN_PER_THREAD).max(1);
-        self.workspaces.resize_with(threads.max(self.workspaces.len()), Workspace::default);
+        self.workspaces.resize_with(threads.max(self.workspaces.len()), || Workspace::new(self.generation));
         {
             // a few requests at a time, as threads get to them: hands differ a lot in cost
             let parts = Mutex::new(work.chunks_mut(if threads > 1 { CHUNK } else { i1 - i0 }));
@@ -543,7 +545,7 @@ impl NativeAgent {
             blocks.push(block);
         }
         let count = blocks.len();
-        Ok((if count > 0 { merge_blocks(&blocks)? } else { Vec::new() }, count))
+        Ok((if count > 0 { merge_blocks(&blocks, self.generation)? } else { Vec::new() }, count))
     }
 
     /// The poll row of every block row so far, in block-row order (the order `finish` takes picks in).

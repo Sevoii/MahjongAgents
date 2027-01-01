@@ -279,7 +279,7 @@ impl ObservationWriter {
             write(words, at, win, win_bits::HAN, score.visible_han, w)?;
             write(words, at, win, win_bits::FU_CODE, schema::encode_fu(score.visible_han, score.fu)?, w)?;
             write(words, at, win, win_bits::YAKUMAN, score.yakuman_multiplier(), w)?;
-            write(words, at, win, win_bits::PAO, p.pao_applies() as i32, w)?;
+            write(words, at, win, win_bits::PAO, (p.pao_applies() && !(o.is_v4() && p.liable_dealt_in())) as i32, w)?;
             write(words, at, win, win_bits::URA_ELIGIBLE, p.ura_eligible() as i32, w)?;
             write(words, at, win, win_bits::URA_INDICATORS, p.ura_indicator_count(), w)?;
             write(words, at, win, win_bits::SETTLEMENT, p.settlement_assumption() as i32, w)?;

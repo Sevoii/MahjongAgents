@@ -52,6 +52,13 @@ def has_result(entry: dict, problem: dict, sims: int, key: str) -> bool:
     return all(sizes.get(t, 0) >= KEPT_AT_LEAST * sims for t in problem["discards"])
 
 
+def default_key(bot: str, bot_args: dict) -> str:
+    """The block a bot's results go to. ``epsilon_prism`` is Epsilon Prism v760, as in every file written before v4.0 came."""
+    if bot == "epsilon_prism" and bot_args.get("version") != "v760":
+        return f"{bot}_{bot_args.get('version', 'v4.0')}"
+    return bot
+
+
 def is_done(out: Path, p: dict) -> bool:
     """`out` has this problem's block, for the discards now proposed."""
     f = out / "problems" / f"{p['source']}.json"
@@ -164,14 +171,14 @@ def main(argv=None) -> None:
     ap.add_argument("--only", nargs="+", metavar="SOURCE", help="just these problems, e.g. 300-290")
     ap.add_argument("--bot", default="epsilon_prism")
     ap.add_argument("--bot-arg", type=_bot_arg, action="append", default=[], metavar="KEY=VALUE")
-    ap.add_argument("--key", help="name of the results' block in wwyd.json (default: the bot's name)")
+    ap.add_argument("--key", help="name of the results' block in wwyd.json (default: the bot's name; for epsilon_prism also its version, but for v760)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--slots", type=int, default=2048, help="rounds played at once")
     ap.add_argument("--lanes", type=int, default=2, help="pools of rounds taking turns on the GPU")
     ap.add_argument("--threads", type=int, default=8, help="engine and encoder threads")
     ap.add_argument("--dry-run", action="store_true", help="only count what is left")
     a = ap.parse_args(argv)
-    key = a.key or a.bot
+    key = a.key or default_key(a.bot, dict(a.bot_arg))
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     if a.sims < 2 or a.slots < 1 or a.lanes < 1 or a.threads < 1 or a.batch < 1:

@@ -3,7 +3,7 @@
 //! `TileCounts.java`, `SuitCanonicalizer.java`, `SeatFacts.java`, `TileSafety.java` and `ScoreLadder.java`; plus
 //! `engine/WinPointDeltas.java` and `HanchanProgression.shouldFinishAfterSingleWin`, which they share.
 use super::schema::{
-    event as ef, pass_grade, public_event, relation as rf, safety as safety_kind, EventToken, RelationToken, Token, MAX_INDICATORS,
+    event as ef, Format, pass_grade, public_event, relation as rf, safety as safety_kind, EventToken, RelationToken, Token, MAX_INDICATORS,
     OPEN_SUIT_HONORS, TILES,
 };
 use super::writer::TokenRow;
@@ -74,6 +74,24 @@ pub fn should_finish_after_single_win(kyoku: i32, oya: usize, winner: usize, sco
         }
     }
     scores[oya] >= TOP_THRESHOLD && top_player == oya
+}
+
+/// `Progression.finishes` of Epsilon v4.0 after `winner`'s win (absolute seats, riichi sticks already paid out): unlike
+/// v760's rule, a dealer who wins the last round without leading at 30,000 plays on.
+pub fn finishes(kyoku: i32, oya: usize, winner: usize, scores: &[i32; SEATS]) -> bool {
+    if scores.iter().any(|&s| s < 0) {
+        return true;
+    }
+    if kyoku < SOUTH_END_KYOKU {
+        return false;
+    }
+    let top = (0..SEATS).fold(0, |top, seat| if scores[seat] > scores[top] { seat } else { top });
+    let reached = scores[top] >= TOP_THRESHOLD;
+    if winner == oya {
+        reached && top == oya
+    } else {
+        reached || kyoku == WEST_END_KYOKU
+    }
 }
 
 /// `PublicEvent` of a meld type.
@@ -202,9 +220,11 @@ impl EventTable {
                 }
                 self.broken_nagashi[who] |= called_by >= 0 || TERMINAL_OR_HONOR_TYPE_MASK & 1 << tile == 0;
                 self.safety.discard(who, tile, |seat| self.riichi_declaration[seat].is_some());
+                self.safety.passed(who, Some(tile), !tsumogiri);
                 tile
             }
             EventRecord::Meld { meld, .. } => {
+                self.safety.passed(who, None, true);
                 let offset = meld.relative_source().player_offset();
                 token.value(ef::KIND, meld_event(meld.kind()))?;
                 token.id(ef::SOURCE, if offset < 0 { NONE } else { (author + offset) % SEATS as i32 })?;
@@ -286,8 +306,10 @@ impl EventTable {
         Ok(())
     }
 
-    /// The event and relation tokens at every position, in order, into `rows`.
-    pub fn write<'a>(
+    /// The event and relation tokens at every position, in order, into `rows`. v4 (`EventColumns`) writes what was known when
+    /// the event happened: tiles in their own suits, the caller on the call instead of on the discard, and the author's
+    /// riichi and last discard as of the event.
+    pub fn write<'a, F: Format>(
         &self,
         o: &Observation,
         suits: &SuitCanonicalizer,
@@ -300,19 +322,19 @@ impl EventTable {
             RelationToken::FIRST[field]
         }
         // ids are one higher than the values, 0 for none; every position fits (`MAX_EVENT_TOKENS` bounds the row)
-        let tile_id: [u8; TILES] = std::array::from_fn(|t| suits.tile(t as i32) as u8 + 1);
+        let tile_id: [u8; TILES] = std::array::from_fn(|t| if F::V4 { t } else { suits.tile(t as i32) as usize } as u8 + 1);
         let position_id = |e: i32| (self.position(e) + 1) as u8;
         let riichi: [u8; SEATS] = std::array::from_fn(|seat| position_id(self.riichi_declaration(seat)));
-        let last: [u8; SEATS] = std::array::from_fn(|seat| position_id(self.last_discard(seat)));
+        let mut last: [u8; SEATS] = std::array::from_fn(|seat| if F::V4 { 0 } else { position_id(self.last_discard(seat)) });
         for ((position, &e), (token, link)) in self.entity.iter().enumerate().zip(rows) {
             link[relation(rf::EVENT)] = position as u8 + 1;
             if e < 0 {
                 let kan = -1 - e;
                 let mut token = TokenRow::<EventToken>::new(token);
-                let indicator = suits.tile(o.indicator_tile(kan + 1)?);
+                let indicator = tile_id[o.indicator_tile(kan + 1)? as usize];
                 token.value(ef::KIND, public_event::DORA_INDICATOR)?;
-                token.id(ef::TILE, indicator)?;
-                link[relation(rf::TILE)] = indicator as u8 + 1;
+                token.id(ef::TILE, indicator as i32 - 1)?;
+                link[relation(rf::TILE)] = indicator;
                 link[relation(rf::LINK)] = position_id(self.kan_event[kan as usize]);
                 continue;
             }
@@ -326,6 +348,18 @@ impl EventTable {
             link[relation(rf::TILE)] = tile_id[row.tile as usize];
             link[relation(rf::OWNER)] = row.author + 1;
             link[relation(rf::OWNER_RIICHI_EVENT)] = riichi[seat];
+            if F::V4 {
+                let discard = row.token[event(ef::KIND)] == public_event::DISCARD as u8 + 1;
+                // (an open call links to its discard, a kakan to its pon, an ankan to nothing)
+                let called = !discard && row.link >= 0 && row.link == e - 1 && row.token[event(ef::KIND)] != meld_event(MeldKind::Kakan) as u8 + 1;
+                token[event(ef::CALLED_BY)] = if called { row.author + 1 } else { 0 };
+                if discard {
+                    last[seat] = position as u8 + 1;
+                }
+                if self.riichi_declaration(seat) > e {
+                    link[relation(rf::OWNER_RIICHI_EVENT)] = 0;
+                }
+            }
             link[relation(rf::OWNER_LAST_DISCARD_EVENT)] = last[seat];
             link[relation(rf::LINK)] = position_id(row.link);
         }
@@ -768,6 +802,8 @@ pub struct TileSafety {
     river: [u64; SEATS],
     after_riichi: [u64; SEATS],
     this_cycle: [u64; SEATS],
+    /// `ReadingFacts` (v4): the tiles others discarded since the seat last changed its hand
+    since_change: [u64; SEATS],
 }
 
 impl TileSafety {
@@ -782,6 +818,19 @@ impl TileSafety {
         }
         self.river[author] |= bit;
         self.this_cycle[author] = 0;
+    }
+    /// The next event of the round, a discard of `tile` or a meld; `changes`: it changed the author's hand (a tsumogiri
+    /// does not).
+    fn passed(&mut self, author: usize, tile: Option<i32>, changes: bool) {
+        if changes {
+            self.since_change[author] = 0;
+        }
+        if let Some(tile) = tile {
+            (0..SEATS).filter(|&seat| seat != author).for_each(|seat| self.since_change[seat] |= 1 << tile);
+        }
+    }
+    pub fn passed_since_change(&self, seat: usize) -> u64 {
+        self.since_change[seat]
     }
     pub fn mask(&self, seat: usize, safety: usize) -> u64 {
         match safety {

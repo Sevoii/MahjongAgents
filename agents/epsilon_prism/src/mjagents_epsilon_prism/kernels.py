@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""CUDA kernels for the parts of ``Fused`` that torch only does in many passes over memory. torch compiles them at run time
-(NVRTC, which it ships). The torch versions in ``fused.py`` stay the reference and what runs without CUDA.
+"""CUDA kernels for the parts of ``Fused`` (v760) and ``v4`` that torch only does in many passes over memory. torch compiles them at run time
+(NVRTC, which it ships). The torch versions in ``fused.py`` and ``v4.py`` stay the reference and what runs without CUDA.
 
-The classes keep no reference to their ``Fused``: a reference cycle would leave freeing its GPU memory to the garbage collector.
+The classes keep no reference to their network: a reference cycle would leave freeing its GPU memory to the garbage collector.
 """
 from __future__ import annotations
 
@@ -164,6 +164,100 @@ extern "C" __global__ void pack(real* __restrict__ out, const real* __restrict__
 """
 
 
+# The same three for v4.0, whose networks run side by side (N of them) and whose transitions have codes per tile as well.
+_ATTEND4 = r"""
+// One thread per (transition, head), a row of blocks per network. `table`: per network and code, a key and a value.
+extern "C" __global__ void attend4(real* __restrict__ out, const real* __restrict__ query, const real* __restrict__ memory,
+                                   const real* __restrict__ table, const int* __restrict__ row, const u8* __restrict__ code,
+                                   int T, int codes, int segments)
+{
+    const int t = blockIdx.x * 32 + (threadIdx.x & 31), h = threadIdx.x >> 5;
+    if (t >= T) return;
+    const int net = blockIdx.y, head = h * 16;
+    Vec q = vec(query + (net * T + t) * 128 + head), a = {};
+    for (int i = 0; i < 16; i++) q.v[i] *= SCALE * 1.44269504f;     // exp(x) = 2^(x log2 e)
+    const real* m = memory + row[t] * (FX * 2 * N) * 128 + net * 128 + head;
+    const real* own = table + net * codes * 256 + head;
+    code += t * CODES;
+    float sum = 0, top = 0;                                         // weights are relative to 2^top
+    for (int k = 0; k < FX; k++, m += 256 * N) {
+        Vec key = vec(m), value = vec(m + 128 * N);
+        const int more = k >= TILE0 ? segments : 0;
+        for (int s = -1; s < more; s++) {
+            const real* c = own + code[s < 0 ? k : FX + s * (FX - TILE0) + k - TILE0] * 256;
+            const Vec x = vec(c), y = vec(c + 128);
+            for (int i = 0; i < 16; i++) { key.v[i] += x.v[i]; value.v[i] += y.v[i]; }
+        }
+        float x = 0;
+        for (int i = 0; i < 16; i++) x += q.v[i] * key.v[i];
+        if (k == 0) top = x;
+        if (x > top + 60) {                                         // keeps the sums finite
+            const float s = exp2f(top - x);
+            sum *= s;
+            top = x;
+            for (int i = 0; i < 16; i++) a.v[i] *= s;
+        }
+        const float w = exp2f(x - top);
+        sum += w;
+        for (int i = 0; i < 16; i++) a.v[i] += w * value.v[i];
+    }
+    put(out + (net * T + t) * 128 + head, a, 1 / sum);
+}
+"""
+
+_BIAS4 = r"""
+// One thread per (network, row, query, key). The bias is the sum of a row of `base` and one of `mod`, which hold 8 heads of
+// every network of layer 0, then of layer 1 (`v4.Backbone._bias_tables`).
+extern "C" __global__ void bias4(real* __restrict__ out, const float4* __restrict__ base, const float4* __restrict__ mod,
+                                 const u8* __restrict__ tile_owner, const u8* __restrict__ ev_key, const u8* __restrict__ seat_key,
+                                 const u8* __restrict__ safety, int R, int E)
+{
+    const int S = FX + E, plane = FX * S;
+    const int at = blockIdx.x * blockDim.x + threadIdx.x;
+    if (at >= N * R * plane) return;
+    const int k = at % S, q = at / S % FX, b = at / plane, r = b % R, net = b / R;
+    int i, j = 0;
+    if (k < FX) {
+        const u8* safe = safety + r * (FX - TILE0) * 3;
+        i = (q * FX + k) * 4;
+        if (q > SEAT0 && q < TILE0 && k >= TILE0) i += safe[(k - TILE0) * 3 + q - SEAT0 - 1];
+        if (k > SEAT0 && k < TILE0 && q >= TILE0) i += safe[(q - TILE0) * 3 + k - SEAT0 - 1];
+    } else {
+        const int e = r * E + k - FX;
+        i = FX * FX * 4 + q * PAIRS + tile_owner[e];
+        j = 1 + ev_key[e];
+        if (q >= SEAT0 && q < TILE0) j += KEYS * (seat_key[(r * 4 + q - SEAT0) * E + k - FX] & 1);
+    }
+    for (int layer = 0; layer < 2; layer++) {
+        const int c = 2 * (layer * N + net);
+        const float4 x0 = base[i * 4 * N + c], x1 = base[i * 4 * N + c + 1], y0 = mod[j * 4 * N + c], y1 = mod[j * 4 * N + c + 1];
+        real* o = out + (layer * N * R + b) * 8 * plane + q * S + k;
+#define PUT(n, a, b, c) o[n * plane] = store(a.c + b.c);
+        PUT(0, x0, y0, x) PUT(1, x0, y0, y) PUT(2, x0, y0, z) PUT(3, x0, y0, w)
+        PUT(4, x1, y1, x) PUT(5, x1, y1, y) PUT(6, x1, y1, z) PUT(7, x1, y1, w)
+#undef PUT
+    }
+}
+"""
+
+_PACK4 = r"""
+// `pack` for N networks, whose tables are side by side; the dense columns are multiplied by `scale`.
+extern "C" __global__ void pack4(real* __restrict__ out, const real* __restrict__ table, const u8* __restrict__ category,
+                                 const u16* __restrict__ scalar, const float* __restrict__ exact, const int2* __restrict__ columns,
+                                 const float* __restrict__ scale, int n, int width, int embedding, int categories, int scalars, int exacts)
+{
+    const int at = blockIdx.x * blockDim.x + threadIdx.x;
+    if (at >= N * n * width) return;
+    const int net = at / (n * width), t = at / width % n, x = at % width;
+    const int2 c = columns[x];
+    if (c.y >= 0) out[at] = table[(category[t * categories + c.x] * N + net) * embedding + c.y];
+    else if (c.y == FLAG) out[at] = store((float)category[t * categories + c.x] * scale[x]);
+    else if (c.y == SCALAR) { const unsigned v = (unsigned)scalar[t * scalars + c.x] << 16; out[at] = store(*(const float*)&v); }
+    else out[at] = store(exact[t * exacts + c.x]);
+}
+"""
+
+
 def _compile(source: str, name: str, **defines):
     return compile_kernel(_COMMON + source, name, **defines)
 
@@ -248,3 +342,55 @@ class PackKernel:
                     args=[out, table, category, scalar, category if exact is None else exact, columns, n, len(columns),
                           table.shape[1], category.shape[1], scalar.shape[1], exacts])
         return out
+
+
+class Kernels4:
+    """``v4``'s attention biases (``Backbone.bias``), attention of the transitions (``Head.attend``) and packing (``_Ops.pack``)."""
+
+    BLOCK = 256
+
+    def __init__(self, networks: int, dtype, codes: int):
+        from . import v4 as F
+        if dtype not in (torch.float32, torch.float16) or F.HEADS != 8 or F.HEAD != 16:
+            raise ValueError(f"no kernels for {F.HEADS} heads of {F.HEAD} in {dtype}")
+        self.dtype, self.N = dtype, networks
+        both = dict(HALF=int(dtype == torch.float16), N=networks, FX=F.FX, TILE0=F.TILE0)
+        self._attend = _compile(_VEC + _ATTEND4, "attend4", SCALE="0.25f", CODES=codes, **both)
+        self._bias = _compile(_BIAS4, "bias4", SEAT0=F.SEAT0, PAIRS=F.N_TILE_OWNER, KEYS=F.KEYS, **both)
+        self._pack = _compile(_PACK4, "pack4", FLAG=PackKernel.FLAG, SCALAR=PackKernel.SCALAR, **both)
+        self._columns = {}
+
+    def _run(self, kernel, out, n: int, args):
+        kernel(grid=(-(-n // self.BLOCK), 1, 1), block=(self.BLOCK, 1, 1), args=[out, *args])
+        return out
+
+    def bias(self, d, R: int, E: int, base, mod):
+        """``base``, ``mod``: the tables in float32."""
+        from . import v4 as F
+        S = F.FX + E
+        out = torch.empty(2, self.N * R, 8, F.FX, S, dtype=self.dtype, device=base.device)
+        return self._run(self._bias, out, self.N * R * F.FX * S,
+                         [base, mod, *(d[k] for k in ("ev_tile_owner", "ev_key", "seat_key", "safety")), R, E])
+
+    def attend(self, q, d, memory, table, segments: int):
+        """``q`` [N, T, 128]; ``table`` [N, codes, 2, 128]."""
+        out, n = torch.empty_like(q), q.shape[1]
+        self._attend(grid=(-(-n // 32), self.N, 1), block=(256, 1, 1),
+                     args=[out, q, memory, table, d["row"], d["code"], n, table.shape[1], segments])
+        return out
+
+    def pack(self, columns, category, scalar, exact=None):
+        table, embedded, offsets, dense, scale = columns
+        n, scalars, exacts = len(category), scalar.shape[1], 0 if exact is None else exact.shape[1]
+        size = table.shape[1] // self.N
+        if id(table) not in self._columns:
+            out = [(c, o * self.N * size + i) for c, o in zip(embedded.tolist(), offsets.tolist()) for i in range(size)]
+            scales = [0.0] * len(out) + scale.tolist() + [0.0] * (scalars + exacts)
+            out += [(c, PackKernel.FLAG) for c in dense.tolist()] + [(c, PackKernel.SCALAR) for c in range(scalars)]
+            out += [(c, PackKernel.EXACT) for c in range(exacts)]
+            self._columns[id(table)] = (torch.tensor(out, dtype=torch.int32, device=table.device),
+                                        torch.tensor(scales, dtype=torch.float32, device=table.device), table)
+        where, scales, _ = self._columns[id(table)]
+        out = torch.empty(self.N, n, len(where), dtype=self.dtype, device=table.device)
+        return self._run(self._pack, out, out.numel(), [table, category, scalar, category if exact is None else exact, where, scales,
+                                                        n, len(where), size, category.shape[1], scalars, exacts])

@@ -6,7 +6,7 @@ use super::event::{self, Body, CallKind, Consumed, Event, EventKind, StartKyoku}
 use super::game_state::NUM_PLAYERS;
 use super::observed::{MeldResult, ObservedRoundState};
 use super::turn_event::ResponseSource;
-use crate::engine::ActionGenerator;
+use crate::engine::{ActionGenerator, RonStatus};
 use crate::hand::Hand;
 use crate::meld::{AkaSource, Meld, RelativeSource};
 use crate::tile::{self, NUM_TILE_TYPES, TON};
@@ -212,6 +212,7 @@ impl MjaiRoundState {
         if source.player() != me {
             let status = self.action_generator.ron_status(self.round.state(), me, &source)?;
             self.round.observe_response(status);
+            self.round.state_mut().open_window(status != RonStatus::Unavailable);
         }
         Ok(())
     }

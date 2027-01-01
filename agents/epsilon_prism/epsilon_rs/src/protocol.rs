@@ -9,7 +9,7 @@
 //! from Java's (`Throwable.toString()`); only their presence is part of the contract.
 use crate::action::Action;
 use crate::input::merge_blocks;
-use crate::input::schema::{tensor_width, Axis, FIXED_TOKENS, TENSORS};
+use crate::input::schema::{tensor_widths, Axis, Generation, FIXED_TOKENS, TENSORS};
 use crate::service::{Service, StepOptions, StepResult, Stream, Workspace};
 use serde_json::{json, Map, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -21,6 +21,8 @@ pub const PROTOCOL: &str = "epsilon-service-v1";
 /// `InputSchema.fingerprint()` of Epsilon-Prism v760, the schema this port encodes (checked against Java's header by
 /// `tests/service_diff.rs`; the token fields themselves are checked field by field there).
 pub const INPUT_SCHEMA: &str = "eeeb4f583cd2b92a";
+/// The same of Epsilon-Prism v4.0 for four players (`inputSchema` of its model.json).
+pub const INPUT_SCHEMA_V4: &str = "b65c2bd1c1cd7181";
 /// `ReplayRecordReader.CONTRACT_REVISION`.
 pub const REPLAY_CONTRACT: &str = "four-player-replay-v1";
 /// `EpsilonService.META`.
@@ -47,11 +49,12 @@ fn axis_name(axis: Axis) -> &'static str {
 }
 
 /// `EpsilonService.header()`: the hello header (format, schema, tensor list, meta columns, action names).
-pub fn header() -> Value {
+pub fn header(generation: Generation) -> Value {
+    let widths = tensor_widths(generation);
     let tensors: Vec<Value> = TENSORS
         .iter()
         .enumerate()
-        .map(|(i, &(name, axis, _))| json!({"name": name, "axis": axis_name(axis), "dtype": DTYPES[i], "width": tensor_width(i)}))
+        .map(|(i, &(name, axis, _))| json!({"name": name, "axis": axis_name(axis), "dtype": DTYPES[i], "width": widths[i]}))
         .collect();
     let mut names = Map::new();
     for i in 0..ACTION_SPACE_SIZE {
@@ -62,7 +65,7 @@ pub fn header() -> Value {
     json!({
         "format": "epsilon-encoded-v1",
         "service": PROTOCOL,
-        "input_schema": INPUT_SCHEMA,
+        "input_schema": if generation == Generation::V4 { INPUT_SCHEMA_V4 } else { INPUT_SCHEMA },
         "replay_contract": REPLAY_CONTRACT,
         "fixed_tokens": FIXED_TOKENS,
         "tensors": tensors,
@@ -208,7 +211,7 @@ impl Service {
             j.stream = self.streams.remove(&j.id);
         }
         while self.pool.len() < threads - 1 {
-            self.pool.push(Workspace::default());
+            self.pool.push(Workspace::new(self.generation));
         }
         let per = n.div_ceil(threads);
         let (ws, pool) = (&mut self.ws, &mut self.pool);
@@ -235,7 +238,7 @@ impl Service {
         reply.insert("ok".into(), json!(true));
         match op {
             "hello" => {
-                reply.insert("header".into(), header());
+                reply.insert("header".into(), header(self.generation));
             }
             "open" => {
                 let id = req.get("stream").and_then(Value::as_str).ok_or("open without a stream")?;
@@ -259,7 +262,7 @@ impl Service {
                 }
                 if let Some(m) = merged {
                     if !m.is_empty() {
-                        payload.extend_from_slice(&merge_blocks(&m)?);
+                        payload.extend_from_slice(&merge_blocks(&m, self.generation)?);
                     }
                 }
                 reply.insert("results".into(), Value::Array(results));

@@ -269,6 +269,7 @@ pub struct WinSettlementProjection {
     ura_eligible: bool,
     ura_indicator_count: i32,
     pao_applies: bool,
+    liable_dealt_in: bool,
     settlement: SettlementAssumption,
 }
 
@@ -293,6 +294,10 @@ impl WinSettlementProjection {
     }
     pub fn settlement_assumption(&self) -> SettlementAssumption {
         self.settlement
+    }
+    /// A ron from the seat that is liable for the yakuman anyway: v4.0 does not call that pao (`WinLegality.pao`).
+    pub fn liable_dealt_in(&self) -> bool {
+        self.liable_dealt_in
     }
     pub fn pao_applies(&self) -> bool {
         self.pao_applies
@@ -357,7 +362,10 @@ impl WinSettlementProjection {
             fu: self.score.fu(),
             base_points: self.score.base_points(),
         };
-        self.pao_applies = liable_offset(hand, &self.score)? >= 0;
+        let liable = liable_seat(player, hand, &self.score)?;
+        self.pao_applies = liable >= 0;
+        self.liable_dealt_in = liable >= 0 && self.settlement == SettlementAssumption::SoleRon
+            && state.turn_event().as_response_source().is_some_and(|s| s.player() == liable);
         self.ura_eligible = state.is_riichi(player);
         self.ura_indicator_count = dora_count;
         Ok(())

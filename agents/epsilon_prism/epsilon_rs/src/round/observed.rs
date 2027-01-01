@@ -130,6 +130,9 @@ impl ObservedRoundState {
         }
         let turn = st.turn_number();
         let seq = st.total_river_dahai_count();
+        if player == self.self_seat {
+            st.close_turn(st.is_riichi(player));
+        }
         let d = st.commit_discard(player, action.tile_type(), turn, riichi, discarded_red, action.is_tsumogiri(), seq)?;
         if riichi {
             st.set_riichi(player, true);

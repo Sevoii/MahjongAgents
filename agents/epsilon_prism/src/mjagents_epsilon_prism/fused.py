@@ -328,3 +328,18 @@ class FusedHead:
                  + (p[n + "exactProjection"][kind] * gx[:, None, :]).sum(2))
         delta = (F.silu(units) * p[n + "output"][kind]).sum(1) + p[n + "outputBias"][kind] + (gx * p[n + "exactOutput"][kind]).sum(1)
         return torch.cat([values, delta])
+
+
+class NetV2:
+    """What ``graphs.GraphNet`` runs for v760."""
+
+    layout, head_layout, inputs = staticmethod(layout), staticmethod(head_layout), staticmethod(graph_inputs)
+
+    def __init__(self, model, dtype=torch.float32):
+        self.backbone = Fused(model, dtype)
+        self.head = FusedHead(self.backbone)
+        self.device, self.dtype, self._width = self.backbone.device, dtype, (model.hidden, 2 * model.attention)
+
+    def outputs(self, n: int):
+        """Buffers for the backbone's states and the head's keys and values of ``n`` rows."""
+        return tuple(torch.zeros(n, FX, w, device=self.device, dtype=self.dtype) for w in self._width)

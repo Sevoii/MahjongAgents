@@ -2,6 +2,7 @@
 //! Python bindings (feature `python`): the in-process service behind `epsilon_torch.service.EpsilonService(backend=
 //! "rust")`, plus two small helpers kept from slice 1.
 use crate::action::Action;
+use crate::input::schema::{tensor_widths, Generation};
 use crate::service::Service as RustService;
 use crate::shape::{HandShapeAnalyzer, HandShapeState};
 use pyo3::exceptions::PyValueError;
@@ -22,6 +23,14 @@ fn shanten(counts: Vec<i32>, meld_count: i32) -> PyResult<i32> {
     HandShapeAnalyzer::new().calculate_minimum(&state).map_err(PyValueError::new_err)
 }
 
+fn generation(v4: bool) -> Generation {
+    if v4 {
+        Generation::V4
+    } else {
+        Generation::V2
+    }
+}
+
 /// The service: `call(request_json) -> (reply_json, payload)` answers one frame exactly like the Java process
 /// (`java/oracle/EpsilonService.java`, docs/agent-service.md). The GIL is released while it works.
 #[pyclass]
@@ -31,9 +40,11 @@ struct Service {
 
 #[pymethods]
 impl Service {
+    /// `v4`: encode for Epsilon-Prism v4.0 instead of v760.
     #[new]
-    fn new() -> Self {
-        Service { inner: RustService::new() }
+    #[pyo3(signature = (v4=false))]
+    fn new(v4: bool) -> Self {
+        Service { inner: RustService::of(generation(v4)) }
     }
 
     fn call<'py>(&mut self, py: Python<'py>, request: &[u8]) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
@@ -72,10 +83,11 @@ struct NativeAgent {
 #[pymethods]
 impl NativeAgent {
     #[new]
-    #[pyo3(signature = (strict=false))]
-    fn new(strict: bool) -> Self {
+    #[pyo3(signature = (strict=false, v4=false))]
+    fn new(strict: bool, v4: bool) -> Self {
         let mut inner = crate::native::NativeAgent::new();
         inner.strict = strict;
+        inner.generation = generation(v4);
         NativeAgent { inner }
     }
 
@@ -169,7 +181,8 @@ impl GraphInputs {
             .into_iter()
             .map(|(embedded, offsets, flags, vocabulary)| crate::batch::Pack { embedded, offsets, flags, vocabulary })
             .collect();
-        let config = crate::batch::Config { packs, code_count, call_discard, main_tile };
+        let widths = tensor_widths(Generation::V2);
+        let config = crate::batch::Config { packs, code_count, call_discard, main_tile, widths };
         config.check().map_err(PyValueError::new_err)?;
         Ok(GraphInputs { config, head: Default::default() })
     }
@@ -177,7 +190,7 @@ impl GraphInputs {
     /// Events of every row of a merged block.
     #[staticmethod]
     fn row_events(block: &[u8]) -> PyResult<Vec<i64>> {
-        crate::batch::row_events(block).map_err(PyValueError::new_err)
+        crate::batch::row_events(block, &tensor_widths(Generation::V2)).map_err(PyValueError::new_err)
     }
 
     /// `crate::batch::split` of rows with `tokens` (padded) each, by fixed + rows * (S * per_token + S^2 * per_pair).
@@ -222,6 +235,85 @@ impl GraphInputs {
     }
 }
 
+/// `GraphInputs` of v4.0: its columns come from the encoder's own tables, and its head has transitions only.
+#[pyclass]
+struct GraphInputs4 {
+    config: crate::batch::Config,
+    units: Vec<Vec<i32>>,
+    head: crate::batch::Head4,
+}
+
+#[pymethods]
+impl GraphInputs4 {
+    #[new]
+    fn new() -> PyResult<Self> {
+        let (config, units) = crate::batch::Config::v4();
+        config.check().map_err(PyValueError::new_err)?;
+        Ok(GraphInputs4 { config, units, head: Default::default() })
+    }
+
+    /// (embedded columns, their table offsets, dense columns, vocabularies) of ROUND, SEAT, TILE, EVENT, TRANSITION.
+    fn packs(&self) -> Vec<PyPack> {
+        self.config.packs.iter().map(|p| (p.embedded.clone(), p.offsets.clone(), p.flags.clone(), p.vocabulary.clone())).collect()
+    }
+
+    /// What the dense columns of each of the packs are divided by.
+    fn units(&self) -> Vec<Vec<i32>> {
+        self.units.clone()
+    }
+
+    /// The first column of the tile tokens' field `name`.
+    #[staticmethod]
+    fn tile_column(name: &str) -> PyResult<usize> {
+        use crate::input::schema::{Format, Token, TokenLayout, V4};
+        let l = TokenLayout::of("", <V4 as Format>::Tile::FIELDS);
+        let i = l.fields.iter().position(|f| f.name == name).ok_or_else(|| PyValueError::new_err(format!("no tile field {name}")))?;
+        Ok(l.first_column[i])
+    }
+
+    /// Codes of the 39 states, and the rows of each segment's table.
+    fn codes(&self) -> (usize, Vec<usize>) {
+        (self.config.code_count as usize, crate::input::schema::segment::ROWS.to_vec())
+    }
+
+    fn row_events(&self, block: &[u8]) -> PyResult<Vec<i64>> {
+        crate::batch::row_events(block, &self.config.widths).map_err(PyValueError::new_err)
+    }
+
+    #[staticmethod]
+    fn split(tokens: Vec<i64>, sizes: Vec<usize>, fixed: f64, per_token: f64, per_pair: f64) -> PyResult<Vec<(usize, usize)>> {
+        GraphInputs::split(tokens, sizes, fixed, per_token, per_pair)
+    }
+
+    /// Rows `r0 .. r1` of `block` into `dst` (`v4.layout(rows, events)`).
+    fn backbone(&self, block: &[u8], r0: usize, r1: usize, rows: usize, events: usize, dst: pyo3::buffer::PyBuffer<u8>) -> PyResult<()> {
+        self.config.backbone(block, r0, r1, rows, events, writable(&dst)?).map_err(PyValueError::new_err)
+    }
+
+    /// Collect every row of `blocks` for the head: (transitions, attention groups).
+    fn head_prepare(&mut self, blocks: Vec<Bound<'_, PyBytes>>) -> PyResult<(usize, usize)> {
+        let b: Vec<&[u8]> = blocks.iter().map(|x| x.as_bytes()).collect();
+        self.head.prepare(&self.config, &b).map_err(PyValueError::new_err)
+    }
+
+    /// The prepared rows into `dst` (`v4.head_layout(transitions, groups)`).
+    fn head_write(&self, transitions: usize, groups: usize, dst: pyo3::buffer::PyBuffer<u8>) -> PyResult<()> {
+        self.head.write(transitions, groups, writable(&dst)?).map_err(PyValueError::new_err)
+    }
+
+    /// The pick of every prepared row from the head's output, `transitions` values per network.
+    fn picks(&self, py: Python<'_>, output: pyo3::buffer::PyBuffer<f32>, transitions: usize) -> PyResult<Vec<i64>> {
+        let scores = self.head.scores(&output.to_vec(py)?, transitions).map_err(PyValueError::new_err)?;
+        Ok(self.head.picks(&scores))
+    }
+
+    /// The value of every action, row after row, and the actions of every row.
+    fn scores(&self, py: Python<'_>, output: pyo3::buffer::PyBuffer<f32>, transitions: usize) -> PyResult<(Vec<f32>, Vec<usize>)> {
+        let scores = self.head.scores(&output.to_vec(py)?, transitions).map_err(PyValueError::new_err)?;
+        Ok((scores, self.head.row_actions().to_vec()))
+    }
+}
+
 #[pymodule]
 fn epsilon_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(action_str, m)?)?;
@@ -229,5 +321,6 @@ fn epsilon_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Service>()?;
     m.add_class::<NativeAgent>()?;
     m.add_class::<GraphInputs>()?;
+    m.add_class::<GraphInputs4>()?;
     Ok(())
 }

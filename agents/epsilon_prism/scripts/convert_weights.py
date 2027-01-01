@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Convert Epsilon-Prism weights.bin (DJL block parameter stream) to safetensors + JSON sidecar, without Java.
 
+  python scripts/convert_weights.py --model-dir vendor/epsilon-v4.0/epsilon-prism-v4.0-balance      # v4.0
+  python scripts/convert_weights.py                                                                 # v760
+
+v4.0 is written to weights/<name of the model directory>, in the release's float16, with the networks' names as in Java
+("network0.river.entry"). The rest of this text is about v760.
+
 weights.bin is PrismNetwork.saveParameters(): a pre-order walk of the DJL block tree (see docs/weights-format.md).
 Tensor names are the keys of PrismNetwork.getParameters() ("<NN><child>_<param>", NN = 1-based child index).
 Every tensor is kept as Java holds it after load: float32, same shape, row-major, no transposition.
@@ -29,7 +35,7 @@ INPUT_SCHEMA = "eeeb4f583cd2b92a"
 HEAD_SCHEMA = "391be70aa4a7bf7b"
 LICENSE_NOTE = ("Weights: MIT License, (c) KoutaChan, from https://github.com/KoutaChan/Epsilon (see "
                 "vendor/epsilon-prism-v760/LICENSE). Epsilon code: GPL-3.0. This converter: GPL-3.0-or-later.")
-DTYPES = {"FLOAT32": (np.dtype("<f4"), "F32", "float32")}
+DTYPES = {"FLOAT32": (np.dtype("<f4"), "F32", "float32"), "FLOAT16": (np.dtype("<f2"), "F16", "float16")}
 # Parameters of these children are training-only auxiliary heads (PrismNetwork.auxiliaryChildren()), not in
 # inferenceParameters(); they are in weights.bin and are kept, but flagged.
 AUXILIARY = {"reading", "outcome"}
@@ -174,6 +180,106 @@ def validate_model(meta, policy):
         sys.exit("policy.json has no integer version")
 
 
+ARCHITECTURE_V4, INPUT_SCHEMA_V4 = "epsilon-prism-v4", "b65c2bd1c1cd7181"
+
+
+def structure_v4(shape):
+    """[(block, [(parameter, shape)])] of one network, in registration order (TransitionNetwork and its blocks for four
+    players). Hidden width 256; the table rows and input widths follow from the input schema."""
+    H, A, F, C, P, W = 256, 128, shape["ffn"], shape["candidate"], shape["product"], shape["river"]
+    attention = [("queryNorm", (H,)), ("query", (A, H)), ("queryBias", (A,)), ("keyValue", (2 * A, H)), ("keyValueBias", (2 * A,)),
+                 ("codeKey", (109, A)), ("codeValue", (109, A)), ("output", (H, A)), ("outputBias", (H,))]
+    ffn = lambda w: [("ffnNorm", (H,)), ("up", (w, H)), ("upBias", (w,)), ("down", (H, w)), ("downBias", (H,))]     # noqa: E731
+    embedding = []
+    for suffix, rows, dim, width in (("G", 149, 16, 187), ("P", 199, 16, 198), ("T", 755, 8, 202), ("E", 193, 8, 69)):
+        embedding += [("table" + suffix, (rows, dim)), ("project" + suffix, (H, width)), ("project%sBias" % suffix, (H,))]
+    river = [("eventNorm", (H,)), ("entry", (24, H)), ("entryBias", (24,)), ("tileNorm", (H,)), ("shared", (14, H)),
+             ("near", (40, 11 * 38)), ("nearBias", (40,)), ("seatNorm", (H,)), ("seat", (40, H)), ("roundNorm", (H,)),
+             ("round", (40, H)), ("tileOutput", (H, 120)), ("seatOutput", (H, 40))]
+    board = lambda facts: [("norm", (H,)), ("down", (64 - facts, H)), ("mix", (64, 11 * 64)), ("up", (H, 64))]      # noqa: E731
+    encoder = [("attentionNorm", (H,)), ("qkv", (3 * A, H)), ("qkvBias", (3 * A,)), ("relation", (112, 8)), ("output", (H, A)),
+               ("outputBias", (H,))] + ffn(F)
+    layers = [x for i in range(shape["depth"]) for x in (("encoder%d" % i, encoder), ("board%d" % (2 + i), board(0)))]
+    value = [("direct", (H,)), ("projection", (64, H)), ("projectionBias", (64,))]
+    for name in ("inner0", "outer0", "inner1", "outer1"):
+        value += [(name, (64, 64)), (name + "Bias", (64,))]
+    return [("embedding", embedding), ("river", river), ("board0", board(23)), ("board1", board(23)), *layers,
+            ("finalNorm", [("gain", (H,))]),
+            ("riverCost", [("board", (W, 40)), ("boardBias", (W,)), ("seat", (W, H)), ("seatBias", (W,)), ("output", (H, W))]),
+            ("candidate", [("table", (259, 8)), ("project", (H, 152)), ("projectBias", (H,)), ("tileEntry", (H, H))] + attention + ffn(C)),
+            ("segments", [("ukeireRiver", (4, 2 * A)), ("ukeireDora", (10, 2 * A))]
+             + [("waitDiscardSafetyRiichi%d" % i, (32, 2 * A)) for i in range(4)]),
+            ("reread", attention),
+            ("product", [("norm", (H,)), ("up", (2 * P, H)), ("upBias", (2 * P,)), ("state", (P, 2 * H)), ("seat", (2 * P, H)),
+                         ("down", (H, P))]),
+            ("value", value + [("output", (64,))])]
+
+
+def convert_v4(a, meta, policy):
+    weights, shape = a.model_dir / "m0/weights.bin", meta.get("shape")
+    if meta.get("inputSchema") != INPUT_SCHEMA_V4:
+        sys.exit("inputSchema %r != %r of the four-player v4.0 network" % (meta.get("inputSchema"), INPUT_SCHEMA_V4))
+    if not isinstance(shape, dict) or set(shape) != {"networks", "depth", "ffn", "candidate", "product", "river"} \
+            or any(type(v) is not int or v < 1 for v in shape.values()):
+        sys.exit("unexpected shape in model.json: %r" % (shape,))
+    try:
+        blocks = parse(weights.read_bytes())
+    except (ValueError, struct.error) as e:
+        sys.exit("invalid weights.bin: %s" % e)
+    expected = [("", [])]                                       # the root
+    for i in range(shape["networks"]):
+        expected += [("network%d" % i, [])] + [("network%d.%s" % (i, name), params) for name, params in structure_v4(shape)]
+    if len(blocks) != len(expected):
+        sys.exit("expected %d blocks, found %d" % (len(expected), len(blocks)))
+    tensors, entries = {}, []
+    for (block, params), found in zip(expected, blocks):
+        if [(l, s) for l, s, _, _ in found] != params:
+            sys.exit("block %r does not match the expected structure:\n  got      %s\n  expected %s" % (
+                block, [(l, s) for l, s, _, _ in found], params))
+        for local, shp, dtype, raw in found:
+            arr = np.frombuffer(raw, dtype=DTYPES[dtype][0]).reshape(shp)
+            if not np.isfinite(arr).all():
+                sys.exit("%s.%s has values that are not finite" % (block, local))
+            tensors["%s.%s" % (block, local)] = arr
+            entries.append({"name": "%s.%s" % (block, local), "shape": list(shp), "dtype": DTYPES[dtype][2]})
+    st_path, js_path = (a.out_dir / (a.model_dir.name + ext) for ext in (".safetensors", ".json"))
+    refuse_other_source(js_path, weights, a.force)
+    a.out_dir.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, str(st_path), metadata={"format": ARCHITECTURE_V4, "policyVersion": str(policy["version"]),
+                                               "source_sha256": sha256_file(weights), "license": "MIT (weights, KoutaChan)"})
+    sort_metadata(st_path)
+    sidecar = {
+        "architecture": ARCHITECTURE_V4, "shape": shape, "inputSchema": meta["inputSchema"], "reward": meta.get("reward"),
+        "policyVersion": policy["version"],
+        "source": {"file": "m0/weights.bin", "sha256": sha256_file(weights), "bytes": weights.stat().st_size},
+        "safetensors": {"file": st_path.name, "sha256": sha256_file(st_path)},
+        "parameterCount": sum(x.size for x in tensors.values()), "tensorCount": len(entries),
+        "license": LICENSE_NOTE.replace("vendor/epsilon-prism-v760/LICENSE", "the release's LICENSE"),
+        "converter": {"script": "scripts/convert_weights.py", "git": git_info()}, "tensors": entries,
+    }
+    js_path.write_text(json.dumps(sidecar, indent=1) + "\n", encoding="utf-8")
+    print("wrote %s (%d tensors, %d parameters) and %s" % (st_path, len(entries), sidecar["parameterCount"], js_path))
+
+
+def sort_metadata(path):
+    """Put the file's metadata in order: save_file writes it in a random one, and the same weights should have the same sha256."""
+    b = path.read_bytes()
+    n = struct.unpack_from("<Q", b)[0]
+    header = json.loads(b[8:8 + n])
+    header["__metadata__"] = dict(sorted(header["__metadata__"].items()))
+    new = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8").ljust(n)
+    if len(new) != n:
+        sys.exit("cannot rewrite the header of %s" % path)
+    path.write_bytes(b[:8] + new + b[8 + n:])
+
+
+def refuse_other_source(js_path, weights, force):
+    if js_path.exists() and not force:
+        old = json.loads(js_path.read_text(encoding="utf-8")).get("source", {}).get("sha256")
+        if old != sha256_file(weights):
+            sys.exit("%s was made from a different weights.bin (sha256 %s); pass --force to overwrite" % (js_path, old))
+
+
 def git_info():
     def run(*a):
         return subprocess.run(["git", *a], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
@@ -193,6 +299,8 @@ def main():
     weights = a.model_dir / "m0/weights.bin"
     meta = json.loads((a.model_dir / "m0/model.json").read_text(encoding="utf-8"))
     policy = json.loads((a.model_dir / "policy.json").read_text(encoding="utf-8"))
+    if meta.get("architecture") == ARCHITECTURE_V4:
+        return convert_v4(a, meta, policy)
     validate_model(meta, policy)
     shape = meta["shape"]
     name = "epsilon-prism-v%d" % policy["version"]
@@ -229,10 +337,7 @@ def main():
     out = a.out_dir
     out.mkdir(parents=True, exist_ok=True)
     st_path, js_path = out / (name + ".safetensors"), out / (name + ".json")
-    if js_path.exists() and not a.force:
-        old = json.loads(js_path.read_text(encoding="utf-8")).get("source", {}).get("sha256")
-        if old != sha256_file(weights):
-            sys.exit("%s was made from a different weights.bin (sha256 %s); pass --force to overwrite" % (js_path, old))
+    refuse_other_source(js_path, weights, a.force)
     save_file(tensors, str(st_path), metadata={
         "format": "epsilon-prism-v2 weights, DJL parameter names", "policyVersion": str(policy["version"]),
         "source_sha256": sha256_file(weights), "license": "MIT (weights, KoutaChan)"})

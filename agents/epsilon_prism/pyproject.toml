@@ -2,7 +2,7 @@
 [project]
 name = "mjagents-epsilon-prism"
 version = "0.1.0"
-description = "Epsilon-Prism v760 (KoutaChan/Epsilon) as a riichienv_ext.VecEnv agent and seat bot"
+description = "Epsilon-Prism v4.0 and v760 (KoutaChan/Epsilon) as a riichienv_ext.VecEnv agent and seat bot"
 requires-python = ">=3.10"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]

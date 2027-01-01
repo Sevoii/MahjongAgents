@@ -8,6 +8,7 @@ use crate::action::{Action, ActionType};
 use crate::engine::{post_call_discards, ActionGenerator, RonStatus, RIICHI_COST};
 use crate::hand::Hand;
 use crate::input::facts::RoundFacts;
+use crate::input::schema::{Generation, V2, V4};
 use crate::input::{view_block, InputWriter, Tokenizer};
 use crate::observe::{EventRecords, Observation, ObservationArena, ObservationWriter, PublicObservation};
 use crate::round::event::{self, Body, Consumed, Event, EventKind, Events, Move, MoveKind};
@@ -371,9 +372,9 @@ pub fn compare_server(legal: &[Legal], server: &[Value]) -> Res<Option<Value>> {
 }
 
 /// The service: streams by id, and the scratch encoder that steps them (one per thread for a parallel step).
-#[derive(Default)]
 pub struct Service {
     pub streams: HashMap<String, Stream>,
+    pub(crate) generation: Generation,
     pub(crate) ws: Workspace,
     /// extra workspaces for the threads of a parallel step (kept, so their buffers are allocated once)
     pub(crate) pool: Vec<Workspace>,
@@ -381,7 +382,6 @@ pub struct Service {
 
 /// The scratch state of stepping one stream: one generator for every stream (as in Java) and the encoder. Streams
 /// share nothing else, so disjoint streams can be stepped on different threads, each with its own workspace.
-#[derive(Default)]
 pub struct Workspace {
     gen: ActionGenerator,
     actions: Vec<Action>,
@@ -390,12 +390,46 @@ pub struct Workspace {
     writer: ObservationWriter,
     arena: ObservationArena,
     tokenizer: Tokenizer,
-    input: InputWriter,
+    input: Input,
+}
+
+/// The input writer of the network the workspace encodes for.
+enum Input {
+    V2(InputWriter<V2>),
+    V4(InputWriter<V4>),
+}
+
+impl Workspace {
+    pub fn new(generation: Generation) -> Self {
+        Workspace {
+            gen: Default::default(),
+            actions: Vec::new(),
+            riichi_extra: Vec::new(),
+            writer: Default::default(),
+            arena: Default::default(),
+            tokenizer: Default::default(),
+            input: match generation {
+                Generation::V2 => Input::V2(Default::default()),
+                Generation::V4 => Input::V4(Default::default()),
+            },
+        }
+    }
+
+    /// The observation record of the last encoded decision.
+    pub fn record(&self) -> &[u64] {
+        let words = self.arena.words();
+        &words[..crate::observe::schema::longs(words, 0).unwrap_or(0)]
+    }
 }
 
 impl Service {
+    /// A service for Epsilon-Prism v760.
     pub fn new() -> Self {
-        Self::default()
+        Self::of(Generation::V2)
+    }
+
+    pub fn of(generation: Generation) -> Self {
+        Service { streams: HashMap::new(), generation, ws: Workspace::new(generation), pool: Vec::new() }
     }
 
     pub fn open(&mut self, id: &str, seat: i32, replay_state: bool, repair_tsumogiri: bool) -> Res<()> {
@@ -407,6 +441,11 @@ impl Service {
         }
         self.streams.insert(id.to_string(), Stream::new(id, seat, replay_state, repair_tsumogiri));
         Ok(())
+    }
+
+    /// The observation record of the last decision `step_stream` encoded.
+    pub fn record(&self) -> &[u64] {
+        self.ws.record()
     }
 
     pub fn close(&mut self, id: &str) {
@@ -514,7 +553,9 @@ impl Workspace {
                 let state = s.st.round().state();
                 self.gen.generate_turn_actions_into(&mut self.actions, state, s.seat, &draw)?;
                 let hand = state.hand(s.seat);
+                // (v4.0 never declares riichi below 1000 points, and its network was not trained on that choice)
                 if opts.reach_allowed
+                    && matches!(self.input, Input::V2(_))
                     && state.score(s.seat) < RIICHI_COST
                     && !state.is_riichi(s.seat)
                     && hand.is_menzen()
@@ -552,6 +593,15 @@ impl Workspace {
                     }
                 }
                 let ron = self.gen.generate_response_actions_into(&mut self.actions, s.st.round().state(), s.seat, &src)?;
+                // v4.0 offers no call on the discard that ends the round by the fourth kan (`Steps.respond`)
+                let state = s.st.round().state();
+                let kans = state.public_state().total_kan_count();
+                if matches!(self.input, Input::V4(_)) && kans == 4 && (0..4).all(|p| state.public_state().kan_count(p) < kans) {
+                    self.actions.retain(|a| matches!(a.action_type(), ActionType::RonAgari | ActionType::Pass));
+                    if self.actions == [Action::pass()] {
+                        self.actions.clear();
+                    }
+                }
                 if self.actions.is_empty() {
                     r.kind = "none";
                     return Ok(r);
@@ -591,12 +641,30 @@ impl Workspace {
         if kind != expect {
             return Err(format!("decision kind {} != expected {}", kind.name(), expect.name()));
         }
-        let seen = PublicObservation::new(state, s.seat);
+        let v4 = matches!(self.input, Input::V4(_));
+        let before;
+        let mut shown = state;
+        if let (true, Some(ResponseSource::Discard(d))) = (v4, turn.as_response_source()) {
+            if state.is_riichi(d.player) && state.events().riichi(state.events().size() - 1)? {
+                before = state.before_riichi(d.player, s.pending_reach != d.player || s.assumed_accept == d.player);
+                shown = &before;
+            }
+        }
+        let seen = if v4 { PublicObservation::v4(shown, s.seat) } else { PublicObservation::new(shown, s.seat) };
         let base = self.writer.capture(&seen, kind, &self.actions, &mut s.records, &mut self.arena)?;
         let observation = Observation::bind(self.arena.words(), base)?;
-        self.tokenizer.write(&observation, state.events().round(), &mut s.facts, &mut self.input)?;
         let codes: Vec<i32> = self.actions.iter().map(|a| a.to_index()).collect();
-        r.block = Some(view_block(&self.input, s.seat, kind, s.cause_index, state.round_index(), state.honba(), &codes)?);
+        let (round, index, honba) = (state.events().round(), state.round_index(), state.honba());
+        r.block = Some(match &mut self.input {
+            Input::V2(input) => {
+                self.tokenizer.write(&observation, round, &mut s.facts, input)?;
+                view_block(input, s.seat, kind, s.cause_index, index, honba, &codes)?
+            }
+            Input::V4(input) => {
+                self.tokenizer.write(&observation, round, &mut s.facts, input)?;
+                view_block(input, s.seat, kind, s.cause_index, index, honba, &codes)?
+            }
+        });
         r.dkind = Some(kind);
         r.kind = "decision";
         Ok(r)
