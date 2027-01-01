@@ -32,6 +32,27 @@ make_seat_bot(checkpoint="agents/model_s/weights/round-m1-jade", temperature=1.0
 
 On RiichiLab: `python -m riichilab model_s --bot-arg checkpoint=agents/model_s/weights/round-m1-jade --bot-arg temperature=1`
 
+## round-e1-gold: plays like a Mahjong Soul Expert 1
+
+```
+weights/round-e1-gold/
+  config.json          sha256 cc06e86fb93097d4e9e7d56f6f458ee20f6c5b2dfd448b83e10b703f9bd757d1
+  model.safetensors    sha256 aa644dcf1fb3c8fc02d3bdc1ed0dd7f236fc12a6969845e7abfb0756218072db   (~191 MB)
+```
+
+Source: step 7,900, the end of the `round-e1-gold` training run: the human Tenhou Houou base model, then one pass over the
+Expert 1 players' decisions in 195,238 Gold room South games (1 to 10 June 2026), without an anchor.
+
+Sample its moves. In self-play, rated by our dan prediction model, it scores 1767 +- 5 that way; real Expert 1 players in
+the Gold room average 1779. With the top move, the default, it scores 1923, between Master 1 and Master 2.
+
+```python
+make_agent(checkpoint="agents/model_s/weights/round-e1-gold", greedy=False, temperature=1.0)
+make_seat_bot(checkpoint="agents/model_s/weights/round-e1-gold", temperature=1.0)
+```
+
+On RiichiLab: `python -m riichilab model_s --bot-arg checkpoint=agents/model_s/weights/round-e1-gold --bot-arg temperature=1`
+
 ## Check the files
 
 PowerShell:
