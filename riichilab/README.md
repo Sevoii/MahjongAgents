@@ -12,6 +12,7 @@ python -m riichilab model_s --local                  # one local self-play game,
 python -m riichilab model_s --mode validate          # validation games until Ctrl+C (first: finish the game, second: quit)
 python -m riichilab model_s --mode ranked --games 10
 python -m riichilab model_s --bot-arg device=cpu
+python -m riichilab model_s --token-env MY_TOKEN     # the token in $MY_TOKEN: a second account for the same bot
 ```
 
 [`validate_bot.py`](validate_bot.py) is the same as a script to edit and run.
@@ -24,7 +25,7 @@ the bot is still in a game. A refused token is not retried. If a bot raises, the
 CPU, until the process is restarted.
 
 Token: `$<BOT>_TOKEN` (e.g. `MODEL_S_TOKEN`), else `$RIICHILAB_TOKEN`, from the environment or a `.env` file in the
-working directory (`.env` is gitignored).
+working directory (`.env` is gitignored). `--token-env NAME` reads `$NAME` and nothing else.
 
 Adding a bot: give it `act(seat: int, obs: riichienv.Observation) -> riichienv.Action` and register its factory in its
 own package:
